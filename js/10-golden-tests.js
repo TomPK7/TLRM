@@ -1,0 +1,1631 @@
+
+"use strict";
+/* ============================================================
+   LAYER 3 — WORKBENCH APP (continued) · Golden Tests — Phase 0
+   The frozen spec examples, run as tests against the very same
+   parseFile / invoke / runParmSource / transpileFile functions
+   that Run and Transpile use — no duplicate implementation.
+   Results are reported as observed; what cannot be executed in
+   the browser is stated in its row instead of claimed as a pass.
+   ============================================================ */
+(function () {
+  var resultsEl = document.getElementById("goldenResults");
+  var summaryEl = document.getElementById("goldenSummary");
+  var runBtn = document.getElementById("goldenRunBtn");
+  if (!resultsEl || !runBtn) return;
+
+  function gtCtx(reg) {
+    return { registry: reg, ask: {}, parm: {}, imports: {}, depth: 0, currentNs: null, trace: [], topLevel: false, lastValue: undefined };
+  }
+  function gtInvoke(reg, id, argVals) {
+    var entry = reg[id];
+    if (!entry) throw CSError(id + " is not in the registry (it may not parse right now)", null);
+    return invoke(entry, argVals, gtCtx(reg), 1);
+  }
+  function named(obj) {
+    return Object.keys(obj).map(function (k) { return { name: k, value: obj[k] }; });
+  }
+  function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+  function counts(bundle) {
+    return "valid " + (bundle.valid ? bundle.valid.length : "?") + " / bad " + (bundle.bad ? bundle.bad.length : "?");
+  }
+  function starterSource(id) {
+    if (typeof sessionOverrides !== "undefined" && sessionOverrides[id]) return sessionOverrides[id];
+    var e = LIBRARY.filter(function (x) { return x.id === id; })[0];
+    return e ? e.source : "";
+  }
+
+  var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick"];
+
+  /* Step 12 (§5e): the alpha fixture's appends are written with
+     the alpha append statement (valid app r) — the alpha spelling
+     of the shipped source's valid[] += r — because the host .add
+     it used before is deleted in this step and now errors naming
+     that syntax. The test's assertion is unchanged: alpha form =
+     symbol form = valid 3 / bad 2. csv dt parse stays a member
+     read — it resolves to the sys.str.parse library mapp (§5b). */
+  var ALPHA_VALIDATE =
+    "ns cards\n" +
+    "mapp validate_cards\n" +
+    "  in str csv cm str mode as qu strict qu\n" +
+    "  out lst row valid cm lst row bad\n" +
+    "  rows as csv dt parse\n" +
+    "  valid as u n\n" +
+    "  bad as u n\n" +
+    "  feh r in rows\n" +
+    "    if r dt name and r dt cost gte 0\n" +
+    "      valid app r\n" +
+    "    els\n" +
+    "      bad app r\n" +
+    "  ret\n";
+
+  var PROBE_MAPP =
+    "ns demo\n" +
+    "mapp source_probe\n" +
+    "  in str dummy\n" +
+    "  out str greeting, str mode, int count\n" +
+    "  greeting = ask.who\n" +
+    "  mode = parm.mode\n" +
+    "  rows = in.cards_csv.parse\n" +
+    "  count = rows.len\n" +
+    "  ret\n";
+
+  var PROBE_PARM =
+    "parm source_probe_run\n" +
+    "  imp cards_csv = \"cards.csv\"\n" +
+    "  mode = \"strict\"\n" +
+    "  who = ask \"Your name\"\n" +
+    "  run demo.source_probe(dummy: \"x\")\n";
+
+  var BROKEN_MAPP =
+    "ns demo\n" +
+    "mapp broken_probe\n" +
+    "  in str txt\n" +
+    "  out int count\n" +
+    "  count = missing_name\n" +
+    "  ret\n";
+
+  /* Step 14 (§5h + Decisions 6–7 amendment): shared helpers for
+     the sys.* golden tests below. runProbe invokes a probe mapp
+     through the same parseFile / invoke the app uses, with a
+     warnings array on the context so cast warnings (Decision 7)
+     can be asserted in the run output. sysScan is the Decision 2
+     emitter scan from the sys.str.split test, generalised: no
+     standalone sys token, no class Sys / Sys., no sys-prefixed
+     function name, header comment excluded. sysCases runs a
+     method's §6.1 cases through the plain form (each case carries
+     its own probe source, so overload arities and port types can
+     differ per case), checks the wrong-type receiver error, and
+     runs the scan — one golden test per sys.* method, in the
+     style of the sys.str.split test. */
+  function runProbe(reg, src, args) {
+    var c = gtCtx(reg); c.warnings = [];
+    var entry = parseFile(src);
+    var b = invoke(entry, named(args || {}), c, 1);
+    return { bundle: b, warnings: c.warnings };
+  }
+  function probeError(reg, src, args, regOverride) {
+    try {
+      var c = gtCtx(regOverride || reg); c.warnings = [];
+      invoke(parseFile(src), named(args || {}), c, 1);
+      return null;
+    } catch (e) { return e; }
+  }
+  function sysScan(reg, id) {
+    var entry = reg[id];
+    if (!entry) return id + " is not in the registry";
+    var langs = ["cs", "py", "java", "js"];
+    for (var i = 0; i < langs.length; i++) {
+      try {
+        var code = transpileFile(entry, langs[i], reg).code;
+        var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+        if (!body.trim().length) return id + " to " + langs[i] + " came back empty";
+        if (/\bsys\b/.test(body)) return id + " to " + langs[i] + " has a standalone sys token";
+        if (/class Sys\b/.test(body) || /Sys\./.test(body)) return id + " to " + langs[i] + " emits a Sys class or Sys. name";
+        if (/sys_[a-z]/.test(body) || /sys[A-Z]/.test(body)) return id + " to " + langs[i] + " emits a sys-prefixed function name";
+      } catch (e) { return id + " to " + langs[i] + ": " + e.message; }
+    }
+    return null;
+  }
+  function sysCases(reg, id, cases, wrong) {
+    var fails = [], okCount = 0;
+    cases.forEach(function (c, i) {
+      try {
+        var b = runProbe(reg, c.src, c.args).bundle;
+        if (eq(b.r, c.want)) okCount++;
+        else fails.push("case " + (i + 1) + " got " + JSON.stringify(b.r) + ", want " + JSON.stringify(c.want));
+      } catch (e) { fails.push("case " + (i + 1) + " threw: " + e.message); }
+    });
+    var wrongMsg = "";
+    if (wrong) {
+      var we = probeError(reg, wrong.src, wrong.args);
+      if (!we) fails.push("wrong-type receiver: no error");
+      else if (we.message.indexOf(id + " needs a ") !== 0 || !we.csLine) fails.push("wrong-type receiver: " + we.message);
+      else wrongMsg = "wrong-type receiver errors at line " + we.csLine + " naming " + wrong.typeWord;
+    }
+    var scanFail = sysScan(reg, id);
+    if (scanFail) fails.push("Decision 2 scan: " + scanFail);
+    return { fails: fails, okCount: okCount, wrongMsg: wrongMsg };
+  }
+  function sysActual(res, total) {
+    return res.okCount + " / " + total + " cases" + (res.fails.length ? " (" + res.fails.join("; ") + ")" : "") +
+      (res.wrongMsg ? " · " + res.wrongMsg : "") + " · Decision 2 scan: " + (res.fails.some(function (f) { return f.indexOf("Decision 2 scan:") === 0; }) ? "see failures" : "clean in C#, Python, Java, JavaScript");
+  }
+
+  var TESTS = [
+    {
+      name: "count_words returns 6 words",
+      expected: "count = 6, words = 6 items",
+      run: function (reg) {
+        var b = gtInvoke(reg, "demo.count_words", named({ txt: SAMPLE_INPUTS["demo.count_words"].txt }));
+        return { pass: b.count === 6 && b.words.length === 6, actual: "count = " + b.count + ", words = " + (b.words || []).length + " items" };
+      }
+    },
+    {
+      name: "validate_cards returns 3 valid / 2 bad (named call)",
+      expected: "valid 3 / bad 2",
+      run: function (reg) {
+        var b = gtInvoke(reg, "cards.validate_cards", named({ csv: SAMPLE_CSV, mode: "strict" }));
+        return { pass: b.valid.length === 3 && b.bad.length === 2, actual: counts(b) };
+      }
+    },
+    {
+      name: "check_deck pipp returns total 5",
+      expected: "total = 5",
+      run: function (reg) {
+        var b = gtInvoke(reg, "cards.check_deck", named({ deck: SAMPLE_CSV }));
+        return { pass: b.total === 5, actual: "total = " + b.total + " (" + counts(b) + ")" };
+      }
+    },
+    {
+      name: "batch_counts all multi-call returns [4, 3, 1]",
+      expected: "counts = [4, 3, 1]",
+      run: function (reg) {
+        var b = gtInvoke(reg, "demo.batch_counts", named({ texts: ["the quick brown fox", "a b c", "one"] }));
+        return { pass: eq(b.counts, [4, 3, 1]), actual: "counts = " + JSON.stringify(b.counts) };
+      }
+    },
+    {
+      name: "positional call to validate_cards matches the named call",
+      expected: "positional = named = valid 3 / bad 2",
+      run: function (reg) {
+        var pos = gtInvoke(reg, "cards.validate_cards", [{ name: null, value: SAMPLE_CSV }, { name: null, value: "strict" }]);
+        var nam = gtInvoke(reg, "cards.validate_cards", named({ csv: SAMPLE_CSV, mode: "strict" }));
+        var same = eq(pos, nam);
+        return { pass: same && pos.valid.length === 3 && pos.bad.length === 2, actual: "positional " + counts(pos) + ", named " + counts(nam) + ", identical = " + same };
+      }
+    },
+    {
+      name: "deck_check parm resolves its in. import and pinned value",
+      expected: "in.cards_csv resolves, mode pinned in the parm, valid 3 / bad 2",
+      run: function (reg) {
+        var out = runParmSource(starterSource("deck_check"), { asks: {}, imports: {} }, reg);
+        var b = out.results[0].bundle;
+        return { pass: b.valid.length === 3 && b.bad.length === 2, actual: counts(b) + " via " + out.results[0].target };
+      }
+    },
+    {
+      name: "ask. / parm. / in. sources resolve inside a mapp",
+      expected: "greeting = Ada (ask.), mode = strict (parm.), count = 5 (in.)",
+      run: function (reg) {
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.source_probe"] = parseFile(PROBE_MAPP);
+        var out = runParmSource(PROBE_PARM, { asks: { who: "Ada" }, imports: {} }, reg2);
+        var b = out.results[0].bundle;
+        return {
+          pass: b.greeting === "Ada" && b.mode === "strict" && b.count === 5,
+          actual: "greeting = " + b.greeting + ", mode = " + b.mode + ", count = " + b.count
+        };
+      }
+    },
+    {
+      name: "all multi-call: one call per input set, outputs collected in order",
+      expected: "counts = [1, 3, 4] for inputs in that order, all_words sizes 1, 3, 4",
+      run: function (reg) {
+        var b = gtInvoke(reg, "demo.batch_counts", named({ texts: ["one", "a b c", "the quick brown fox"] }));
+        var sizes = (b.all_words || []).map(function (w) { return w.length; });
+        return {
+          pass: eq(b.counts, [1, 3, 4]) && eq(sizes, [1, 3, 4]),
+          actual: "counts = " + JSON.stringify(b.counts) + ", all_words sizes = " + sizes.join(", ")
+        };
+      }
+    },
+    {
+      name: "symbol form and alpha (letters-only) form of validate_cards agree",
+      expected: "alpha form = symbol form = valid 3 / bad 2",
+      run: function (reg) {
+        var alphaEntry = parseFile(ALPHA_VALIDATE);
+        var ab = invoke(alphaEntry, named({ csv: SAMPLE_CSV, mode: "strict" }), gtCtx(reg), 1);
+        var sb = gtInvoke(reg, "cards.validate_cards", named({ csv: SAMPLE_CSV, mode: "strict" }));
+        var same = eq(ab, sb);
+        return { pass: same && ab.valid.length === 3 && ab.bad.length === 2, actual: "alpha " + counts(ab) + ", symbol " + counts(sb) + ", identical = " + same };
+      }
+    },
+    {
+      name: "transpiler: every starter mapp/pipp transpiles to C#, Python, Java, and JavaScript",
+      expected: "48 transpilations, each with non-empty code and a non-empty line map",
+      run: function (reg) {
+        var langs = ["cs", "py", "java", "js"];
+        var okCount = 0, total = 0, failures = [];
+        STARTERS.forEach(function (id) {
+          var entry = reg[id];
+          langs.forEach(function (lang) {
+            total++;
+            try {
+              if (!entry) throw new Error("not in registry");
+              var r = transpileFile(entry, lang, reg);
+              if (r.code && r.code.trim().length && Object.keys(r.map).length) okCount++;
+              else failures.push(id + " to " + lang + " came back empty");
+            } catch (e) {
+              failures.push(id + " to " + lang + ": " + e.message);
+            }
+          });
+        });
+        return {
+          pass: okCount === total,
+          actual: okCount + " / " + total + (failures.length ? " — failed: " + failures.join("; ") : ""),
+          note: "C#, Python, and Java outputs are checked for non-empty code and a non-empty line map only — they are not executed in the browser. The JavaScript output is executed in the next test."
+        };
+      }
+    },
+    {
+      name: "generated JavaScript for validate_cards, when executed, matches the interpreter",
+      expected: "executed JavaScript returns valid 3 / bad 2",
+      run: function (reg) {
+        var entry = reg["cards.validate_cards"];
+        if (!entry) throw CSError("cards.validate_cards is not in the registry", null);
+        var res = transpileFile(entry, "js", reg);
+        var fnName = defName(entry, "js");
+        /* §5c: csv.parse now resolves to the sys.str.parse library
+           mapp (§5b), so the executed bundle assembles the sys
+           primitive-method files first — the same assembly the
+           executed-tests bundle uses. The assertion is unchanged:
+           the executed JavaScript must still return valid 3 / bad 2. */
+        var parts = [];
+        Object.keys(reg).forEach(function (id) {
+          var e2 = reg[id];
+          if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg).code);
+        });
+        parts.push(res.code);
+        var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__goldenJs = " + fnName + "(" + JSON.stringify(SAMPLE_CSV) + ", \"strict\"); } catch (e) { window.__goldenJsError = String(e && e.message || e); }\n})();";
+        var sc = document.createElement("script");
+        sc.textContent = driver;
+        document.body.appendChild(sc);
+        var out = window.__goldenJs;
+        var gerr = window.__goldenJsError;
+        if (sc.remove) sc.remove();
+        delete window.__goldenJs;
+        delete window.__goldenJsError;
+        if (!out) return { pass: false, actual: "the generated script produced no result" + (gerr ? " — error: " + gerr : "") };
+        return {
+          pass: out.valid.length === 3 && out.bad.length === 2,
+          actual: "executed " + fnName + " returned valid " + out.valid.length + " / bad " + out.bad.length
+        };
+      }
+    },
+    {
+      name: "names_only builds a cards.Card per row and returns the 5 names (cls proof, in the interpreter)",
+      expected: "names = [Ember Drake, Moss Sprite, Broken Relic, (empty), Glass Knight], count = 5",
+      run: function (reg) {
+        var b = gtInvoke(reg, "cards.names_only", named({ csv: SAMPLE_CSV }));
+        var want = ["Ember Drake", "Moss Sprite", "Broken Relic", "", "Glass Knight"];
+        return { pass: eq(b.names, want) && b.count === 5, actual: "names = " + JSON.stringify(b.names) + ", count = " + b.count };
+      }
+    },
+    {
+      name: "cards.Card: construct, read a field, read the get, call label() both ways",
+      expected: "name = Glass Knight, is_expensive = true at cost 150, label() = label(\"full\") minus the cost, shorthand = plain form",
+      run: function (reg) {
+        var probe = parseFile(
+          "ns demo\n" +
+          "mapp card_probe\n" +
+          "  in str nm, int ct\n" +
+          "  out str nm2, bln exp, str lab, str full, str plain\n" +
+          "  c = new cards.Card(name: nm, cost: ct)\n" +
+          "  nm2 = c.name\n" +
+          "  exp = c.is_expensive\n" +
+          "  a = c.label()\n" +
+          "  lab = a.label\n" +
+          "  b = c.label(\"full\")\n" +
+          "  full = b.label\n" +
+          "  d = cards.Card.label(c)\n" +
+          "  plain = d.label\n" +
+          "  ret\n");
+        var b = invoke(probe, named({ nm: "Glass Knight", ct: 150 }), gtCtx(reg), 1);
+        var pass = b.nm2 === "Glass Knight" && b.exp === true && b.lab === "Glass Knight" && b.full === "Glass Knight (150)" && b.plain === b.lab;
+        return { pass: pass, actual: "name = " + b.nm2 + ", is_expensive = " + b.exp + ", label() = " + JSON.stringify(b.lab) + ", label(\"full\") = " + JSON.stringify(b.full) + ", plain = " + JSON.stringify(b.plain) };
+      }
+    },
+    {
+      name: "wth copy on a Card changes the copy, not the original",
+      expected: "before = false (cost 10), after = true (copy at cost 250), original still cost 10",
+      run: function (reg) {
+        var probe = parseFile(
+          "ns demo\n" +
+          "mapp card_wth_probe\n" +
+          "  in int ct\n" +
+          "  out bln before, bln after, int orig\n" +
+          "  c = new cards.Card(name: \"Relic\", cost: ct)\n" +
+          "  before = c.is_expensive\n" +
+          "  c2 = c wth cost = 250\n" +
+          "  after = c2.is_expensive\n" +
+          "  orig = c.cost\n" +
+          "  ret\n");
+        var b = invoke(probe, named({ ct: 10 }), gtCtx(reg), 1);
+        return { pass: b.before === false && b.after === true && b.orig === 10, actual: "before = " + b.before + ", after = " + b.after + ", orig cost = " + b.orig };
+      }
+    },
+    {
+      name: "class errors name the problem, with the CShort line (Decision 5 gates)",
+      expected: "on pub cards.Card an undeclared call errors at its line naming the missing mapp file (no declaration needed); missing required field errors at the new line; a declared method with no mapp file errors naming the file; a pri class refuses an undeclared method in both spellings in the interpreter and the transpiler, naming pri; pro and itl refuse with their own wording; a pub probe class accepts an undeclared method in both spellings in both back ends; an unknown modifier is a parse error naming pub / pri / pro / itl",
+      run: function (reg) {
+        var out = [];
+        var undecl = parseFile(
+          "ns demo\n" +
+          "mapp card_undeclared_probe\n" +
+          "  in int ct\n" +
+          "  out str r\n" +
+          "  c = new cards.Card(name: \"X\", cost: ct)\n" +
+          "  r = c.fly()\n" +
+          "  ret\n");
+        try { invoke(undecl, named({ ct: 1 }), gtCtx(reg), 1); out.push("undeclared: no error"); }
+        catch (e) { out.push("undeclared: line " + e.csLine + " — " + (e.message.indexOf("cards.Card.fly") >= 0 && e.message.indexOf("No mapp file") >= 0 ? "names the missing mapp file (pub needs no declaration)" : e.message)); }
+        var miss = parseFile(
+          "ns demo\n" +
+          "mapp card_missing_probe\n" +
+          "  out str r\n" +
+          "  c = new cards.Card(cost: 3)\n" +
+          "  r = c.name\n" +
+          "  ret\n");
+        try { invoke(miss, [], gtCtx(reg), 1); out.push("missing field: no error"); }
+        catch (e) { out.push("missing field: line " + e.csLine + " — " + (e.message.indexOf("missing the required field 'name'") >= 0 ? "names the field" : e.message)); }
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.Ghost"] = parseFile("ns demo\ncls Ghost\n  in str name\n  use mapp haunt\n");
+        var ghost = parseFile(
+          "ns demo\n" +
+          "mapp ghost_probe\n" +
+          "  out str r\n" +
+          "  g = new demo.Ghost(name: \"Boo\")\n" +
+          "  r = g.haunt()\n" +
+          "  ret\n");
+        try { invoke(ghost, [], gtCtx(reg2), 1); out.push("missing method file: no error"); }
+        catch (e) { out.push("missing method file: " + (e.message.indexOf("demo.Ghost.haunt") >= 0 ? "names demo.Ghost.haunt" : e.message)); }
+        /* Decision 5 (§5f / §6.5): probe classes for each modifier.
+           Safe is pri (declares open, not shout); Guard is pro and
+           Vault is itl (declare nothing); Open is bare cls = pub
+           (declares nothing, but its extra method file exists). */
+        var reg5 = {};
+        Object.keys(reg).forEach(function (k) { reg5[k] = reg[k]; });
+        reg5["demo.Safe"] = parseFile("ns demo\npri cls Safe\n  in str name\n  use mapp open\n");
+        reg5["demo.Safe.open"] = parseFile("ns demo Safe\nmapp open\n  out str r\n  r = \"opened\"\n  ret\n");
+        reg5["demo.Safe.shout"] = parseFile("ns demo Safe\nmapp shout\n  out str r\n  r = \"shouted\"\n  ret\n");
+        reg5["demo.Guard"] = parseFile("ns demo\npro cls Guard\n  in str name\n");
+        reg5["demo.Guard.knock"] = parseFile("ns demo Guard\nmapp knock\n  out str r\n  r = \"knocked\"\n  ret\n");
+        reg5["demo.Vault"] = parseFile("ns demo\nitl cls Vault\n  in str name\n");
+        reg5["demo.Vault.peek"] = parseFile("ns demo Vault\nmapp peek\n  out str r\n  r = \"peeked\"\n  ret\n");
+        reg5["demo.Open"] = parseFile("ns demo\ncls Open\n  in str name\n");
+        reg5["demo.Open.extra"] = parseFile("ns demo Open\nmapp extra\n  out str r\n  r = \"extra\"\n  ret\n");
+        function probe5(body) {
+          return parseFile("ns demo\nmapp gate_probe\n  out str res\n" + body + "  ret\n");
+        }
+        var priShort = probe5("  s = new demo.Safe(name: \"x\")\n  a = s.shout()\n  res = a.r\n");
+        try { invoke(priShort, [], gtCtx(reg5), 1); out.push("pri shorthand: no error"); }
+        catch (e) { out.push("pri shorthand: " + (e.message.indexOf("pri class demo.Safe") >= 0 && e.message.indexOf("use mapp shout") >= 0 ? "refused, naming pri + the declaration" : e.message)); }
+        var priPlain = probe5("  s = new demo.Safe(name: \"x\")\n  a = demo.Safe.shout(s)\n  res = a.r\n");
+        try { invoke(priPlain, [], gtCtx(reg5), 1); out.push("pri plain: no error"); }
+        catch (e) { out.push("pri plain: " + (e.message.indexOf("pri class demo.Safe") >= 0 && e.message.indexOf("use mapp shout") >= 0 ? "refused, naming pri + the declaration" : e.message)); }
+        var priDeclared = probe5("  s = new demo.Safe(name: \"x\")\n  a = s.open()\n  res = a.r\n");
+        try { var bd = invoke(priDeclared, [], gtCtx(reg5), 1); out.push("pri declared: " + (bd.res === "opened" ? "opened" : JSON.stringify(bd))); }
+        catch (e) { out.push("pri declared: threw " + e.message); }
+        var proShort = probe5("  g = new demo.Guard(name: \"x\")\n  a = g.knock()\n  res = a.r\n");
+        try { invoke(proShort, [], gtCtx(reg5), 1); out.push("pro shorthand: no error"); }
+        catch (e) { out.push("pro shorthand: " + (e.message.indexOf("pro class demo.Guard") >= 0 ? "refused, naming pro" : e.message)); }
+        var itlShort = probe5("  v = new demo.Vault(name: \"x\")\n  a = v.peek()\n  res = a.r\n");
+        try { invoke(itlShort, [], gtCtx(reg5), 1); out.push("itl shorthand: no error"); }
+        catch (e) { out.push("itl shorthand: " + (e.message.indexOf("itl class demo.Vault") >= 0 ? "refused, naming itl" : e.message)); }
+        var pubShort = probe5("  o = new demo.Open(name: \"x\")\n  a = o.extra()\n  res = a.r\n");
+        try { var bp = invoke(pubShort, [], gtCtx(reg5), 1); out.push("pub shorthand: " + (bp.res === "extra" ? "extra (undeclared, allowed)" : JSON.stringify(bp))); }
+        catch (e) { out.push("pub shorthand: threw " + e.message); }
+        var pubPlain = probe5("  o = new demo.Open(name: \"x\")\n  a = demo.Open.extra(o)\n  res = a.r\n");
+        try { var bq = invoke(pubPlain, [], gtCtx(reg5), 1); out.push("pub plain: " + (bq.res === "extra" ? "extra (undeclared, allowed)" : JSON.stringify(bq))); }
+        catch (e) { out.push("pub plain: threw " + e.message); }
+        try { transpileFile(priShort, "js", reg5); out.push("transpile pri shorthand: no error"); }
+        catch (e) { out.push("transpile pri shorthand: " + (e.message.indexOf("pri class demo.Safe") >= 0 ? "refused, naming pri" : e.message)); }
+        try { transpileFile(priPlain, "js", reg5); out.push("transpile pri plain: no error"); }
+        catch (e) { out.push("transpile pri plain: " + (e.message.indexOf("pri class demo.Safe") >= 0 ? "refused, naming pri" : e.message)); }
+        try { var tc = transpileFile(pubShort, "js", reg5); out.push("transpile pub shorthand: " + (tc.code && tc.code.trim().length ? "emitted" : "empty")); }
+        catch (e) { out.push("transpile pub shorthand: threw " + e.message); }
+        try { parseFile("ns demo\nxyz cls Bad\n  in str name\n"); out.push("unknown modifier: no error"); }
+        catch (e) { out.push("unknown modifier: " + (e.message.indexOf("pub") >= 0 && e.message.indexOf("itl") >= 0 ? "parse error naming pub / pri / pro / itl" : e.message)); }
+        var pass = out[0].indexOf("line 6") >= 0 && out[1].indexOf("line 4") >= 0 && out[2].indexOf("names demo.Ghost.haunt") >= 0
+          && out[3].indexOf("refused, naming pri") >= 0 && out[4].indexOf("refused, naming pri") >= 0 && out[5].indexOf("pri declared: opened") >= 0
+          && out[6].indexOf("refused, naming pro") >= 0 && out[7].indexOf("refused, naming itl") >= 0
+          && out[8].indexOf("extra (undeclared, allowed)") >= 0 && out[9].indexOf("extra (undeclared, allowed)") >= 0
+          && out[10].indexOf("refused, naming pri") >= 0 && out[11].indexOf("refused, naming pri") >= 0 && out[12].indexOf("emitted") >= 0
+          && out[13].indexOf("naming pub / pri / pro / itl") >= 0;
+        return { pass: pass, actual: out.join(" · ") };
+      }
+    },
+    {
+      name: "overloads in one file: signature picks, ambiguity and no-match error",
+      expected: "pick(5.5) chooses the num overload; pick(5) is an ambiguity error; pick(\"s\") errors listing the overloads that exist",
+      run: function (reg) {
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.pick"] = parseFile(
+          "ns demo\n" +
+          "mapp pick\n" +
+          "  in int x\n" +
+          "  out str r\n" +
+          "  r = \"int\"\n" +
+          "  ret\n" +
+          "mapp pick\n" +
+          "  in num x\n" +
+          "  out str r\n" +
+          "  r = \"num\"\n" +
+          "  ret\n");
+        var picked = gtInvoke(reg2, "demo.pick", [{ name: null, value: 5.5 }]);
+        var amb = "", none = "";
+        try { gtInvoke(reg2, "demo.pick", [{ name: null, value: 5 }]); amb = "no error"; }
+        catch (e) { amb = e.message.indexOf("ambiguous") >= 0 ? "ambiguity error" : e.message; }
+        try { gtInvoke(reg2, "demo.pick", [{ name: null, value: "s" }]); none = "no error"; }
+        catch (e) { none = e.message.indexOf("(int x)") >= 0 && e.message.indexOf("(num x)") >= 0 ? "lists (int x) and (num x)" : e.message; }
+        return { pass: picked.r === "num" && amb === "ambiguity error" && none.indexOf("lists") === 0, actual: "pick(5.5) = " + picked.r + " · pick(5) = " + amb + " · pick(\"s\") = " + none };
+      }
+    },
+    {
+      name: "demo.pick (shipped): each overload runs from its sample inputs and says which one ran",
+      expected: "pick(x: 5) = int 5; pick(x: 5.5, unit: kg) = num 5.5 kg; pick(x: hello) = str hello; pick(label: apples, count: 3) = pair apples x3",
+      run: function (reg) {
+        if (!reg["demo.pick"]) return { pass: false, actual: "demo.pick is not in the registry" };
+        var a = gtInvoke(reg, "demo.pick", named({ x: 5 }));
+        var b = gtInvoke(reg, "demo.pick", named({ x: 5.5, unit: "kg" }));
+        var c = gtInvoke(reg, "demo.pick", named({ x: "hello" }));
+        var d = gtInvoke(reg, "demo.pick", named({ label: "apples", count: 3 }));
+        var pass = a.result === "int 5" && b.result === "num 5.5 kg" && c.result === "str hello" && d.result === "pair apples x3";
+        return { pass: pass, actual: "int sample = " + JSON.stringify(a.result) + " · num sample = " + JSON.stringify(b.result) + " · str sample = " + JSON.stringify(c.result) + " · pair sample = " + JSON.stringify(d.result) };
+      }
+    },
+    {
+      name: "Run card overload display: signatures listed with no helper or warning text under them, and the live highlight picks the overload the filled values would run; every field has a keyboard toggle defaulting to its type's keyboard",
+      expected: "demo.pick lists (int x), (num x, str unit), (str x), (str label, int count) with no note or warning text in the box; sys.str.format lists its three signatures; demo.count_words has no overload display; the highlight index picks int for x=5, num for x=5.5 + unit, str for x=hello, pair for label+count, and -1 for blank, no-fit, and ambiguous values; in the built form the sample x=5 highlights (int x), editing fields moves the highlight live, clearing every field removes it, and the union-only fields show “Optional” inline with the port name and type, not as a hint below the field; every single-line field has a keyboard toggle: the int x field defaults to the numeric keyboard and the str label field to the alpha keyboard, tapping x's toggle switches it to alpha keeping the typed value and returning focus to the field, text typed with the alpha keyboard still highlights (str x), and toggling back to numeric keeps the typed text",
+      run: function (reg) {
+        var fails = [];
+        var pick = reg["demo.pick"];
+        if (!pick) return { pass: false, actual: "demo.pick is not in the registry" };
+        var info = overloadDisplayInfo(pick);
+        if (!info) fails.push("demo.pick: no display info");
+        else {
+          if (!eq(info.signatures, ["(int x)", "(num x, str unit)", "(str x)", "(str label, int count)"])) fails.push("demo.pick signatures: " + JSON.stringify(info.signatures));
+          if (!(info.conflicts.length === 1 && info.conflicts[0].name === "x" && eq(info.conflicts[0].types, ["int", "num", "str"]))) fails.push("demo.pick conflicts: " + JSON.stringify(info.conflicts));
+        }
+        var fmt = reg["sys.str.format"];
+        var fi = fmt ? overloadDisplayInfo(fmt) : null;
+        if (!fi) fails.push("sys.str.format: no display info");
+        else {
+          if (!eq(fi.signatures, ["(any v0)", "(any v0, any v1)", "(any v0, any v1, any v2)"])) fails.push("sys.str.format signatures: " + JSON.stringify(fi.signatures));
+          if (fi.conflicts.length) fails.push("sys.str.format conflicts: " + JSON.stringify(fi.conflicts));
+        }
+        if (overloadDisplayInfo(reg["demo.count_words"]) !== null) fails.push("demo.count_words unexpectedly has overload display info");
+        /* Highlight selection, function level: the same scoring
+           a run uses, fed the raw strings the form fields hold. */
+        var hi = [
+          [{ x: "5" }, 0, "x=5 picks (int x)"],
+          [{ x: "5.5", unit: "kg" }, 1, "x=5.5 + unit picks (num x, str unit)"],
+          [{ x: "hello" }, 2, "x=hello picks (str x)"],
+          [{ label: "apples", count: "3" }, 3, "label+count picks (str label, int count)"],
+          [{}, -1, "nothing filled picks none"],
+          [{ x: "5.5" }, -1, "x=5.5 alone fits none (num needs unit)"]
+        ];
+        hi.forEach(function (c) {
+          var got = overloadHighlightIndex(pick, c[0]);
+          if (got !== c[1]) fails.push("highlight " + c[2] + ": got index " + got + ", want " + c[1]);
+        });
+        /* Ambiguity: (int x) vs (num x) with x=5 fits both
+           equally, so nothing is highlighted rather than a guess. */
+        try {
+          var ambFile = parseFile(
+            "ns demo\n" +
+            "mapp pick\n" +
+            "  in int x\n" +
+            "  out str r\n" +
+            "  r = \"int\"\n" +
+            "  ret\n" +
+            "mapp pick\n" +
+            "  in num x\n" +
+            "  out str r\n" +
+            "  r = \"num\"\n" +
+            "  ret\n");
+          if (overloadHighlightIndex(ambFile, { x: "5" }) !== -1) fails.push("highlight ambiguous x=5: got a pick, want -1");
+          if (overloadHighlightIndex(ambFile, { x: "5.5" }) !== 1) fails.push("highlight x=5.5 on (int x)/(num x): want index 1");
+        } catch (e) { fails.push("ambiguity highlight check threw: " + (e && e.message || e)); }
+        /* DOM: build the Run form for demo.pick and check the
+           display and the live highlight land in it, then rebuild
+           the form for the file that was open, so the tests leave
+           the workbench as they found it. (buildForm only rewrites
+           the form itself — the editor, tabs, and parm box are
+           untouched.) */
+        var savedFile = currentFile, savedId = currentId;
+        try {
+          currentFile = pick; currentId = "demo.pick";
+          buildForm();
+          var form = document.getElementById("inputForm");
+          var txt = form ? form.textContent : "";
+          if (txt.indexOf("(int x)") < 0 || txt.indexOf("(num x, str unit)") < 0 || txt.indexOf("(str x)") < 0 || txt.indexOf("(str label, int count)") < 0) fails.push("Run form does not list the demo.pick signatures");
+          var box = document.getElementById("overloadBox");
+          if (!box) fails.push("no #overloadBox in the Run form");
+          else {
+            if (box.querySelector(".ov-note") || box.querySelector(".ov-warn")) fails.push("overload box still renders a note or warning element");
+            var btxt = box.textContent;
+            if (btxt.indexOf("Run picks") >= 0 || btxt.indexOf("Heads up") >= 0) fails.push("overload box still contains the helper or warning text");
+          }
+          if (txt.indexOf("only needed for the overload") >= 0) fails.push("Run form still explains the Optional tag");
+          var hasInlineOptional = false;
+          form.querySelectorAll(".field label .opt-tag").forEach(function (t) { if (t.textContent === "Optional") hasInlineOptional = true; });
+          if (!hasInlineOptional) fails.push("no union-only field shows Optional inline with the port name and type");
+          form.querySelectorAll(".hint").forEach(function (h) { if (h.textContent === "Optional") fails.push("Optional still appears as a hint below a field"); });
+          var selIdx = function () {
+            var b = document.getElementById("overloadBox");
+            if (!b) return -99;
+            var found = -1, dims = 0;
+            b.querySelectorAll(".ov-sig").forEach(function (el, i) {
+              if (el.classList.contains("ov-selected")) found = i;
+              if (el.classList.contains("ov-dim")) dims++;
+            });
+            return found === -1 ? (dims === 0 ? -1 : -98) : found;
+          };
+          var setField = function (nm, v) {
+            var el = form.querySelector("input[data-port-name='" + nm + "'], textarea[data-port-name='" + nm + "']");
+            if (!el) { fails.push("no form field for " + nm); return; }
+            el.value = v;
+            var ev = document.createEvent("Event");
+            ev.initEvent("input", true, false);
+            el.dispatchEvent(ev);
+          };
+          if (selIdx() !== 0) fails.push("initial highlight (sample x=5): got " + selIdx() + ", want 0 (int x)");
+          setField("x", "5.5"); setField("unit", "kg");
+          if (selIdx() !== 1) fails.push("live highlight after x=5.5 + unit=kg: got " + selIdx() + ", want 1");
+          /* Keyboard toggle: every single-line field carries
+             one; x (int) defaults to the numeric keyboard and
+             label (str) to the alpha keyboard; tapping x's
+             toggle flips the mode, keeps the typed value, and
+             returns focus to the field — and text typed with
+             the alpha keyboard still drives overload selection
+             (x=hello highlights (str x)), while toggling back
+             to numeric keeps the typed text. */
+          var xEl = form.querySelector("input[data-port-name='x']");
+          var labelEl = form.querySelector("input[data-port-name='label']");
+          if (!xEl || !labelEl) fails.push("missing x or label field for the keyboard-toggle checks");
+          else {
+            if (form.querySelectorAll(".kb-toggle").length !== form.querySelectorAll("input").length) fails.push("not every single-line field has a keyboard toggle");
+            if (xEl.dataset.kbMode !== "num") fails.push("x field default keyboard: got mode " + xEl.dataset.kbMode + ", want num (int)");
+            if (xEl.getAttribute("inputmode") !== "numeric") fails.push("x field default inputmode: got " + xEl.getAttribute("inputmode") + ", want numeric");
+            if (labelEl.dataset.kbMode !== "alpha") fails.push("label field default keyboard: got mode " + labelEl.dataset.kbMode + ", want alpha (str)");
+            var xBtn = xEl.parentElement ? xEl.parentElement.querySelector(".kb-toggle") : null;
+            if (!xBtn) fails.push("x field has no keyboard toggle button");
+            else {
+              if (xBtn.textContent !== "ABC") fails.push("x toggle label in numeric mode: got " + JSON.stringify(xBtn.textContent) + ", want ABC");
+              setField("x", "5");
+              xBtn.click();
+              if (xEl.dataset.kbMode !== "alpha") fails.push("after toggle, x mode: got " + xEl.dataset.kbMode + ", want alpha");
+              if (xEl.value !== "5") fails.push("toggle lost the typed value: x = " + JSON.stringify(xEl.value) + ", want \"5\"");
+              /* Focus can only land in a rendered form: the
+                 suite auto-runs at load with the Workbench
+                 hidden, where focus() is a no-op, so the
+                 focus-return check applies only when the form
+                 is actually on screen. */
+              if (xEl.offsetParent !== null && document.activeElement !== xEl) fails.push("toggle did not return focus to the x field");
+              if (xBtn.textContent !== "123") fails.push("x toggle label in alpha mode: got " + JSON.stringify(xBtn.textContent) + ", want 123");
+              /* unit is still filled from the num-overload step
+                 above, and a filled field counts against
+                 overloads that do not take it — clear it so
+                 x=hello alone selects (str x), as a real run
+                 with only x filled would. */
+              setField("unit", "");
+              setField("x", "hello");
+              if (selIdx() !== 2) fails.push("highlight after typing hello with the alpha keyboard: got " + selIdx() + ", want 2 (str x)");
+              xBtn.click();
+              if (xEl.dataset.kbMode !== "num") fails.push("after toggling back, x mode: got " + xEl.dataset.kbMode + ", want num");
+              if (xEl.value !== "hello") fails.push("toggling back lost the typed text: x = " + JSON.stringify(xEl.value) + ", want \"hello\"");
+            }
+          }
+          setField("x", ""); setField("unit", ""); setField("label", "apples"); setField("count", "3");
+          if (selIdx() !== 3) fails.push("live highlight after label+count: got " + selIdx() + ", want 3");
+          setField("label", ""); setField("count", "");
+          if (selIdx() !== -1) fails.push("live highlight after clearing every field: got " + selIdx() + ", want -1 (none)");
+        } catch (e) { fails.push("building the demo.pick form threw: " + (e && e.message || e)); }
+        try { currentFile = savedFile; currentId = savedId; buildForm(); } catch (e) { /* the next open rebuilds the form anyway */ }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "demo.pick: 4 signatures, no note/warning in the box · sys.str.format: 3 signatures · demo.count_words: no display · highlight picks int / num / str / pair from filled values, none for blank, no-fit, or ambiguous · the built form highlights live as fields change and clears with them · union-only fields show “Optional” inline with name and type, with no Optional hint below · every field has a keyboard toggle: int defaults numeric, str defaults alpha, a toggle flips the mode keeping the typed value and focus, alpha-typed text still selects (str x), and toggling back keeps the text" };
+      }
+    },
+    {
+      name: "cards.Card proof transpiles to all four targets, and the generated JavaScript for names_only matches the interpreter",
+      expected: "cls, method, and names_only each transpile to C#, Python, Java, JavaScript; executed JS returns the same 5 names",
+      run: function (reg) {
+        var fails = [];
+        ["cards.names_only", "cards.Card.label", "cards.Card"].forEach(function (id) {
+          ["cs", "py", "java", "js"].forEach(function (lang) {
+            try {
+              var r = transpileFile(reg[id], lang, reg);
+              if (!r.code || !r.code.trim().length || !Object.keys(r.map).length) fails.push(id + " to " + lang + " came back empty");
+            } catch (e) { fails.push(id + " to " + lang + ": " + e.message); }
+          });
+        });
+        /* §5c: names_only's csv.parse now resolves to the
+           sys.str.parse library mapp (§5b), so the sys
+           primitive-method files are assembled first, as in the
+           executed-tests bundle. Assertions unchanged. */
+        var parts = [];
+        Object.keys(reg).forEach(function (id) {
+          var e2 = reg[id];
+          if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg).code);
+        });
+        parts.push(transpileFile(reg["cards.Card.label"], "js", reg).code, transpileFile(reg["cards.names_only"], "js", reg).code);
+        var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__cardJs = " + defName(reg["cards.names_only"], "js") + "(" + JSON.stringify(SAMPLE_CSV) + "); } catch (e) { window.__cardJsError = String(e && e.message || e); }\n})();";
+        var sc = document.createElement("script");
+        sc.textContent = driver;
+        document.body.appendChild(sc);
+        var out = window.__cardJs, gerr = window.__cardJsError;
+        if (sc.remove) sc.remove();
+        delete window.__cardJs;
+        delete window.__cardJsError;
+        var want = ["Ember Drake", "Moss Sprite", "Broken Relic", "", "Glass Knight"];
+        var jsOk = !!out && eq(out.names, want) && out.count === 5;
+        if (!jsOk) fails.push("executed JS: " + (gerr || JSON.stringify(out)));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "12 transpilations non-empty · executed JS names match, count = 5", note: "C#, Python, and Java outputs are checked for non-empty code and a line map here; they are executed outside the browser during verification." };
+      }
+    },
+    {
+      name: "sys.str.split: plain form splits the manual-split cases plus é, a wrong-type receiver errors naming the type, and no sys identifier is emitted in any target",
+      expected: "13/13 cases through sys.str.split(txt, sep) (case 12: empty separator returns [txt] — the library guard, not the built-in's per-character split); a number receiver errors at the call line naming str; 4 transpilations non-empty with no standalone sys token, no class Sys / Sys. / sys_str_split / sysStrSplit (header comment excluded)",
+      run: function (reg) {
+        var entry = reg["sys.str.split"];
+        if (!entry) return { pass: false, actual: "sys.str.split is not in the registry" };
+        var probe = parseFile(
+          "ns demo\n" +
+          "mapp sys_split_probe\n" +
+          "  in str txt, str sep\n" +
+          "  out lst str parts\n" +
+          "  parts = sys.str.split(txt, sep)\n" +
+          "  ret\n");
+        /* Step 10 (§5d): the probe returns r directly — the plain
+           form now returns the single out value, exactly as the
+           shorthand does (see evalCall's primitive-receiver path),
+           so there is no .parts bundle to read. The 13 cases and
+           their expected values are unchanged. */
+        var cases = [
+          ["the quick brown fox jumps over", " ", ["the", "quick", "brown", "fox", "jumps", "over"]],
+          ["", " ", [""]],
+          [" a b ", " ", ["", "a", "b", ""]],
+          ["a  b   c", " ", ["a", "", "b", "", "", "c"]],
+          ["a::b::c", "::", ["a", "b", "c"]],
+          ["a,b,c", "::", ["a,b,c"]],
+          ["one", " ", ["one"]],
+          ["a,,b,", ",", ["a", "", "b", ""]],
+          ["a:b::c", "::", ["a:b", "c"]],
+          ["a::", "::", ["a", ""]],
+          ["aaa", "aa", ["", "a"]],
+          ["abc", "", ["abc"]],
+          ["café au lait", " ", ["café", "au", "lait"]]
+        ];
+        var okCount = 0, fails = [];
+        cases.forEach(function (c, i) {
+          try {
+            var b = invoke(probe, named({ txt: c[0], sep: c[1] }), gtCtx(reg), 1);
+            if (eq(b.parts, c[2])) okCount++;
+            else fails.push("case " + (i + 1) + " got " + JSON.stringify(b.parts));
+          } catch (e) { fails.push("case " + (i + 1) + " threw: " + e.message); }
+        });
+        var wrongType = "";
+        try { invoke(probe, named({ txt: 5, sep: " " }), gtCtx(reg), 1); wrongType = "no error"; }
+        catch (e) { wrongType = (e.csLine && e.message.indexOf("str") >= 0) ? "line " + e.csLine + ", naming str" : e.message; }
+        var scanFails = [];
+        ["cs", "py", "java", "js"].forEach(function (lang) {
+          try {
+            var code = transpileFile(entry, lang, reg).code;
+            var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+            if (!body.trim().length) { scanFails.push(lang + " came back empty"); return; }
+            if (/\bsys\b/.test(body)) scanFails.push(lang + " has a standalone sys token");
+            if (/class Sys\b/.test(body) || /Sys\./.test(body)) scanFails.push(lang + " emits a Sys class or Sys. name");
+            if (body.indexOf("sys_str_split") >= 0 || body.indexOf("sysStrSplit") >= 0) scanFails.push(lang + " emits a sys-prefixed function name");
+          } catch (e) { scanFails.push(lang + ": " + e.message); }
+        });
+        var pass = okCount === cases.length && wrongType.indexOf("line ") === 0 && scanFails.length === 0;
+        return {
+          pass: pass,
+          actual: okCount + " / " + cases.length + " cases" + (fails.length ? " (" + fails.join("; ") + ")" : "") + " · wrong-type receiver: " + wrongType + " · Decision 2 scan: " + (scanFails.length ? scanFails.join("; ") : "clean in C#, Python, Java, JavaScript"),
+          note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the other transpiler tests."
+        };
+      }
+    },
+    {
+      name: "an error in a mapp reports the CShort source line",
+      expected: "the error carries CShort line 5 (the count = missing_name line)",
+      run: function (reg) {
+        var entry = parseFile(BROKEN_MAPP);
+        try {
+          invoke(entry, named({ txt: "x" }), gtCtx(reg), 1);
+        } catch (e) {
+          return { pass: e.csLine === 5, actual: "line " + e.csLine + " — " + e.message };
+        }
+        return { pass: false, actual: "no error was thrown" };
+      }
+    },
+    {
+      name: "sys.str.trim: plain form trims the §6.1 cases, a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "5/5 cases through sys.str.trim(txt) — \"  hello  \" → \"hello\", tab/newline/CR trimmed, \"\" and \"   \" → \"\", and \"\\fhello\\f\" stays untrimmed (the library trims space/tab/CR/LF only); a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str txt\n  out str r\n  r = sys.str.trim(txt)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt\n  out str r\n  r = sys.str.trim(txt)\n  ret\n";
+        var cases = [["  hello  ", "hello"], ["\t\n hi \r\n", "hi"], ["", ""], ["   ", ""], ["\fhello\f", "\fhello\f"]].map(function (p) { return { src: src, args: { txt: p[0] }, want: p[1] }; });
+        var res = sysCases(reg, "sys.str.trim", cases, { src: wrongSrc, args: { txt: 5 }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.upper: plain form uppercases the §6.1 cases (ASCII a–z only), a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "3/3 cases through sys.str.upper(txt) — \"Hello, World! 123\" → \"HELLO, WORLD! 123\", \"café\" → \"CAFé\" (ASCII-only deviation), \"\" → \"\"; a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str txt\n  out str r\n  r = sys.str.upper(txt)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt\n  out str r\n  r = sys.str.upper(txt)\n  ret\n";
+        var cases = [["Hello, World! 123", "HELLO, WORLD! 123"], ["café", "CAFé"], ["", ""]].map(function (p) { return { src: src, args: { txt: p[0] }, want: p[1] }; });
+        var res = sysCases(reg, "sys.str.upper", cases, { src: wrongSrc, args: { txt: 5 }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.lower: plain form lowercases the §6.1 cases (ASCII A–Z only), a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "2/2 cases through sys.str.lower(txt) — \"Hello, World! 123\" → \"hello, world! 123\", \"CAFÉ\" → \"cafÉ\" (ASCII-only deviation); a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str txt\n  out str r\n  r = sys.str.lower(txt)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt\n  out str r\n  r = sys.str.lower(txt)\n  ret\n";
+        var cases = [["Hello, World! 123", "hello, world! 123"], ["CAFÉ", "cafÉ"]].map(function (p) { return { src: src, args: { txt: p[0] }, want: p[1] }; });
+        var res = sysCases(reg, "sys.str.lower", cases, { src: wrongSrc, args: { txt: 5 }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.contains: plain form finds substrings per §6.1, a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "4/4 cases through sys.str.contains(txt, x) — (\"the quick brown fox\", \"quick\") → true, (\"abc\", \"z\") → false, (\"abc\", \"\") → true, (\"aaa\", \"aa\") → true; a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str txt, str x\n  out bln r\n  r = sys.str.contains(txt, x)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt, str x\n  out bln r\n  r = sys.str.contains(txt, x)\n  ret\n";
+        var cases = [["the quick brown fox", "quick", true], ["abc", "z", false], ["abc", "", true], ["aaa", "aa", true]].map(function (p) { return { src: src, args: { txt: p[0], x: p[1] }, want: p[2] }; });
+        var res = sysCases(reg, "sys.str.contains", cases, { src: wrongSrc, args: { txt: 5, x: "a" }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.lst.contains: plain form finds list items per §6.1, a wrong-type receiver errors naming lst, and no sys identifier is emitted in any target",
+      expected: "4/4 cases through sys.lst.contains(items, x) — ([a, b, c], \"b\") → true, ([1, 2, 3], 2) → true, ([a], \"z\") → false, ([], \"a\") → false; a string receiver errors at the call line naming lst; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in lst any items, any x\n  out bln r\n  r = sys.lst.contains(items, x)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in str items, str x\n  out bln r\n  r = sys.lst.contains(items, x)\n  ret\n";
+        var cases = [
+          { src: src, args: { items: ["a", "b", "c"], x: "b" }, want: true },
+          { src: src, args: { items: [1, 2, 3], x: 2 }, want: true },
+          { src: src, args: { items: ["a"], x: "z" }, want: false },
+          { src: src, args: { items: [], x: "a" }, want: false }
+        ];
+        var res = sysCases(reg, "sys.lst.contains", cases, { src: wrongSrc, args: { items: "abc", x: "a" }, typeWord: "lst" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.replace: plain form replaces every occurrence per §6.1 (empty old is a guard), a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "3/3 cases through sys.str.replace(txt, old, repl) — (\"a  b   c\", \"  \", \" \") → \"a b  c\", (\"aaa\", \"aa\", \"b\") → \"ba\", (\"abc\", \"\", \"-\") → \"abc\" (the library guard, not the built-in's \"a-b-c\"); a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str txt, str o, str n\n  out str r\n  r = sys.str.replace(txt, o, n)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt, str o, str n\n  out str r\n  r = sys.str.replace(txt, o, n)\n  ret\n";
+        var cases = [["a  b   c", "  ", " ", "a b  c"], ["aaa", "aa", "b", "ba"], ["abc", "", "-", "abc"]].map(function (p) { return { src: src, args: { txt: p[0], o: p[1], n: p[2] }, want: p[3] }; });
+        var res = sysCases(reg, "sys.str.replace", cases, { src: wrongSrc, args: { txt: 5, o: "a", n: "b" }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.lst.join: plain form joins per §6.1 (default separator included), a wrong-type receiver errors naming lst, and no sys identifier is emitted in any target",
+      expected: "4/4 cases through sys.lst.join(items, sep) — ([a, b, c], \", \") → \"a, b, c\", ([], \", \") → \"\", ([x], \"-\") → \"x\", and ([a, b]) with no separator → \"a, b\" (the default); a string receiver errors at the call line naming lst; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in lst str items, str sep\n  out str r\n  r = sys.lst.join(items, sep)\n  ret\n";
+        var defSrc = "ns demo\nmapp probe\n  in lst str items\n  out str r\n  r = sys.lst.join(items)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in str items, str sep\n  out str r\n  r = sys.lst.join(items, sep)\n  ret\n";
+        var cases = [
+          { src: src, args: { items: ["a", "b", "c"], sep: ", " }, want: "a, b, c" },
+          { src: src, args: { items: [], sep: ", " }, want: "" },
+          { src: src, args: { items: ["x"], sep: "-" }, want: "x" },
+          { src: defSrc, args: { items: ["a", "b"] }, want: "a, b" }
+        ];
+        var res = sysCases(reg, "sys.lst.join", cases, { src: wrongSrc, args: { items: "abc", sep: "," }, typeWord: "lst" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.format: plain form fills placeholders per §6.1 across the 1/2/3-value overloads, a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "4/4 cases through sys.str.format(fmt, v…) — (\"Hello, {0}\", \"Tom\") → \"Hello, Tom\", (\"Count {0}\", 5) → \"Count 5\" (a number value coerces), (\"{0} {1} {2}\", a, b, c) → \"a b c\", (\"{0} + {1} = {2}\", a, b) → \"a + b = {2}\" (a missing value leaves its placeholder); a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var s1 = "ns demo\nmapp probe\n  in str fmt, any v0\n  out str r\n  r = sys.str.format(fmt, v0)\n  ret\n";
+        var s2 = "ns demo\nmapp probe\n  in str fmt, any v0, any v1\n  out str r\n  r = sys.str.format(fmt, v0, v1)\n  ret\n";
+        var s3 = "ns demo\nmapp probe\n  in str fmt, any v0, any v1, any v2\n  out str r\n  r = sys.str.format(fmt, v0, v1, v2)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int fmt, any v0\n  out str r\n  r = sys.str.format(fmt, v0)\n  ret\n";
+        var cases = [
+          { src: s1, args: { fmt: "Hello, {0}", v0: "Tom" }, want: "Hello, Tom" },
+          { src: s1, args: { fmt: "Count {0}", v0: 5 }, want: "Count 5" },
+          { src: s3, args: { fmt: "{0} {1} {2}", v0: "a", v1: "b", v2: "c" }, want: "a b c" },
+          { src: s2, args: { fmt: "{0} + {1} = {2}", v0: "a", v1: "b" }, want: "a + b = {2}" }
+        ];
+        var res = sysCases(reg, "sys.str.format", cases, { src: wrongSrc, args: { fmt: 5, v0: "a" }, typeWord: "str" });
+        return { pass: res.fails.length === 0, actual: sysActual(res, cases.length), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the sys.str.split test." };
+      }
+    },
+    {
+      name: "sys.str.parse: plain form parses CSV per §6.1 (quoted fields, numeric coercion, empty and header-only text, blank line becomes a row, short row's missing fields absent), a wrong-type receiver errors naming str, and no sys identifier is emitted in any target",
+      expected: "\"name,cost\\nEmber,3\\nMoss,1\" → 2 rows with cost as the numbers 3 and 1; a quoted \"a,b\" stays one field and a doubled quote inside a quoted field becomes one quote; empty text → [] and header-only → []; a field with surrounding spaces is not trimmed (documented deviation); a blank line → a row with an empty first field and its other fields absent; a row shorter than the header → a row with the missing fields absent and its present fields still coerced (cost the number 3); a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var src = "ns demo\nmapp probe\n  in str csv\n  out lst row r\n  r = sys.str.parse(csv)\n  ret\n";
+        var fails = [];
+        function rowsOf(csv) { return runProbe(reg, src, { csv: csv }).bundle.r; }
+        function pair(rows) { return rows.map(function (r) { return [r.name, r.cost]; }); }
+        try {
+          var basic = rowsOf("name,cost\nEmber,3\nMoss,1");
+          if (!eq(pair(basic), [["Ember", 3], ["Moss", 1]])) fails.push("basic got " + JSON.stringify(pair(basic)));
+          if (!(typeof basic[0].cost === "number" && basic[0].cost % 1 === 0)) fails.push("basic cost is not an integer number: " + JSON.stringify(basic[0].cost));
+          var quoted = rowsOf("name,note\nEmber,\"a,b\"\nMoss,\"say \"\"hi\"\"\"");
+          var qp = quoted.map(function (r) { return [r.name, r.note]; });
+          if (!eq(qp, [["Ember", "a,b"], ["Moss", "say \"hi\""]])) fails.push("quoted got " + JSON.stringify(qp));
+          if (!eq(rowsOf(""), [])) fails.push("empty text did not give []");
+          if (!eq(rowsOf("name,cost"), [])) fails.push("header-only did not give []");
+          var spaced = rowsOf("name,cost\n Ember , 3 ");
+          if (!eq(pair(spaced), [[" Ember ", " 3 "]])) fails.push("untrimmed-fields case got " + JSON.stringify(pair(spaced)));
+        } catch (e) { fails.push("threw: " + e.message); }
+        /* §6.1 / §4.2: a blank line becomes a row whose first
+           field is empty and whose remaining fields are absent,
+           and a short row returns a row with its missing fields
+           absent — neither raises from the field loop. */
+        try {
+          var blank = rowsOf("name,cost\nEmber,3\n\nMoss,1");
+          if (blank.length !== 3) fails.push("blank line: expected 3 rows, got " + blank.length);
+          else {
+            if (!eq(pair([blank[0], blank[2]]), [["Ember", 3], ["Moss", 1]])) fails.push("blank line: surrounding rows got " + JSON.stringify(pair([blank[0], blank[2]])));
+            if (blank[1].name !== "") fails.push("blank line: first field should be an empty string, got " + JSON.stringify(blank[1].name));
+            if ("cost" in blank[1]) fails.push("blank line: cost should be absent, got " + JSON.stringify(blank[1].cost));
+          }
+          var short = rowsOf("name,cost,extra\nEmber,3");
+          if (short.length !== 1) fails.push("short row: expected 1 row, got " + short.length);
+          else {
+            if (short[0].name !== "Ember") fails.push("short row: name got " + JSON.stringify(short[0].name));
+            if (!(typeof short[0].cost === "number" && short[0].cost === 3)) fails.push("short row: cost should be the number 3, got " + JSON.stringify(short[0].cost));
+            if ("extra" in short[0]) fails.push("short row: extra should be absent, got " + JSON.stringify(short[0].extra));
+          }
+        } catch (e) { fails.push("blank/short threw: " + e.message); }
+        var wrongSrc = "ns demo\nmapp probe\n  in int csv\n  out lst row r\n  r = sys.str.parse(csv)\n  ret\n";
+        var we = probeError(reg, wrongSrc, { csv: 5 });
+        if (!we || we.message.indexOf("sys.str.parse needs a ") !== 0 || !we.csLine) fails.push("wrong-type receiver: " + (we ? we.message : "no error"));
+        var scanFail = sysScan(reg, "sys.str.parse");
+        if (scanFail) fails.push("Decision 2 scan: " + scanFail);
+        return {
+          pass: fails.length === 0,
+          actual: fails.length ? fails.join("; ") : "basic / quoted / escape / empty / header-only / untrimmed cases pass · blank line → row with an empty first field and cost absent · short row → missing field absent, present cost still the number 3 · wrong-type receiver errors at line " + (we && we.csLine) + " naming str · Decision 2 scan clean in C#, Python, Java, JavaScript",
+          note: "Blank-line and short-row behaviour follows §6.1 / §4.2: the field loop stops at the end of a short vals list, so fields the line did not supply are simply never assigned to the row."
+        };
+      }
+    },
+    {
+      name: "shorthand switch: every shorthand resolves to its library file, proven by the §3.4 discriminators",
+      expected: "txt.split(\"\") on \"abc\" → [\"abc\"], txt.replace(\"\", \"-\") on \"abc\" → \"abc\", and txt.trim() on \"\\fhello\\f\" → \"\\fhello\\f\" unchanged (the library answers, not the old built-in's); shorthand and plain form agree for split / upper / join / contains / format; csv.parse (member read) returns the sys.str.parse rows; txt.len() is an error naming the .len member read",
+      run: function (reg) {
+        var fails = [];
+        function one(src, args, key, want, label) {
+          try {
+            var b = runProbe(reg, src, args).bundle;
+            if (!eq(b[key], want)) fails.push(label + " got " + JSON.stringify(b[key]) + ", want " + JSON.stringify(want));
+          } catch (e) { fails.push(label + " threw: " + e.message); }
+        }
+        one("ns demo\nmapp probe\n  in str txt\n  out lst str a\n  a = txt.split(\"\")\n  ret\n", { txt: "abc" }, "a", ["abc"], "split(\"\") discriminator");
+        one("ns demo\nmapp probe\n  in str txt\n  out str a\n  a = txt.replace(\"\", \"-\")\n  ret\n", { txt: "abc" }, "a", "abc", "replace(\"\") discriminator");
+        one("ns demo\nmapp probe\n  in str txt\n  out str a\n  a = txt.trim()\n  ret\n", { txt: "\fhello\f" }, "a", "\fhello\f", "trim() form-feed discriminator");
+        one("ns demo\nmapp probe\n  in str txt\n  out lst str a, lst str b\n  a = txt.split(\" \")\n  b = sys.str.split(txt, \" \")\n  ret\n", { txt: "a b c" }, "a", ["a", "b", "c"], "split shorthand value");
+        try {
+          var both = runProbe(reg, "ns demo\nmapp probe\n  in str txt\n  out lst str a, lst str b\n  a = txt.split(\" \")\n  b = sys.str.split(txt, \" \")\n  ret\n", { txt: "a b c" }).bundle;
+          if (!eq(both.a, both.b)) fails.push("split shorthand " + JSON.stringify(both.a) + " ≠ plain " + JSON.stringify(both.b));
+        } catch (e) { fails.push("split shorthand/plain threw: " + e.message); }
+        one("ns demo\nmapp probe\n  in str txt\n  out str a\n  a = txt.upper()\n  ret\n", { txt: "café" }, "a", "CAFé", "upper shorthand");
+        one("ns demo\nmapp probe\n  in lst str items\n  out str a\n  a = items.join(\"-\")\n  ret\n", { items: ["a", "b"] }, "a", "a-b", "join shorthand");
+        one("ns demo\nmapp probe\n  in str txt\n  out bln a\n  a = txt.contains(\"quick\")\n  ret\n", { txt: "the quick brown fox" }, "a", true, "contains shorthand");
+        one("ns demo\nmapp probe\n  in str fmt, any v\n  out str a\n  a = fmt.format(v)\n  ret\n", { fmt: "Hi {0}", v: "Tom" }, "a", "Hi Tom", "format shorthand");
+        try {
+          var rows = runProbe(reg, "ns demo\nmapp probe\n  in str csv\n  out lst row a\n  a = csv.parse\n  ret\n", { csv: "name,cost\nEmber,3" }).bundle.a;
+          var prs = rows.map(function (r) { return [r.name, r.cost]; });
+          if (!eq(prs, [["Ember", 3]])) fails.push("csv.parse member read got " + JSON.stringify(prs));
+        } catch (e) { fails.push("csv.parse member read threw: " + e.message); }
+        var lenErr = probeError(reg, "ns demo\nmapp probe\n  in str txt\n  out int a\n  a = txt.len()\n  ret\n", { txt: "abc" });
+        if (!lenErr || lenErr.message.indexOf("txt.len()") < 0 || lenErr.message.indexOf(".len is syntax") < 0) fails.push("txt.len(): " + (lenErr ? lenErr.message : "no error"));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "discriminators give the library answers ([\"abc\"], \"abc\", \"\\fhello\\f\") · shorthand = plain form for split, and upper / join / contains / format shorthands resolve to their sys.* files · csv.parse returns [[Ember, 3]] · txt.len() errors naming the .len read" };
+      }
+    },
+    {
+      name: "host removal: the checker warns naming the sys.* replacement, and the removed built-ins error naming the replacement at run and transpile time",
+      expected: "the dependency checker reports txt.split(...) as a warning naming sys.str.split and items.add(...) as a warning naming the append syntax, while a plain-form sys.str.split(...) file checks clean; at run time items.add(x), string.format(...), and txt.len() each error naming the replacement, and txt.split(...) with sys.str.split removed from the registry errors naming sys.str.split in both the interpreter and the transpiler",
+      run: function (reg) {
+        var fails = [];
+        function warnOf(src) {
+          var st = committedStatus({ id: "demo.host_probe", kind: "mapp", source: src });
+          return st.missingDeps || [];
+        }
+        var wSplit = warnOf("ns demo\nmapp host_probe\n  in str txt\n  out lst str r\n  r = txt.split(\" \")\n  ret\n");
+        if (!(wSplit.length === 1 && wSplit[0].indexOf("Warning:") === 0 && wSplit[0].indexOf("sys.str.split") >= 0)) fails.push("checker split warning: " + JSON.stringify(wSplit));
+        var wAdd = warnOf("ns demo\nmapp host_probe\n  in lst str items\n  out lst str r\n  r = items.add(\"x\")\n  ret\n");
+        if (!(wAdd.length === 1 && wAdd[0].indexOf("Warning:") === 0 && wAdd[0].indexOf("items[] += x") >= 0)) fails.push("checker add warning: " + JSON.stringify(wAdd));
+        var wClean = warnOf("ns demo\nmapp host_probe\n  in str txt\n  out lst str r\n  r = sys.str.split(txt, \" \")\n  ret\n");
+        if (wClean.length) fails.push("checker plain-form warnings: " + JSON.stringify(wClean));
+        var addErr = probeError(reg, "ns demo\nmapp probe\n  in lst str items, str x\n  out lst str a\n  items app x\n  a = items.add(x)\n  ret\n", { items: ["a"], x: "b" });
+        if (!addErr || addErr.message.indexOf("items.add(...)") < 0 || addErr.message.indexOf("items[] += x") < 0) fails.push("items.add run error: " + (addErr ? addErr.message : "no error"));
+        var fmtErr = probeError(reg, "ns demo\nmapp probe\n  in str dummy\n  out str a\n  a = string.format(\"Hi {0}\", \"Tom\")\n  ret\n", { dummy: "x" });
+        if (!fmtErr || fmtErr.message.indexOf("string.format(...) is gone") < 0 || fmtErr.message.indexOf("sys.str.format") < 0) fails.push("string.format run error: " + (fmtErr ? fmtErr.message : "no error"));
+        var lenErr = probeError(reg, "ns demo\nmapp probe\n  in str txt\n  out int a\n  a = txt.len()\n  ret\n", { txt: "abc" });
+        if (!lenErr || lenErr.message.indexOf("use txt.len") < 0) fails.push("txt.len() run error: " + (lenErr ? lenErr.message : "no error"));
+        var regNoSplit = {};
+        Object.keys(reg).forEach(function (k) { if (k !== "sys.str.split") regNoSplit[k] = reg[k]; });
+        var splitSrc = "ns demo\nmapp probe\n  in str txt\n  out lst str a\n  a = txt.split(\" \")\n  ret\n";
+        var noLibErr = probeError(reg, splitSrc, { txt: "a b" }, regNoSplit);
+        if (!noLibErr || noLibErr.message.indexOf("sys.str.split") < 0) fails.push("split with no library file, interpreter: " + (noLibErr ? noLibErr.message : "no error"));
+        var noLibTErr = null;
+        try { transpileFile(parseFile(splitSrc), "js", regNoSplit); } catch (e) { noLibTErr = e; }
+        if (!noLibTErr || noLibTErr.message.indexOf("sys.str.split") < 0) fails.push("split with no library file, transpiler: " + (noLibTErr ? noLibTErr.message : "no error"));
+        var addTErr = null;
+        try { transpileFile(parseFile("ns demo\nmapp probe\n  in lst str items, str x\n  out lst str a\n  a = items.add(x)\n  ret\n"), "js", reg); } catch (e) { addTErr = e; }
+        if (!addTErr || addTErr.message.indexOf("items[] += x") < 0) fails.push("items.add transpile error: " + (addTErr ? addTErr.message : "no error"));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "checker warnings name sys.str.split and the append syntax, plain form checks clean · run errors name the replacement for add / string.format / len() · split with no sys.str.split in the registry errors naming sys.str.split in interpreter and transpiler · items.add transpiles to the same error" };
+      }
+    },
+    {
+      name: "row literal: named, positional 0-based, inferred, nested, and empty rows, with dynamic assignment, wth, and value equality",
+      expected: "new d name as \"Ember\" cost as 3 b reads back .name \"Ember\" / .cost 3; new d \"Ember\" 3 b reads .0 \"Ember\" / .1 3 (also via r at 1); inferred new d name cost b takes the variables; a nested row reads .stats.hp 10; new d b is empty (a missing field reads nul); mixing named and unnamed is an error naming the row; r[k] as 3 sets the field named by the string variable; r wth cost as 5 copies without touching the original; eq compares field by field; the desktop new { … } spelling and the new row d … b alias build the same row; a positional read out of range errors naming the position and the field count; the row probe transpiles to all four targets",
+      run: function (reg) {
+        var fails = [];
+        function bnd(src, args) { return runProbe(reg, src, args || { dummy: "x" }).bundle; }
+        var H = "ns demo\nmapp probe\n  in str dummy\n";
+        try {
+          var namedB = bnd(H + "  out str n, int c\n  r = new d name as \"Ember\" cost as 3 b\n  n = r.name\n  c = r.cost\n  ret\n");
+          if (!(namedB.n === "Ember" && namedB.c === 3)) fails.push("named got " + JSON.stringify(namedB));
+          var posB = bnd(H + "  out str a, int c, int d\n  r = new d \"Ember\" 3 b\n  a = r.0\n  c = r.1\n  d = r at 1\n  ret\n");
+          if (!(posB.a === "Ember" && posB.c === 3 && posB.d === 3)) fails.push("positional got " + JSON.stringify(posB));
+          var infB = bnd(H + "  out str n, int c\n  name = \"Ember\"\n  cost = 3\n  r = new d name cost b\n  n = r.name\n  c = r.cost\n  ret\n");
+          if (!(infB.n === "Ember" && infB.c === 3)) fails.push("inferred got " + JSON.stringify(infB));
+          var nestB = bnd(H + "  out int hp, int mp\n  r = new d name as \"Ember\" stats as new d hp as 10 mp as 5 b b\n  hp = r.stats.hp\n  mp = r.stats.mp\n  ret\n");
+          if (!(nestB.hp === 10 && nestB.mp === 5)) fails.push("nested got " + JSON.stringify(nestB));
+          var emptyB = bnd(H + "  out any m\n  r = new d b\n  m = r.missing\n  ret\n");
+          if (emptyB.m !== null && emptyB.m !== undefined) fails.push("empty row missing field got " + JSON.stringify(emptyB.m));
+          var dynB = bnd(H + "  out int c\n  r = new d b\n  k = \"cost\"\n  r[k] as 3\n  c = r.cost\n  ret\n");
+          if (dynB.c !== 3) fails.push("dynamic assignment got " + JSON.stringify(dynB));
+          var wthB = bnd(H + "  out int a, int b\n  r = new d name as \"Ember\" cost as 3 b\n  r2 = r wth cost as 5\n  a = r.cost\n  b = r2.cost\n  ret\n");
+          if (!(wthB.a === 3 && wthB.b === 5)) fails.push("wth got " + JSON.stringify(wthB));
+          var eqB = bnd(H + "  out bln a, bln c\n  r = new d name as \"Ember\" cost as 3 b\n  s = new d name as \"Ember\" cost as 3 b\n  t = new d name as \"Ember\" cost as 4 b\n  a = r eq s\n  c = r eq t\n  ret\n");
+          if (!(eqB.a === true && eqB.c === false)) fails.push("eq got " + JSON.stringify(eqB));
+          var deskB = bnd(H + "  out str n, int c\n  r = new { name as \"Ember\" cost as 3 }\n  n = r.name\n  c = r.cost\n  ret\n");
+          if (!(deskB.n === "Ember" && deskB.c === 3)) fails.push("desktop new { } got " + JSON.stringify(deskB));
+          var aliasB = bnd(H + "  out str n, int c\n  r = new row d name as \"Ember\" cost as 3 b\n  n = r.name\n  c = r.cost\n  ret\n");
+          if (!(aliasB.n === "Ember" && aliasB.c === 3)) fails.push("new row d alias got " + JSON.stringify(aliasB));
+        } catch (e) { fails.push("threw: " + e.message); }
+        var mixErr = probeError(reg, H + "  out str n\n  r = new d name as \"Ember\" 3 b\n  n = r.name\n  ret\n", { dummy: "x" });
+        if (!mixErr || mixErr.message.indexOf("mix named and unnamed") < 0) fails.push("mixing: " + (mixErr ? mixErr.message : "no error"));
+        var oorErr = probeError(reg, H + "  out str a\n  r = new d \"Ember\" 3 b\n  a = r.5\n  ret\n", { dummy: "x" });
+        if (!oorErr || oorErr.message.indexOf("Row position 5 is out of range") < 0 || oorErr.message.indexOf("2 fields") < 0) fails.push("out of range:" + (oorErr ? oorErr.message : "no error"));
+        var rowEntry = null;
+        try { rowEntry = parseFile(H + "  out str n\n  r = new d name as \"Ember\" cost as 3 b\n  n = r.name\n  ret\n"); } catch (e) { fails.push("row probe parse: " + e.message); }
+        if (rowEntry) ["cs", "py", "java", "js"].forEach(function (lang) {
+          try { var code = transpileFile(rowEntry, lang, reg).code; if (!code || !code.trim().length) fails.push("row literal to " + lang + " came back empty"); }
+          catch (e) { fails.push("row literal to " + lang + ": " + e.message); }
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "named / positional (.0, .1, r at 1) / inferred / nested / empty all read back as expected · mixing errors naming the row · r[k] as 3 sets cost · wth copies (3 stays 3, copy is 5) · eq true for same fields, false for a different cost · desktop and alias spellings build the same row · position 5 errors naming the position and the 2 fields · 4 transpilations non-empty", note: "C#, Python, and Java outputs are checked for non-empty code here; they are executed outside the browser during verification." };
+      }
+    },
+    {
+      name: "append syntax: desktop items[] += x and alpha items app x append the same way, and the bare += trap is an error",
+      expected: "[a, b] then items[] += \"c\" → [a, b, c], and the alpha spelling items app \"c\" → [a, b, c] (one statement, two spellings); bare items += \"c\" on a list is an error naming the append syntax, never a silent string; items app on a non-list errors naming the list requirement; number += and string += still compound as before",
+      run: function (reg) {
+        var fails = [];
+        function bnd(src, args) { return runProbe(reg, src, args).bundle; }
+        try {
+          var desk = bnd("ns demo\nmapp probe\n  in lst str items\n  out lst str r\n  items[] += \"c\"\n  r = items\n  ret\n", { items: ["a", "b"] });
+          if (!eq(desk.r, ["a", "b", "c"])) fails.push("desktop got " + JSON.stringify(desk.r));
+          var alpha = bnd("ns demo\nmapp probe\n  in lst str items\n  out lst str r\n  items app \"c\"\n  r = items\n  ret\n", { items: ["a", "b"] });
+          if (!eq(alpha.r, ["a", "b", "c"])) fails.push("alpha got " + JSON.stringify(alpha.r));
+          var comp = bnd("ns demo\nmapp probe\n  in str dummy\n  out int a, str b\n  n = 5\n  n += 3\n  a = n\n  s = \"a\"\n  s += \"b\"\n  b = s\n  ret\n", { dummy: "x" });
+          if (!(comp.a === 8 && comp.b === "ab")) fails.push("number/string += got " + JSON.stringify(comp));
+        } catch (e) { fails.push("threw: " + e.message); }
+        var trapErr = probeError(reg, "ns demo\nmapp probe\n  in lst str items\n  out lst str r\n  items += \"c\"\n  r = items\n  ret\n", { items: ["a", "b"] });
+        if (!trapErr || trapErr.message.indexOf("does not append to it") < 0 || trapErr.message.indexOf("items app") < 0) fails.push("+= trap: " + (trapErr ? trapErr.message : "no error"));
+        var nonListErr = probeError(reg, "ns demo\nmapp probe\n  in str txt\n  out str r\n  txt app \"c\"\n  r = txt\n  ret\n", { txt: "ab" });
+        if (!nonListErr || nonListErr.message.indexOf("to be a list") < 0) fails.push("app on a string: " + (nonListErr ? nonListErr.message : "no error"));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "desktop [a, b, c] · alpha [a, b, c] · bare list += errors naming 'items app …' / 'items[] += …' · app on a string errors naming the list requirement · n += 3 → 8 and s += \"b\" → \"ab\" still work" };
+      }
+    },
+    {
+      name: "Decision 5: pro and itl classes refuse an undeclared method in the plain form and in the transpiler, with their own wording (the class-errors test covers pri / pub in the interpreter)",
+      expected: "a pro class refuses demo.Guard.knock(g) in the interpreter naming pro, and its shorthand transpilation errors naming pro; an itl class refuses demo.Vault.peek(v) in the interpreter naming itl, and its shorthand transpilation errors naming itl; a pri class's plain form transpilation errors naming pri; a declared pri method and a pub class's plain form both transpile to non-empty code",
+      run: function (reg) {
+        var fails = [];
+        var reg5 = {};
+        Object.keys(reg).forEach(function (k) { reg5[k] = reg[k]; });
+        reg5["demo.Safe"] = parseFile("ns demo\npri cls Safe\n  in str name\n  use mapp open\n");
+        reg5["demo.Safe.open"] = parseFile("ns demo Safe\nmapp open\n  out str r\n  r = \"opened\"\n  ret\n");
+        reg5["demo.Safe.shout"] = parseFile("ns demo Safe\nmapp shout\n  out str r\n  r = \"shouted\"\n  ret\n");
+        reg5["demo.Guard"] = parseFile("ns demo\npro cls Guard\n  in str name\n");
+        reg5["demo.Guard.knock"] = parseFile("ns demo Guard\nmapp knock\n  out str r\n  r = \"knocked\"\n  ret\n");
+        reg5["demo.Vault"] = parseFile("ns demo\nitl cls Vault\n  in str name\n");
+        reg5["demo.Vault.peek"] = parseFile("ns demo Vault\nmapp peek\n  out str r\n  r = \"peeked\"\n  ret\n");
+        reg5["demo.Open"] = parseFile("ns demo\ncls Open\n  in str name\n");
+        reg5["demo.Open.extra"] = parseFile("ns demo Open\nmapp extra\n  out str r\n  r = \"extra\"\n  ret\n");
+        function probe5(body) { return parseFile("ns demo\nmapp gate_probe\n  out str res\n" + body + "  ret\n"); }
+        function iErr(entry) { try { invoke(entry, [], gtCtx(reg5), 1); return null; } catch (e) { return e; } }
+        function tErr(entry) { try { transpileFile(entry, "js", reg5); return null; } catch (e) { return e; } }
+        function tOk(entry) { try { var c = transpileFile(entry, "js", reg5).code; return !!(c && c.trim().length); } catch (e) { return false; } }
+        var proPlain = iErr(probe5("  g = new demo.Guard(name: \"x\")\n  a = demo.Guard.knock(g)\n  res = a.r\n"));
+        if (!proPlain || proPlain.message.indexOf("pro class demo.Guard") < 0) fails.push("pro plain interpreter: " + (proPlain ? proPlain.message : "no error"));
+        var itlPlain = iErr(probe5("  v = new demo.Vault(name: \"x\")\n  a = demo.Vault.peek(v)\n  res = a.r\n"));
+        if (!itlPlain || itlPlain.message.indexOf("itl class demo.Vault") < 0) fails.push("itl plain interpreter: " + (itlPlain ? itlPlain.message : "no error"));
+        var proT = tErr(probe5("  g = new demo.Guard(name: \"x\")\n  a = g.knock()\n  res = a.r\n"));
+        if (!proT || proT.message.indexOf("pro class demo.Guard") < 0) fails.push("pro transpile: " + (proT ? proT.message : "no error"));
+        var itlT = tErr(probe5("  v = new demo.Vault(name: \"x\")\n  a = v.peek()\n  res = a.r\n"));
+        if (!itlT || itlT.message.indexOf("itl class demo.Vault") < 0) fails.push("itl transpile: " + (itlT ? itlT.message : "no error"));
+        var priPlainT = tErr(probe5("  s = new demo.Safe(name: \"x\")\n  a = demo.Safe.shout(s)\n  res = a.r\n"));
+        if (!priPlainT || priPlainT.message.indexOf("pri class demo.Safe") < 0) fails.push("pri plain transpile: " + (priPlainT ? priPlainT.message : "no error"));
+        if (!tOk(probe5("  s = new demo.Safe(name: \"x\")\n  a = s.open()\n  res = a.r\n"))) fails.push("pri declared transpile did not emit");
+        if (!tOk(probe5("  o = new demo.Open(name: \"x\")\n  a = demo.Open.extra(o)\n  res = a.r\n"))) fails.push("pub plain transpile did not emit");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "pro plain + itl plain refused in the interpreter naming pro / itl · pro + itl shorthand refused in the transpiler with the same wording · pri plain refused in the transpiler naming pri · declared pri method and pub plain form both emit code" };
+      }
+    },
+    {
+      name: "list ops (Decision 6): app / prp / pop / pul work at both ends, both append spellings agree, empty-list pop and pul error, and psh / shf do not parse",
+      expected: "starting from [b, c]: app \"d\", prp \"a\", then [] += \"e\" leaves [a, b, c, d, e]; last = items pop → \"e\" and first = items pul → \"a\", leaving [b, c, d]; pop and pul on an empty list each error naming the empty list; pop on a non-list errors naming the list requirement; items psh \"b\" and r = items shf are parse errors (stray token) — neither word is a keyword; the combined probe transpiles to all four targets and its generated JavaScript, when executed, matches the interpreter",
+      run: function (reg) {
+        var fails = [];
+        var combined = "ns demo\nmapp probe\n  in str dummy\n  out lst str res, str first, str last\n  items = [\"b\", \"c\"]\n  items app \"d\"\n  items prp \"a\"\n  items[] += \"e\"\n  last = items pop\n  first = items pul\n  res = items\n  first = first\n  last = last\n  ret\n";
+        var interpB = null;
+        try {
+          interpB = runProbe(reg, combined, { dummy: "x" }).bundle;
+          if (!eq(interpB.res, ["b", "c", "d"]) || interpB.first !== "a" || interpB.last !== "e") fails.push("combined got " + JSON.stringify(interpB));
+        } catch (e) { fails.push("combined threw: " + e.message); }
+        var popErr = probeError(reg, "ns demo\nmapp probe\n  in str dummy\n  out str r\n  items = []\n  r = items pop\n  ret\n", { dummy: "x" });
+        if (!popErr || popErr.message.indexOf("the list is empty") < 0) fails.push("empty pop: " + (popErr ? popErr.message : "no error"));
+        var pulErr = probeError(reg, "ns demo\nmapp probe\n  in str dummy\n  out str r\n  items = []\n  r = items pul\n  ret\n", { dummy: "x" });
+        if (!pulErr || pulErr.message.indexOf("the list is empty") < 0) fails.push("empty pul: " + (pulErr ? pulErr.message : "no error"));
+        var nonListErr = probeError(reg, "ns demo\nmapp probe\n  in str txt\n  out str r\n  r = txt pop\n  ret\n", { txt: "ab" });
+        if (!nonListErr || nonListErr.message.indexOf("pop needs a list") < 0) fails.push("pop on a string: " + (nonListErr ? nonListErr.message : "no error"));
+        var pshErr = null, shfErr = null;
+        try { parseFile("ns demo\nmapp probe\n  in str dummy\n  out lst str r\n  items = [\"a\"]\n  items psh \"b\"\n  r = items\n  ret\n"); } catch (e) { pshErr = e; }
+        if (!pshErr || pshErr.message.indexOf("stray token") < 0) fails.push("psh: " + (pshErr ? pshErr.message : "parsed without an error"));
+        try { parseFile("ns demo\nmapp probe\n  in str dummy\n  out str r\n  items = [\"a\"]\n  r = items shf\n  ret\n"); } catch (e) { shfErr = e; }
+        if (!shfErr || shfErr.message.indexOf("stray token") < 0) fails.push("shf: " + (shfErr ? shfErr.message : "parsed without an error"));
+        var entry = null;
+        try { entry = parseFile(combined); } catch (e) { fails.push("combined parse: " + e.message); }
+        if (entry) {
+          ["cs", "py", "java"].forEach(function (lang) {
+            try { var code = transpileFile(entry, lang, reg).code; if (!code || !code.trim().length) fails.push("list ops to " + lang + " came back empty"); }
+            catch (e) { fails.push("list ops to " + lang + ": " + e.message); }
+          });
+          try {
+            var parts = [];
+            Object.keys(reg).forEach(function (id) { var e2 = reg[id]; if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg).code); });
+            parts.push(transpileFile(entry, "js", reg).code);
+            var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__listOpsJs = " + defName(entry, "js") + "(\"x\"); } catch (e) { window.__listOpsJsError = String(e && e.message || e); }\n})();";
+            var sc = document.createElement("script");
+            sc.textContent = driver;
+            document.body.appendChild(sc);
+            var jsOut = window.__listOpsJs, jsErr = window.__listOpsJsError;
+            if (sc.remove) sc.remove();
+            delete window.__listOpsJs;
+            delete window.__listOpsJsError;
+            if (!jsOut) fails.push("executed JS produced no result" + (jsErr ? " — " + jsErr : ""));
+            else if (!eq(jsOut, interpB)) fails.push("executed JS " + JSON.stringify(jsOut) + " ≠ interpreter " + JSON.stringify(interpB));
+          } catch (e) { fails.push("executed JS threw: " + e.message); }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "app / prp / [] += / pop / pul leave [b, c, d] with first \"a\" and last \"e\" · empty pop and pul error naming the empty list · pop on a string errors · psh and shf are parse errors · 4 transpilations non-empty · executed JS matches the interpreter", note: "C#, Python, and Java outputs are checked for non-empty code here; JavaScript is executed in this test." };
+      }
+    },
+    {
+      name: "casting (Decision 7): the full cast table, chained as, the desktop (type) x spelling, failed-cast and overflow errors, and truncation warnings in the run output",
+      expected: "\"\" as bln → fal and \"false\" as bln → tru (the empty rule); \"3\" as num → the integer 3, \"3.5\" as num → 3.5, \"-2\" as num → -2; \"3.7\" as int → 3 and \"-3.7\" as int → -3 (truncated toward zero, each with a Cast warning in the run output); 3 as str → \"3\", 3.7 as str → \"3.7\"; 0 as bln → fal, 2 as bln → tru; 3.7 as int → 3 with a warning; tru as str → \"true\", fal as str → \"false\", tru as num → 1, fal as num → 0; an empty list as bln → fal, a non-empty list → tru, a list as str → its display form, a row as str → its display form; myvar as mystring as int assigns the cast (42, and 4.9 → 4 with a warning); (int) x and the alpha q int p x both give 42 for \"42\"; \"abc\" as num errors naming the value and the target type; \"12345678901234567890\" as int errors (overflow is an error, not a clamp); the cast probe transpiles to all four targets and its generated JavaScript matches the interpreter, including the failed-cast error",
+      run: function (reg) {
+        var fails = [];
+        function castVal(expr, outType) {
+          var src = "ns demo\nmapp probe\n  in str dummy\n  out " + outType + " r\n  r = " + expr + "\n  ret\n";
+          return runProbe(reg, src, { dummy: "x" });
+        }
+        var table = [
+          ['"" as bln', "bln", false], ['"false" as bln', "bln", true], ['"hello" as bln', "bln", true],
+          ['"3" as num', "num", 3], ['"3.5" as num', "num", 3.5], ['"-2" as num', "num", -2],
+          ['"3.7" as int', "int", 3], ['"-3.7" as int', "int", -3],
+          ["3 as str", "str", "3"], ["3.7 as str", "str", "3.7"],
+          ["0 as bln", "bln", false], ["2 as bln", "bln", true],
+          ["3.7 as int", "int", 3], ["-3.7 as int", "int", -3],
+          ["tru as str", "str", "true"], ["fal as str", "str", "false"],
+          ["tru as num", "num", 1], ["fal as num", "num", 0],
+          ["5 as num", "num", 5], ["5 as str", "str", "5"]
+        ];
+        table.forEach(function (row) {
+          try {
+            var got = castVal(row[0], row[1]).bundle.r;
+            if (!eq(got, row[2])) fails.push(row[0] + " got " + JSON.stringify(got) + ", want " + JSON.stringify(row[2]));
+          } catch (e) { fails.push(row[0] + " threw: " + e.message); }
+        });
+        try {
+          var intThree = castVal('"3" as num', "num").bundle.r;
+          if (!(intThree === 3 && intThree % 1 === 0)) fails.push("\"3\" as num is not the integer 3: " + JSON.stringify(intThree));
+          var lstEmpty = runProbe(reg, "ns demo\nmapp probe\n  in str dummy\n  out bln r\n  items = []\n  r = items as bln\n  ret\n", { dummy: "x" }).bundle.r;
+          var lstFull = runProbe(reg, "ns demo\nmapp probe\n  in str dummy\n  out bln r\n  items = [\"a\"]\n  r = items as bln\n  ret\n", { dummy: "x" }).bundle.r;
+          var lstStr = runProbe(reg, "ns demo\nmapp probe\n  in str dummy\n  out str r\n  items = [\"a\", \"b\"]\n  r = items as str\n  ret\n", { dummy: "x" }).bundle.r;
+          var rowStr = runProbe(reg, "ns demo\nmapp probe\n  in str dummy\n  out str r\n  row = new d name as \"Ember\" cost as 3 b\n  r = row as str\n  ret\n", { dummy: "x" }).bundle.r;
+          if (lstEmpty !== false || lstFull !== true) fails.push("lst as bln got empty " + lstEmpty + ", full " + lstFull);
+          if (lstStr !== "[a, b]") fails.push("lst as str got " + JSON.stringify(lstStr));
+          if (!(typeof rowStr === "string" && rowStr.indexOf("Ember") >= 0 && rowStr.indexOf("3") >= 0)) fails.push("row as str got " + JSON.stringify(rowStr));
+          var chained = runProbe(reg, "ns demo\nmapp probe\n  in str mystring\n  out int myvar\n  myvar as mystring as int\n  ret\n", { mystring: "42" });
+          if (chained.bundle.myvar !== 42) fails.push("chained as got " + JSON.stringify(chained.bundle));
+          var chainedLossy = runProbe(reg, "ns demo\nmapp probe\n  in str mystring\n  out int myvar\n  myvar as mystring as int\n  ret\n", { mystring: "4.9" });
+          if (chainedLossy.bundle.myvar !== 4) fails.push("chained as (4.9) got " + JSON.stringify(chainedLossy.bundle));
+          if (!(chainedLossy.warnings.length === 1 && chainedLossy.warnings[0].indexOf("truncated toward zero") >= 0)) fails.push("chained as (4.9) warnings: " + JSON.stringify(chainedLossy.warnings));
+          var desk = runProbe(reg, "ns demo\nmapp probe\n  in str x\n  out int r\n  r = (int) x\n  ret\n", { x: "42" }).bundle.r;
+          var deskStmt = runProbe(reg, "ns demo\nmapp probe\n  in str mystring\n  out int myvar\n  myvar = (int) mystring\n  ret\n", { mystring: "42" }).bundle.myvar;
+          var alphaParen = runProbe(reg, "ns demo\nmapp probe\n  in str x\n  out int r\n  r = q int p x\n  ret\n", { x: "42" }).bundle.r;
+          if (desk !== 42 || deskStmt !== 42 || alphaParen !== 42) fails.push("desktop (int) x spellings got " + desk + " / " + deskStmt + " / " + alphaParen);
+          var trunc = castVal('"3.7" as int', "int");
+          if (!(trunc.warnings.length === 1 && trunc.warnings[0].indexOf("Cast warning:") === 0 && trunc.warnings[0].indexOf("\"3.7\" as int") >= 0 && trunc.warnings[0].indexOf("truncated toward zero") >= 0)) fails.push("truncation warning: " + JSON.stringify(trunc.warnings));
+          var numTrunc = castVal("3.7 as int", "int");
+          if (!(numTrunc.warnings.length === 1 && numTrunc.warnings[0].indexOf("3.7 as int") >= 0)) fails.push("num truncation warning: " + JSON.stringify(numTrunc.warnings));
+        } catch (e) { fails.push("threw: " + e.message); }
+        var failLit = probeError(reg, "ns demo\nmapp probe\n  in str dummy\n  out num r\n  r = \"abc\" as num\n  ret\n", { dummy: "x" });
+        if (!failLit || failLit.message !== "\"abc\" cannot be read as num") fails.push("failed cast (literal): " + (failLit ? failLit.message : "no error"));
+        var failVar = probeError(reg, "ns demo\nmapp probe\n  in str x\n  out num r\n  r = x as num\n  ret\n", { x: "abc" });
+        if (!failVar || failVar.message !== "\"abc\" cannot be read as num") fails.push("failed cast (variable): " + (failVar ? failVar.message : "no error"));
+        var over = probeError(reg, "ns demo\nmapp probe\n  in str dummy\n  out int r\n  r = \"12345678901234567890\" as int\n  ret\n", { dummy: "x" });
+        if (!over || over.message !== "\"12345678901234567890\" cannot be read as int") fails.push("overflow: " + (over ? over.message : "no error"));
+        var castEntry = null;
+        try { castEntry = parseFile("ns demo\nmapp probe\n  in str x\n  out int r\n  r = x as int\n  ret\n"); } catch (e) { fails.push("cast probe parse: " + e.message); }
+        if (castEntry) {
+          ["cs", "py", "java"].forEach(function (lang) {
+            try { var code = transpileFile(castEntry, lang, reg).code; if (!code || !code.trim().length) fails.push("cast probe to " + lang + " came back empty"); }
+            catch (e) { fails.push("cast probe to " + lang + ": " + e.message); }
+          });
+          try {
+            var parts = [];
+            Object.keys(reg).forEach(function (id) { var e2 = reg[id]; if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg).code); });
+            parts.push(transpileFile(castEntry, "js", reg).code);
+            var fn = defName(castEntry, "js");
+            var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__castJs = " + fn + "(\"3.7\"); } catch (e) { window.__castJsError = String(e && e.message || e); }\ntry { " + fn + "(\"abc\"); window.__castJsFail = \"no error\"; } catch (e) { window.__castJsFail = String(e && e.message || e); }\n})();";
+            var sc = document.createElement("script");
+            sc.textContent = driver;
+            document.body.appendChild(sc);
+            var jsVal = window.__castJs, jsBuildErr = window.__castJsError, jsFail = window.__castJsFail;
+            if (sc.remove) sc.remove();
+            delete window.__castJs;
+            delete window.__castJsError;
+            delete window.__castJsFail;
+            if (jsVal !== 3) fails.push("executed JS cast \"3.7\" as int got " + JSON.stringify(jsVal) + (jsBuildErr ? " — " + jsBuildErr : ""));
+            if (jsFail !== "\"abc\" cannot be read as int") fails.push("executed JS failed cast: " + JSON.stringify(jsFail));
+          } catch (e) { fails.push("executed JS threw: " + e.message); }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "20/20 cast-table cases · lst / row casts as expected · chained as assigns 42 (and 4.9 → 4 with a truncation warning in the run output) · (int) x, myvar = (int) mystring, and q int p x all give 42 · failed casts error as \"abc\" cannot be read as num · overflow errors naming the value and int · truncation warnings name the cast and the fraction dropped · 4 transpilations non-empty · executed JS matches, including the failed-cast error", note: "C#, Python, and Java outputs are checked for non-empty code here; JavaScript is executed in this test. Overflow is an error, not a clamp — the Step 4 build decision for Decision 7's one open sub-point." };
+      }
+    },
+    {
+      name: "codepoint strings (Decision 7): indexing gives a full character and .len counts codepoints, in the interpreter and in all four transpiled targets",
+      expected: "\"😀\".len is 1 and \"😀\"[0] is \"😀\"; \"a😀b\".len is 3 and \"a😀b\"[1] is \"😀\"; \"café\".len is 4 — as literals and through a variable; sys.str.split on an emoji separator splits on the whole character; the codepoint probe transpiles to all four targets and its generated JavaScript, when executed, matches the interpreter for both \"a😀b\" and \"😀\"",
+      run: function (reg) {
+        var fails = [];
+        function bnd(src, args) { return runProbe(reg, src, args || { dummy: "x" }).bundle; }
+        var H = "ns demo\nmapp probe\n  in str dummy\n";
+        try {
+          var lit = bnd(H + "  out int a, str b, int c, str d, int e\n  a = \"\ud83d\ude00\".len\n  b = \"\ud83d\ude00\"[0]\n  c = \"a\ud83d\ude00b\".len\n  d = \"a\ud83d\ude00b\"[1]\n  e = \"caf\u00e9\".len\n  ret\n");
+          if (!(lit.a === 1 && lit.b === "😀" && lit.c === 3 && lit.d === "😀" && lit.e === 4)) fails.push("literals got " + JSON.stringify(lit));
+          var viaVar = bnd("ns demo\nmapp probe\n  in str txt\n  out int n, str c\n  n = txt.len\n  c = txt[1]\n  ret\n", { txt: "a😀b" });
+          if (!(viaVar.n === 3 && viaVar.c === "😀")) fails.push("via variable got " + JSON.stringify(viaVar));
+          var splitE = bnd("ns demo\nmapp probe\n  in str txt, str sep\n  out lst str r\n  r = sys.str.split(txt, sep)\n  ret\n", { txt: "a😀b", sep: "😀" });
+          if (!eq(splitE.r, ["a", "b"])) fails.push("split on emoji separator got " + JSON.stringify(splitE.r));
+        } catch (e) { fails.push("threw: " + e.message); }
+        var cpEntry = null, cpEntry0 = null;
+        try {
+          cpEntry = parseFile("ns demo\nmapp probe\n  in str txt\n  out int n, str c\n  n = txt.len\n  c = txt[1]\n  ret\n");
+          cpEntry0 = parseFile("ns demo\nmapp probe0\n  in str txt\n  out int n, str c\n  n = txt.len\n  c = txt[0]\n  ret\n");
+        } catch (e) { fails.push("codepoint probe parse: " + e.message); }
+        if (cpEntry) {
+          ["cs", "py", "java"].forEach(function (lang) {
+            try { var code = transpileFile(cpEntry, lang, reg).code; if (!code || !code.trim().length) fails.push("codepoint probe to " + lang + " came back empty"); }
+            catch (e) { fails.push("codepoint probe to " + lang + ": " + e.message); }
+          });
+          try {
+            var parts = [];
+            Object.keys(reg).forEach(function (id) { var e2 = reg[id]; if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg).code); });
+            parts.push(transpileFile(cpEntry, "js", reg).code, transpileFile(cpEntry0, "js", reg).code);
+            var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__cpA = " + defName(cpEntry, "js") + "(\"a😀b\"); window.__cpB = " + defName(cpEntry0, "js") + "(\"😀\"); } catch (e) { window.__cpError = String(e && e.message || e); }\n})();";
+            var sc = document.createElement("script");
+            sc.textContent = driver;
+            document.body.appendChild(sc);
+            var jsA = window.__cpA, jsB = window.__cpB, jsErr = window.__cpError;
+            if (sc.remove) sc.remove();
+            delete window.__cpA;
+            delete window.__cpB;
+            delete window.__cpError;
+            if (!jsA || !jsB) fails.push("executed JS produced no result" + (jsErr ? " — " + jsErr : ""));
+            else {
+              if (!eq(jsA, { n: 3, c: "😀" })) fails.push("executed JS on \"a😀b\" got " + JSON.stringify(jsA));
+              if (!eq(jsB, { n: 1, c: "😀" })) fails.push("executed JS on \"😀\" got " + JSON.stringify(jsB));
+            }
+          } catch (e) { fails.push("executed JS threw: " + e.message); }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "\"😀\".len 1, \"😀\"[0] \"😀\", \"a😀b\".len 3, \"a😀b\"[1] \"😀\", \"café\".len 4 — literals and via a variable · split on \"😀\" gives [a, b] · 4 transpilations non-empty · executed JS matches for \"a😀b\" and \"😀\"", note: "C#, Python, and Java outputs are checked for non-empty code here (their emitters use the codepoint APIs — Rune / codePointAt — per §5a.7); JavaScript is executed in this test." };
+      }
+    },
+    {
+      name: "Decision 8: names are case-sensitive — Test.HelloWorld and test.helloworld are two different mapps",
+      expected: "each parses and registers under its exact id, one caller can call both, and a third casing (Test.helloworld) resolves to neither",
+      run: function (reg) {
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        r2["Test.HelloWorld"] = parseFile("ns Test\nmapp HelloWorld\n  in str txt\n  out str r\n  r = \"upper\"\n  ret\n");
+        r2["test.helloworld"] = parseFile("ns test\nmapp helloworld\n  in str txt\n  out str r\n  r = \"lower\"\n  ret\n");
+        var caller = parseFile("ns probe\nmapp callboth\n  in str txt\n  out str up, str low\n  up = Test.HelloWorld(txt)\n  low = test.helloworld(txt)\n  ret\n");
+        var b = invoke(caller, named({ txt: "x" }), gtCtx(r2), 1);
+        var wrong = null;
+        try { gtInvoke(r2, "Test.helloworld", named({ txt: "x" })); } catch (e) { wrong = e; }
+        var pass = !!b.up && b.up.r === "upper" && !!b.low && b.low.r === "lower" && !!wrong;
+        return { pass: pass, actual: "Test.HelloWorld → " + JSON.stringify(b.up && b.up.r) + " · test.helloworld → " + JSON.stringify(b.low && b.low.r) + " · Test.helloworld → " + (wrong ? "not in the registry, as it must be" : "resolved — a differently-cased name must not resolve") };
+      }
+    },
+    {
+      name: "Decision 8: syntax is case-insensitive — Ns / MAPP / In / STR / As / Qu / D…B parse like their lowercase forms, and string literals keep their case",
+      expected: "the mixed-case probe runs: R is the uppercased input, L is the literal MiXeD untouched, Count reads field A of the D…B row as 7",
+      run: function (reg) {
+        var src = "Ns Demo\nMAPP Shout\n  In Str Txt\n  Out Str R, Str L, Int Count\n  R As sys.str.upper(Txt)\n  L As Qu MiXeD QU\n  W As new D A As 7 B\n  Count As W.A\n  ret\n";
+        var b = runProbe(reg, src, { Txt: "hey" }).bundle;
+        var pass = b.R === "HEY" && b.L === "MiXeD" && b.Count === 7;
+        return { pass: pass, actual: "R = " + JSON.stringify(b.R) + " · L = " + JSON.stringify(b.L) + " · Count = " + JSON.stringify(b.Count) };
+      }
+    },
+    {
+      name: "Decision 8: rename rewrites a header to a mixed-case name — mapp and class alike — under the one shared name rule",
+      expected: "rewriteHeader turns test.helloworld into Test.HelloWorld and cards.card into cards.Card, both parse back under the new ids; the shared rule accepts mixed case and still refuses a leading digit, a space, a leading underscore, and an empty part",
+      run: function (reg) {
+        var mOut = rewriteHeader("ns test\nmapp helloworld\n  in str txt\n  out str r\n  r = txt\n  ret\n", "mapp", "Test.HelloWorld");
+        var mFile = parseFile(mOut);
+        var cOut = rewriteHeader("ns cards\ncls card\n  in str name\n", "cls", "cards.Card");
+        var cFile = parseFile(cOut);
+        var rule = csNamePartOk("Test") && csNamePartOk("HelloWorld") && csNamePartOk("deck_check") &&
+          !csNamePartOk("1bad") && !csNamePartOk("has space") && !csNamePartOk("_lead") && !csNamePartOk("");
+        var pass = mFile.id === "Test.HelloWorld" && cFile.id === "cards.Card" && rule;
+        return { pass: pass, actual: "mapp rename → " + mFile.id + " · class rename → " + cFile.id + " · shared rule (create / rename / checker / sync all call csNamePartOk): " + (rule ? "accepts Test, HelloWorld, deck_check; refuses 1bad, 'has space', _lead, empty" : "MISBEHAVING") };
+      }
+    },
+    {
+      name: "Decision 8: transpilers emit mixed-case names exactly as typed in C#, Python, Java, and JavaScript — and the two casings stay distinct",
+      expected: "Python and JavaScript define Test_HelloWorld, C# and Java put HelloWorld in class Test, test.helloworld generates test_helloworld with no collision, and the generated JavaScript for Test.HelloWorld executes to the interpreter's answer",
+      run: function (reg) {
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        r2["Test.HelloWorld"] = parseFile("ns Test\nmapp HelloWorld\n  in str txt\n  out str r\n  r = sys.str.upper(txt)\n  ret\n");
+        r2["test.helloworld"] = parseFile("ns test\nmapp helloworld\n  in str txt\n  out str r\n  r = sys.str.lower(txt)\n  ret\n");
+        var up = r2["Test.HelloWorld"], low = r2["test.helloworld"];
+        var fails = [];
+        var py = transpileFile(up, "py", r2).code;
+        if (py.indexOf("def Test_HelloWorld(") < 0) fails.push("Python does not define Test_HelloWorld");
+        if (py.indexOf("test_helloworld") >= 0) fails.push("Python folds the two casings together");
+        var pyLow = transpileFile(low, "py", r2).code;
+        if (pyLow.indexOf("def test_helloworld(") < 0) fails.push("Python does not define test_helloworld");
+        var js = transpileFile(up, "js", r2).code;
+        if (js.indexOf("function Test_HelloWorld(") < 0) fails.push("JavaScript does not define Test_HelloWorld");
+        var cs = transpileFile(up, "cs", r2).code;
+        if (cs.indexOf("class Test") < 0 || cs.indexOf("HelloWorld(") < 0) fails.push("C# does not emit class Test / HelloWorld as typed");
+        var jv = transpileFile(up, "java", r2).code;
+        if (jv.indexOf("class Test") < 0 || jv.indexOf("HelloWorld(") < 0) fails.push("Java does not emit class Test / HelloWorld as typed");
+        var parts = [];
+        Object.keys(r2).forEach(function (id) { var e2 = r2[id]; if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", r2).code); });
+        parts.push(js);
+        var driver = "(function () {\n" + parts.join("\n") + "\ntry { window.__d8Js = Test_HelloWorld(\"hey\"); } catch (e) { window.__d8JsError = String(e && e.message || e); }\n})();";
+        var sc = document.createElement("script");
+        sc.textContent = driver;
+        document.body.appendChild(sc);
+        var out = window.__d8Js, gerr = window.__d8JsError;
+        if (sc.remove) sc.remove();
+        delete window.__d8Js; delete window.__d8JsError;
+        if (gerr || out !== "HEY") fails.push("executed JS: " + (gerr || JSON.stringify(out)));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "Python def Test_HelloWorld · JavaScript function Test_HelloWorld · C# / Java class Test with HelloWorld · Python test_helloworld distinct · executed JS Test_HelloWorld(\"hey\") → \"HEY\"", note: "C#, Python, and Java outputs are checked for the as-typed names here; JavaScript is executed in this test." };
+      }
+    },
+    {
+      name: "Decision 8: autostyle restyles each name type and syntax separately, and the styled source still parses",
+      expected: "with namespaces and mapps lower, variables camelCase, and syntax lower, the mixed-case source comes back fully restyled and parses as myns.mymapp; a class takes PascalCase on its own setting; all-off changes nothing",
+      run: function (reg) {
+        var src = "Ns MyNs\nMAPP MyMapp\n  In STR My_Var\n  Out STR Result\n  Result As My_Var\n  ret\n";
+        var styled = applyAutostyleToSource(src, { ns: "lower", mapp: "lower", cls: "pascal", variable: "camel", syntax: "lower" });
+        var want = "ns myns\nmapp mymapp\n  in str myVar\n  out str result\n  result as myVar\n  ret\n";
+        var fails = [];
+        if (styled !== want) fails.push("styled source: " + JSON.stringify(styled));
+        var f = null;
+        try { f = parseFile(styled); } catch (e) { fails.push("styled source does not parse: " + e.message); }
+        if (f && f.id !== "myns.mymapp") fails.push("styled id: " + f.id);
+        var clsStyled = applyAutostyleToSource("ns cards\ncls card\n  in str name\n", { ns: "off", mapp: "off", cls: "pascal", variable: "off", syntax: "off" });
+        if (clsStyled.indexOf("cls Card") < 0) fails.push("class style: " + JSON.stringify(clsStyled));
+        var untouched = applyAutostyleToSource(src, { ns: "off", mapp: "off", cls: "off", variable: "off", syntax: "off" });
+        if (untouched !== src) fails.push("all-off changed the source");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "styled to ns myns / mapp mymapp / myVar / result and parses as myns.mymapp · cls card → cls Card under PascalCase alone · all-off is a no-op" };
+      }
+    },
+    {
+      name: "Decision 9: a file with no ns line is created in the default namespace 'user' — mapp, pipp, and cls — and explicit namespaces are unchanged",
+      expected: "parseFile gives user.count_words, user.tally, and user.Card with nsImplicit set; an explicit ns demo file keeps demo.* with nsImplicit unset; displayNameFor shows the short name + user badge info for user.* and the full name for anything else",
+      run: function (reg) {
+        var fails = [];
+        var m = parseFile("mapp count_words\n  in str txt\n  out str r\n  r = txt\n  ret\n");
+        if (m.id !== "user.count_words" || m.ns !== "user" || !m.nsImplicit) fails.push("mapp: " + m.id + " nsImplicit=" + m.nsImplicit);
+        var p = parseFile("pipp tally\n  in str txt\n  out str result\n  result = txt\n  ret\n");
+        if (p.id !== "user.tally" || !p.nsImplicit) fails.push("pipp: " + p.id + " nsImplicit=" + p.nsImplicit);
+        var c = parseFile("cls Card\n  in str name\n  use mapp label\n");
+        if (c.id !== "user.Card" || !c.nsImplicit) fails.push("cls: " + c.id + " nsImplicit=" + c.nsImplicit);
+        var x = parseFile("ns demo\nmapp count_words\n  in str txt\n  out str r\n  r = txt\n  ret\n");
+        if (x.id !== "demo.count_words" || x.nsImplicit) fails.push("explicit ns changed: " + x.id + " nsImplicit=" + x.nsImplicit);
+        var d1 = displayNameFor("user.count_words");
+        if (d1.short !== "count_words" || !d1.isDefault || d1.ns !== "user" || d1.full !== "user.count_words") fails.push("displayNameFor(user.count_words): " + JSON.stringify(d1));
+        var d2 = displayNameFor("demo.count_words");
+        if (d2.short !== "demo.count_words" || d2.isDefault) fails.push("displayNameFor(demo.count_words): " + JSON.stringify(d2));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "no-ns mapp → user.count_words (nsImplicit) · no-ns pipp → user.tally · no-ns cls → user.Card · explicit ns demo unchanged · user.count_words displays as short 'count_words' with the user badge; demo.count_words displays in full" };
+      }
+    },
+    {
+      name: "Decision 9: the file name follows its header — renaming within 'user' keeps the ns line out, renaming out inserts it, and a taken name is refused naming the conflict",
+      expected: "rewriteHeader renames a no-ns file to user.word_count with still no ns line, to demo.count_words with an ns demo line inserted, and an explicit-ns file into user; planHeaderRename returns the new id when free, a conflict naming user.other when taken, and nothing when the name is unchanged",
+      run: function (reg) {
+        var fails = [];
+        var src = "mapp count_words\n  in str txt\n  out str r\n  r = txt\n  ret\n";
+        var within = rewriteHeader(src, "mapp", "user.word_count");
+        if (/^\s*ns\s/m.test(within)) fails.push("rename within user added an ns line: " + JSON.stringify(within.split("\n")[0]));
+        var wf = null; try { wf = parseFile(within); } catch (e) { fails.push("within-user rename does not parse: " + e.message); }
+        if (wf && wf.id !== "user.word_count") fails.push("within-user rename id: " + wf.id);
+        var out = rewriteHeader(src, "mapp", "demo.count_words");
+        var of = null; try { of = parseFile(out); } catch (e) { fails.push("rename out does not parse: " + e.message); }
+        if (of && of.id !== "demo.count_words") fails.push("rename-out id: " + of.id);
+        if (!/^ns demo$/m.test(out)) fails.push("rename out did not insert the ns line");
+        var into = rewriteHeader("ns demo\nmapp count_words\n  in str txt\n  out str r\n  r = txt\n  ret\n", "mapp", "user.count_words");
+        var inf = null; try { inf = parseFile(into); } catch (e) { fails.push("rename into user does not parse: " + e.message); }
+        if (inf && inf.id !== "user.count_words") fails.push("rename-into-user id: " + inf.id);
+        var free = planHeaderRename("user.count_words", "mapp", "mapp other\n  in str txt\n  out str r\n  r = txt\n  ret\n", ["demo.count_words"]);
+        if (!free.newId || free.newId !== "user.other") fails.push("free rename plan: " + JSON.stringify(free));
+        var taken = planHeaderRename("user.count_words", "mapp", "mapp other\n  in str txt\n  out str r\n  r = txt\n  ret\n", ["user.other", "demo.count_words"]);
+        if (!taken.conflict || taken.conflict !== "user.other" || taken.newId) fails.push("taken rename plan: " + JSON.stringify(taken));
+        var same = planHeaderRename("user.count_words", "mapp", src, ["user.other"]);
+        if (same.newId || same.conflict) fails.push("unchanged plan: " + JSON.stringify(same));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "count_words → user.word_count with no ns line added · → demo.count_words with 'ns demo' inserted · ns demo → user.count_words · plan: free name renames, user.other taken refuses naming user.other, unchanged name is a no-op", note: "planHeaderRename is the exact rule doLibrarySave applies on save; the refusal leaves the stored file and the draft untouched." };
+      }
+    },
+    {
+      name: "Decision 9: an unqualified call resolves in the caller's own namespace first — a demo caller gets demo's helper, not user's",
+      expected: "demo.d9_caller calling d9_helper() returns \"from demo\" in the interpreter, and the transpiled JavaScript calls demo_d9_helper",
+      run: function (reg) {
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        r2["user.d9_helper"] = parseFile("mapp d9_helper\n  in str dummy\n  out str r\n  r = \"from user\"\n  ret\n");
+        r2["demo.d9_helper"] = parseFile("ns demo\nmapp d9_helper\n  in str dummy\n  out str r\n  r = \"from demo\"\n  ret\n");
+        r2["demo.d9_caller"] = parseFile("ns demo\nmapp d9_caller\n  in str dummy\n  out str r\n  h = d9_helper(dummy)\n  r = h.r\n  ret\n");
+        var fails = [];
+        var b = gtInvoke(r2, "demo.d9_caller", named({ dummy: "x" }));
+        if (b.r !== "from demo") fails.push("interpreter: " + JSON.stringify(b.r));
+        var js = transpileFile(r2["demo.d9_caller"], "js", r2).code;
+        if (js.indexOf("demo_d9_helper(") < 0) fails.push("transpiled JS does not call demo_d9_helper");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "interpreter: \"from demo\" (own namespace wins over the default) · transpiled JS calls demo_d9_helper — interpreter and transpiler agree" };
+      }
+    },
+    {
+      name: "Decision 9: an unqualified call falls back to the default namespace, and a fully qualified call still works from anywhere",
+      expected: "cards.d9_caller calling d9_helper() returns \"from user\" in the interpreter and transpiled JavaScript calls user_d9_helper; a text caller writing user.d9_helper(...) in full also returns \"from user\"",
+      run: function (reg) {
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        r2["user.d9_helper"] = parseFile("mapp d9_helper\n  in str dummy\n  out str r\n  r = \"from user\"\n  ret\n");
+        r2["demo.d9_helper"] = parseFile("ns demo\nmapp d9_helper\n  in str dummy\n  out str r\n  r = \"from demo\"\n  ret\n");
+        r2["cards.d9_caller"] = parseFile("ns cards\nmapp d9_caller\n  in str dummy\n  out str r\n  h = d9_helper(dummy)\n  r = h.r\n  ret\n");
+        var fails = [];
+        var b = gtInvoke(r2, "cards.d9_caller", named({ dummy: "x" }));
+        if (b.r !== "from user") fails.push("interpreter fallback: " + JSON.stringify(b.r));
+        var js = transpileFile(r2["cards.d9_caller"], "js", r2).code;
+        if (js.indexOf("user_d9_helper(") < 0) fails.push("transpiled JS does not call user_d9_helper");
+        var fq = runProbe(r2, "ns text\nmapp d9_fq\n  in str dummy\n  out str r\n  h = user.d9_helper(dummy)\n  r = h.r\n  ret\n", { dummy: "x" }).bundle;
+        if (fq.r !== "from user") fails.push("fully qualified: " + JSON.stringify(fq.r));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "interpreter fallback: \"from user\" · transpiled JS calls user_d9_helper · fully qualified user.d9_helper(...) from ns text: \"from user\"" };
+      }
+    },
+    {
+      name: "Decision 9: an unqualified call that is still ambiguous after own-namespace and default is an error naming the candidates — never a guess",
+      expected: "a text caller calling dup() with demo.dup and cards.dup in the library fails in the interpreter with an error naming demo.dup and cards.dup, and transpilation fails with the same candidates named",
+      run: function (reg) {
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        r2["demo.dup"] = parseFile("ns demo\nmapp dup\n  in str dummy\n  out str r\n  r = \"demo\"\n  ret\n");
+        r2["cards.dup"] = parseFile("ns cards\nmapp dup\n  in str dummy\n  out str r\n  r = \"cards\"\n  ret\n");
+        var callerSrc = "ns text\nmapp d9_ambig\n  in str dummy\n  out str r\n  r = dup(dummy)\n  ret\n";
+        var fails = [];
+        var ie = probeError(r2, callerSrc, { dummy: "x" });
+        if (!ie) fails.push("interpreter: no error");
+        else if (ie.message.indexOf("demo.dup") < 0 || ie.message.indexOf("cards.dup") < 0) fails.push("interpreter error does not name both candidates: " + ie.message);
+        var te = null;
+        try { transpileFile(parseFile(callerSrc), "js", r2); } catch (e) { te = e; }
+        if (!te) fails.push("transpiler: no error");
+        else if (te.message.indexOf("demo.dup") < 0 || te.message.indexOf("cards.dup") < 0) fails.push("transpiler error does not name both candidates: " + te.message);
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "interpreter error: " + (ie ? ie.message : "") + " · transpiler error names the same two candidates — no call is guessed" };
+      }
+    },
+    {
+      name: "Decision 10: type-first ports, class fields and typed locals — TipCalc runs in both spellings",
+      expected: "in dbl bill / out str result with a typed local (alpha: dbl tip as …; desktop: dbl tip = …) runs to $5 for a $50 bill; a multi-port line in any v0, any v1 and a compound out lst str parts parse and run; the shipped Card's fields are declared type-first (str name, int cost)",
+      run: function (reg) {
+        var tipSrc = function (decl) {
+          return "mapp TipCalc\n  in dbl bill\n  out str result\n  " + decl + "\n  result = sys.str.format(\"${0}\", tip)\n  ret\n";
+        };
+        var a = runProbe(reg, tipSrc("dbl tip as q bill dv 100 p mu 10"), { bill: 50 }).bundle;
+        var d = runProbe(reg, tipSrc("dbl tip = (bill / 100) * 10"), { bill: 50 }).bundle;
+        var multi = runProbe(reg,
+          "ns demo\nmapp d10_multi\n  in any v0, any v1\n  out lst str parts\n  parts = []\n  parts app sys.str.format(\"{0}{1}\", v0, v1)\n  ret\n",
+          { v0: "a", v1: "b" }).bundle;
+        var card = reg["cards.Card"];
+        var fields = card && card.fields ? card.fields.map(function (f) { return f.type + " " + f.name; }).join(", ") : "no cls";
+        var pass = a.result === "$5" && d.result === "$5" && JSON.stringify(multi.parts) === "[\"ab\"]" && fields === "str name, int cost";
+        return { pass: pass, actual: "alpha " + a.result + " · desktop " + d.result + " · multi " + JSON.stringify(multi.parts) + " · Card fields: " + fields };
+      }
+    },
+    {
+      name: "Decision 10: the old name-first form is a check error naming the type-first form",
+      expected: "in bill dbl and a name-first class field both fail at the check stage, naming the type-first spelling to write instead",
+      run: function (reg) {
+        var e1 = null, e2 = null;
+        try { parseFile("ns demo\nmapp old1\n  in bill dbl\n  out str r\n  ret\n"); } catch (e) { e1 = e; }
+        try { parseFile("ns cards\ncls OldCard\n  in name str\n"); } catch (e) { e2 = e; }
+        var ok = !!e1 && e1.stage === "check" && e1.message.indexOf("type-first") >= 0 && e1.message.indexOf("'dbl bill'") >= 0 &&
+                 !!e2 && e2.stage === "check" && e2.message.indexOf("type-first") >= 0;
+        return { pass: ok, actual: "port: " + (e1 ? e1.message : "no error") + " · field: " + (e2 ? e2.message : "no error") };
+      }
+    },
+    {
+      name: "Decision 10: assigning the wrong type to a typed local or an out port is a check error",
+      expected: "dbl tip given a str value, and an out str port given an int, both fail at the check stage naming the variable, the declared type, and the value's type",
+      run: function (reg) {
+        var e1 = probeError(reg, "ns demo\nmapp d10_bad1\n  in dbl bill\n  out str r\n  dbl tip as \"hello\"\n  r = \"x\"\n  ret\n", { bill: 50 });
+        var e2 = probeError(reg, "ns demo\nmapp d10_bad2\n  in int x\n  out str r\n  r = 42\n  ret\n", { x: 1 });
+        var ok = !!e1 && e1.stage === "check" && e1.message.indexOf("Type mismatch") === 0 && e1.message.indexOf("'tip'") >= 0 && e1.message.indexOf("dbl") >= 0 && e1.message.indexOf("str") >= 0 &&
+                 !!e2 && e2.stage === "check" && e2.message.indexOf("Type mismatch") === 0 && e2.message.indexOf("'r'") >= 0;
+        return { pass: ok, actual: "local: " + (e1 ? e1.message : "no error") + " · port: " + (e2 ? e2.message : "no error") };
+      }
+    },
+    {
+      name: "Decision 11: bare ret returns all the outs in declared order; an early ret leaves unassigned outs nul",
+      expected: "outs declared x, y, z come back in that order with their values (assignment order does not matter); a ret taken before y is assigned returns y as nul",
+      run: function (reg) {
+        var b = runProbe(reg,
+          "ns demo\nmapp d11_order\n  in int v\n  out int x, str y, int z\n  z = v * 2\n  x = v\n  y = \"mid\"\n  ret\n",
+          { v: 3 }).bundle;
+        var e = runProbe(reg,
+          "ns demo\nmapp d11_early\n  in int v\n  out int x, str y\n  x = v\n  if v gt 0\n    ret\n  y = \"late\"\n  ret\n",
+          { v: 3 }).bundle;
+        var keys = Object.keys(b).join(",");
+        var pass = keys === "x,y,z" && b.x === 3 && b.y === "mid" && b.z === 6 && e.x === 3 && e.y === null;
+        return { pass: pass, actual: "order " + keys + " = " + JSON.stringify(b) + " · early " + JSON.stringify(e) };
+      }
+    },
+    {
+      name: "Decision 11: ret with values is a check error in a mapp — and a get field still returns its ret value",
+      expected: "ret result in a mapp fails at the check stage with the bare-ret message (which notes the get-field exception); the shipped Card's get is_expensive still answers through its ret value",
+      run: function (reg) {
+        var err = null;
+        try { parseFile("ns demo\nmapp d11_bad\n  in int v\n  out int r\n  r = v\n  ret r\n"); } catch (e) { err = e; }
+        var getSrc = "ns demo\nmapp d11_getprobe\n  in int c\n  out bln r\n  card = new cards.Card(name: \"A\", cost: c)\n  r = card.is_expensive\n  ret\n";
+        var probe = runProbe(reg, getSrc, { c: 150 }).bundle;
+        var probe2 = runProbe(reg, getSrc, { c: 5 }).bundle;
+        var ok = !!err && err.stage === "check" && err.message.indexOf("ret takes no values") === 0 && err.message.indexOf("get field") >= 0 &&
+                 probe.r === true && probe2.r === false;
+        return { pass: ok, actual: "mapp ret: " + (err ? err.message : "no error") + " · is_expensive(150) " + probe.r + " · is_expensive(5) " + probe2.r };
+      }
+    },
+    {
+      name: "Debug messages: the typed-local trap names the line, the token, and the fix",
+      expected: "tip dbl as … fails at the check stage on its own line (line 5), pointing at the dbl token, with the message that locals don't take a type there and the type-first form to write instead",
+      run: function (reg) {
+        var err = null;
+        try {
+          parseFile("mapp TipCalc\n  in dbl bill\n  out str result\n\n  tip dbl as q bill dv 100 p mu 10\n  result = sys.str.format(\"${0}\", tip)\n  ret\n");
+        } catch (e) { err = e; }
+        var ok = !!err && err.stage === "check" && err.csLine === 5 && err.csToken === "dbl" &&
+                 err.message.indexOf("Local variables don't take a type here") === 0 && err.message.indexOf("dbl tip as") >= 0;
+        return { pass: ok, actual: err ? ("stage " + err.stage + " · line " + err.csLine + " · token " + err.csToken + " · " + err.message) : "no error" };
+      }
+    },
+    {
+      name: "Debug messages: an unknown name suggests the closest match, and a name in another namespace suggests the qualified form",
+      expected: "reslut (a typo of the out port result) suggests 'result'; calling validate_cards unqualified from another namespace names cards.validate_cards as the qualified form",
+      run: function (reg) {
+        var e1 = probeError(reg, "ns demo\nmapp dbg1\n  in str v\n  out str result\n  result = reslut\n  ret\n", { v: "x" });
+        var e2 = probeError(reg, "ns probe\nmapp dbg2\n  in str csv\n  out int n\n  got = validate_cards(csv)\n  n = 0\n  ret\n", { csv: "x" });
+        var m1 = e1 ? (e1.message + " | " + (e1.hint || "")) : "no error";
+        var m2 = e2 ? (e2.message + " | " + (e2.hint || "")) : "no error";
+        var ok = m1.indexOf("Did you mean 'result'?") >= 0 && m2.indexOf("cards.validate_cards") >= 0;
+        return { pass: ok, actual: "typo: " + m1 + " · other ns: " + m2 };
+      }
+    },
+    {
+      name: "Debug messages: a wrong argument count lists the overloads, and a host-method call names its sys.* replacement",
+      expected: "too many values for sys.str.format lists its overloads in type-first form; calling .format() on a string (the old host-method shape) names sys.str.format as the replacement",
+      run: function (reg) {
+        var e1 = probeError(reg, "ns demo\nmapp dbg3\n  in str v\n  out str r\n  r = sys.str.format(\"{0}{1}{2}{3}\", v, v, v, v)\n  ret\n", { v: "x" });
+        var e2 = probeError(reg, "ns demo\nmapp dbg4\n  in str v\n  out str r\n  r = v.format()\n  ret\n", { v: "3" });
+        var m1 = e1 ? e1.message : "no error";
+        var m2 = e2 ? (e2.message + " | " + (e2.hint || "")) : "no error";
+        var ok = m1.indexOf("overloads") >= 0 && m1.indexOf("(any v0, any v1)") >= 0 && m2.indexOf("sys.str.format") >= 0;
+        return { pass: ok, actual: "argc: " + m1 + " · host: " + m2 };
+      }
+    },
+    {
+      name: "Port lines accumulate: each in / out line adds its ports — the two-port TipCalc runs",
+      expected: "two separate in lines give the ports bill, percent in that order (not just the last line's); TipCalc with bill 50 and percent 15 returns $7.5; two separate out lines give both outs",
+      run: function (reg) {
+        var src = "mapp TipCalc\n  in dbl bill\n  in dbl percent\n  out str result\n  Dbl tip as q bill dv 100 p mu percent\n  result as sys.str.format(\"${0}\", tip)\n  ret\n";
+        var entry = parseFile(src);
+        var ins = entry.inPorts.map(function (p) { return p.name; }).join(",");
+        var b = runProbe(reg, src, { bill: 50, percent: 15 }).bundle;
+        var two = runProbe(reg,
+          "ns demo\nmapp port_lines2\n  in int v\n  out int a\n  out str b\n  a = v * 2\n  b = \"done\"\n  ret\n",
+          { v: 3 }).bundle;
+        var pass = ins === "bill,percent" && b.result === "$7.5" && two.a === 6 && two.b === "done";
+        return { pass: pass, actual: "in ports: " + ins + " · TipCalc " + JSON.stringify(b) + " · two outs " + JSON.stringify(two) };
+      }
+    }
+  ];
+
+  function runGoldenTests() {
+    var reg = buildRegistry();
+    resultsEl.innerHTML = "";
+    var passed = 0;
+    var list = document.createElement("ul");
+    list.className = "golden-list";
+    TESTS.forEach(function (t) {
+      var r;
+      try { r = t.run(reg); }
+      catch (e) { r = { pass: false, actual: "threw: " + (e && e.message ? e.message : String(e)) + (e && e.csLine ? " (CShort line " + e.csLine + ")" : "") }; }
+      if (r.pass) passed++;
+      var li = document.createElement("li");
+      li.className = "golden-item";
+      var dot = document.createElement("span");
+      dot.className = "gdot " + (r.pass ? "pass" : "fail");
+      dot.setAttribute("aria-hidden", "true");
+      var body = document.createElement("div");
+      var head = document.createElement("div");
+      var nm = document.createElement("span");
+      nm.className = "golden-name";
+      nm.textContent = t.name;
+      var st = document.createElement("span");
+      st.className = "golden-status " + (r.pass ? "pass" : "fail");
+      st.textContent = r.pass ? "Pass" : "Fail";
+      head.appendChild(nm);
+      head.appendChild(st);
+      var det = document.createElement("div");
+      det.className = "golden-detail";
+      det.textContent = "expected: " + t.expected + " · actual: " + r.actual;
+      body.appendChild(head);
+      body.appendChild(det);
+      if (r.note) {
+        var nt = document.createElement("div");
+        nt.className = "golden-note";
+        nt.textContent = r.note;
+        body.appendChild(nt);
+      }
+      li.appendChild(dot);
+      li.appendChild(body);
+      list.appendChild(li);
+    });
+    var sum = document.createElement("p");
+    sum.className = "status-line" + (passed === TESTS.length ? " ok" : "");
+    sum.textContent = passed + " of " + TESTS.length + " golden tests passed.";
+    resultsEl.appendChild(sum);
+    resultsEl.appendChild(list);
+    if (summaryEl) summaryEl.textContent = passed + " / " + TESTS.length + " passed";
+  }
+
+  runBtn.addEventListener("click", runGoldenTests);
+  runGoldenTests();
+})();

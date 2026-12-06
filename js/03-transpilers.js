@@ -1,0 +1,2067 @@
+
+"use strict";
+/* ============================================================
+   LAYER 2 — EXECUTION (transpiler back end)
+   Responsibility: the second back end off the same Layer 1 AST —
+   emitters for C#, Python, Java, and JavaScript, each producing
+   code plus a line map back to CShort source lines.
+   Boundary: no DOM, no storage, no UI. Member calls resolve
+   through the registry (§5b shorthand switch, in emitCall /
+   emitE here and their interpreter twins) or are pure syntax
+   (.len, via lenEmit) — there are no built-in methods any more
+   (host removal, §5e / Step 12): a call with no library entry
+   is a transpile-time error naming its sys.* replacement (or
+   the append syntax, for add). It reads the registry and
+   session sources assembled by Layer 3 and is called by
+   Layer 3 — it never reaches into the UI itself.
+   ============================================================ */
+var LANGS = {
+  cs: { label: "C#", ext: "cs" },
+  py: { label: "Python", ext: "py" },
+  java: { label: "Java", ext: "java" },
+  js: { label: "JavaScript", ext: "js" }
+};
+/* (The tPascal / tCamel case converters are gone: Decision 8 —
+   generated names are emitted exactly as typed, below.) */
+function tBase(w, lang) {
+  var m = {
+    cs: { str: "string", int: "int", lng: "long", dbl: "double", flt: "float", dec: "decimal", bln: "bool", chr: "char", row: "dynamic", any: "dynamic", num: "double", obj: "dynamic" },
+    py: { str: "str", int: "int", lng: "int", dbl: "float", flt: "float", dec: "Decimal", bln: "bool", chr: "str", row: "dict", any: "Any", num: "float", obj: "Any" },
+    java: { str: "String", int: "int", lng: "long", dbl: "double", flt: "float", dec: "double", bln: "boolean", chr: "char", row: "Map<String, Object>", any: "Object", num: "double", obj: "Object" },
+    js: { str: "string", int: "number", lng: "number", dbl: "number", flt: "number", dec: "number", bln: "boolean", chr: "string", row: "object", any: "*", num: "number", obj: "*" }
+  };
+  return (m[lang] && m[lang][w]) || (lang === "py" ? "Any" : lang === "cs" ? "dynamic" : lang === "java" ? "Object" : "*");
+}
+function tBoxed(t) { return { int: "Integer", long: "Long", double: "Double", float: "Float", boolean: "Boolean", char: "Character" }[t] || t; }
+function tType(typeStr, lang) {
+  var parts = String(typeStr || "any").split(" ");
+  /* A class type (cards.Card) is carried in every target the way a
+     row is: a field map / dictionary / dynamic object, with the
+     __cls type tag and __v version inside it. No CShort namespace
+     name is emitted as an identifier (emitter non-leak rule). */
+  if (parts[0].indexOf(".") > 0) return lang === "java" ? "Map<String, Object>" : lang === "cs" ? "dynamic" : lang === "py" ? "dict" : "object";
+  if (parts[0] === "lst") {
+    var el = tType(parts.slice(1).join(" ") || "any", lang);
+    if (lang === "cs") return "List<" + el + ">";
+    if (lang === "py") return "list[" + el + "]";
+    if (lang === "java") return "List<" + tBoxed(el) + ">";
+    return "Array";
+  }
+  if (parts[0] === "dct") { return lang === "cs" ? "Dictionary<string, dynamic>" : lang === "py" ? "dict" : lang === "java" ? "Map<String, Object>" : "object"; }
+  return tBase(parts[0], lang);
+}
+function portKind(p) {
+  if (!p) return { kind: "scalar" };
+  if (p.type.indexOf("lst") === 0) { var e = p.type.split(" ")[1] || "any"; return { kind: "lst", elemKind: e === "row" ? "row" : "scalar" }; }
+  if (p.type === "row") return { kind: "row" };
+  if (p.type === "str") return { kind: "str" };
+  return { kind: "scalar" };
+}
+function Em(lang) { this.lang = lang; this.lines = []; }
+Em.prototype.add = function (text, csLine, ind) {
+  var pad = "", unit = this.lang === "py" ? "    " : "  ";
+  for (var i = 0; i < (ind || 0); i++) pad += unit;
+  this.lines.push({ text: pad + text, cs: csLine || null });
+};
+Em.prototype.result = function () {
+  var map = {}, lines = this.lines;
+  lines.forEach(function (l, i) { if (l.cs) { (map[l.cs] = map[l.cs] || []).push(i + 1); } });
+  return { code: lines.map(function (l) { return l.text; }).join("\n") + "\n", map: map };
+};
+function findEntry(parts, ctx) {
+  if (!parts) return null;
+  if (parts.length >= 3) {
+    var cand3 = parts[parts.length - 3] + "." + parts[parts.length - 2] + "." + parts[parts.length - 1];
+    if (ctx.registry[cand3] && ctx.registry[cand3].kind !== "cls") return ctx.registry[cand3];
+  }
+  if (parts.length >= 2) {
+    var cand = parts[parts.length - 2] + "." + parts[parts.length - 1];
+    if (ctx.registry[cand] && ctx.registry[cand].kind !== "cls") return ctx.registry[cand];
+  }
+  if (parts.length === 1) {
+    /* Decision 9: the transpiler twin of evalCall's rule — an
+       unqualified call resolves in the file's own namespace
+       first, then the default namespace ("user"); if neither
+       has it but the short name exists elsewhere, transpiling
+       stops with an error naming the candidates, exactly as
+       the interpreter refuses to guess. */
+    var callerNs = ctx.file ? ctx.file.ns : null;
+    var uq = resolveUnqualified(ctx.registry, parts[0], callerNs);
+    if (uq.id) return ctx.registry[uq.id];
+    if (uq.candidates.length) throw CSError("Transpiler: " + unqualifiedProblemText(parts[0], callerNs, uq.candidates), null);
+  }
+  return null;
+}
+/* Overloads of one mapp share a base generated name; overloads
+   after the first get a numeric suffix (Label2, label_2, ...),
+   since Python and JavaScript cannot overload by signature. */
+function ovSuffix(entry, lang) {
+  var idx = entry && typeof entry._ovIdx === "number" ? entry._ovIdx : 0;
+  if (idx <= 0) return "";
+  return (lang === "py" ? "_" : "") + (idx + 1);
+}
+/* sys.* primitive methods (sys migration Step 2, Decision 2):
+   a method on a primitive type (ns sys str → class str) emits
+   with the sys namespace dropped from every generated name — the
+   method lives in a class named after the type only (str), and
+   Python / JavaScript use str_split. No sys identifier
+   is ever emitted into generated code. primClassOf returns the
+   primitive class name for any primitive-receiver method;
+   isSysPrim narrows that to sys.* methods, whose names drop the
+   namespace. */
+var PRIM_CLASS_TYPES = { str: true, chr: true, int: true, num: true, dbl: true, flt: true, lng: true, dec: true, bool: true, bln: true, lst: true, row: true };
+function primClassOf(entry) { return entry && entry.className && PRIM_CLASS_TYPES[entry.className] ? entry.className : null; }
+function isSysPrim(entry) { return !!(entry && entry.ns === "sys" && primClassOf(entry)); }
+/* Decision 8: generated names carry the CShort name exactly as
+   typed, in every target — no PascalCase / camelCase / lowercase
+   conversion. Names are case-sensitive, so a case-converting
+   scheme would collapse two different mapps (Test.HelloWorld and
+   test.helloworld) onto one generated name and break the second;
+   as-typed emission keeps them distinct and keeps a mixed-case
+   name working transpiled exactly as it works interpreted. The
+   per-target shapes are the old ones minus the case folding:
+   C# / Java qualify with the namespace as the wrapper class,
+   Python / JavaScript join the parts with underscores. */
+function wrapperClassOf(file) { return isSysPrim(file) ? file.className : file.ns; }
+function callName(entry, lang) {
+  var sfx = ovSuffix(entry, lang);
+  if (entry.className) {
+    if (isSysPrim(entry)) {
+      if (lang === "cs") return entry.className + "." + entry.className + entry.name + sfx;
+      if (lang === "java") return entry.className + "." + entry.className + "_" + entry.name + sfx;
+      if (lang === "py") return entry.className + "_" + entry.name + sfx;
+      return entry.className + "_" + entry.name + sfx;
+    }
+    if (lang === "cs") return entry.ns + "." + entry.className + entry.name + sfx;
+    if (lang === "java") return entry.ns + "." + entry.className + "_" + entry.name + sfx;
+    if (lang === "py") return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+    return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+  }
+  if (lang === "cs") return entry.ns + "." + entry.name + sfx;
+  if (lang === "java") return entry.ns + "." + entry.name + sfx;
+  if (lang === "py") return entry.ns + "_" + entry.name + sfx;
+  return entry.ns + "_" + entry.name + sfx;
+}
+function defName(entry, lang) {
+  var sfx = ovSuffix(entry, lang);
+  if (entry.className) {
+    if (isSysPrim(entry)) {
+      /* C# / Java definition names never carried the namespace
+         (the method in the type's class) — only Python and
+         JavaScript prefixed it, so only they differ here. */
+      if (lang === "py") return entry.className + "_" + entry.name + sfx;
+      if (lang === "js") return entry.className + "_" + entry.name + sfx;
+    }
+    if (lang === "cs") return entry.className + entry.name + sfx;
+    if (lang === "java") return entry.className + "_" + entry.name + sfx;
+    if (lang === "py") return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+    return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+  }
+  if (lang === "cs") return entry.name + sfx;
+  if (lang === "java") return entry.name + sfx;
+  if (lang === "py") return entry.ns + "_" + entry.name + sfx;
+  return entry.ns + "_" + entry.name + sfx;
+}
+/* Codepoint strings (§5a.7): .len counts codepoints in every
+   target. Python's len() already counts codepoints (a Python str
+   IS a codepoint sequence), so it is emitted as-is. JavaScript,
+   C#, and Java store strings as UTF-16, where .length / .Length /
+   .length() count code units — a bug under this rule — so those
+   targets route through their HELP helper (csLen / Cs.Len /
+   Cs.len), which counts codepoints for a string (JS [...v],
+   C# string.EnumerateRunes(), Java codePointCount) and keeps the
+   plain count for a list. */
+function lenEmit(objE, lang) {
+  if (lang === "py") return "len(" + objE + ")";
+  if (lang === "js") return "csLen(" + objE + ")";
+  if (lang === "cs") return "Cs.Len(" + objE + ")";
+  return "Cs.len(" + objE + ")";
+}
+/* (No built-in CSV emission any more: csv.parse was the host's
+   built-in read, deleted with the host in §5e / Step 12. The
+   member read now emits the sys.str.parse library call — see
+   emitE's member case — and errors naming sys.str.parse when
+   that file is not in the registry. lenEmit above stays:
+   .len is syntax.) */
+/* Phase 3, piece 2: a field read off a row (Map<String, Object> in
+   Java, dynamic ExpandoObject in C#) has no static type, so using
+   it bare as a boolean (`r.name and ...`) or in a numeric
+   comparison (`r.cost >= 0`) does not compile in Java and throws
+   at runtime in C#. In exactly those two contexts — the operands
+   of and / or / not, and the operands of < > <= >= — a row-member
+   operand is wrapped in Cs.truthy / Cs.Truthy (interpreter
+   truthiness: null false, empty string false, zero false) or
+   Cs.num (numeric value, NaN when not numeric, as in JS).
+   Nothing else is wrapped: typed values keep their old emission,
+   and == / != on a row field is left alone (out of scope here). */
+function isRowMember(node, ctx) {
+  return node && node.t === "member" && node.obj && memberRowish(node, ctx);
+}
+/* Step 16 fix (four-target gate, §6.3): a member read whose
+   receiver is a row value pulled out of a container — a list
+   element (rows[0].name), a nested row field (nest.stats.hp), a
+   positional field of a row, a wth copy, a row literal, a new
+   instance — has no env entry of its own, so the member case's
+   ident-only kind lookup missed it and emitted .name on a Map /
+   Dictionary / dict, which does not compile in Java or C# and
+   raises AttributeError in Python. exprRowish decides whether an
+   expression's value is a row (or a class instance — the same
+   field map in every target), so those reads emit the same key
+   access as a read on a known row variable. */
+function typeWordRowish(t) { var k = kindFromTypeStr(t).kind; return k === "row" || k === "cls"; }
+function exprRowish(o, ctx) {
+  if (!o) return false;
+  if (o.t === "rowlit" || o.t === "new") return true;
+  if (o.t === "ident") { var e = ctx.env[o.name]; return !!e && (e.kind === "row" || e.kind === "cls"); }
+  if (o.t === "wth") return exprRowish(o.obj, ctx);
+  if (o.t === "index") return indexRowish(o, ctx);
+  if (o.t === "member") return exprRowish(o.obj, ctx);
+  return false;
+}
+function indexRowish(idx, ctx) {
+  var o = idx.obj;
+  if (o.t === "ident") {
+    var vt = (ctx.varTypes || {})[o.name];
+    if (vt && vt.indexOf("lst ") === 0) return typeWordRowish(vt.slice(4));
+    if (vt === "row") return true;
+    var e = ctx.env[o.name];
+    if (e && e.kind === "lst") return e.elemKind === "row" || (e.elemType ? typeWordRowish(e.elemType) : false);
+    return !!(e && e.kind === "row");
+  }
+  if (o.t === "rowlit") return true;
+  return exprRowish(o, ctx);
+}
+function memberRowish(node, ctx) { return exprRowish(node.obj, ctx); }
+/* Java row read: .get("name") when the receiver expression is
+   statically a Map (a row variable, a row literal, a wth copy, an
+   element of a list of rows); a receiver that is only Object
+   statically (a nested row field read, a positional field read)
+   goes through the Cs.fld helper, which casts to a Map first. */
+function javaRowGet(objNode, objE, name, ctx) {
+  var fld = "Cs.fld(" + objE + ", " + JSON.stringify(name) + ")";
+  if (objNode.t === "member") return fld;
+  if (objNode.t === "index") {
+    var io = objNode.obj, lstRow = false;
+    if (io.t === "ident") {
+      var vt = (ctx.varTypes || {})[io.name], ie = ctx.env[io.name];
+      if (vt && vt.indexOf("lst ") === 0) lstRow = typeWordRowish(vt.slice(4));
+      else if (ie && ie.kind === "lst") lstRow = ie.elemKind === "row" || (ie.elemType ? typeWordRowish(ie.elemType) : false);
+    }
+    if (!lstRow) return fld;
+  }
+  return objE + ".get(" + JSON.stringify(name) + ")";
+}
+/* Step 16 fix: a < / > comparison with a statically-string
+   operand is a string comparison in the interpreter (code unit
+   order, as in JavaScript). Java has no < on String or Object,
+   and C#'s dynamic binder has no < on string either, so those
+   two targets route through the Cs.cmp / Cs.Cmp helpers; every
+   other comparison keeps the plain operator (with the row-member
+   Cs.num wrap in Java, as before). */
+function strCmpE(node, l, r, sym, ctx) {
+  var lang = ctx.lang;
+  if ((lang === "java" || lang === "cs") && !isRowMember(node.l, ctx) && !isRowMember(node.r, ctx) &&
+      (pyStrKind(node.l, ctx) === "str" || pyStrKind(node.r, ctx) === "str"))
+    return "(" + (lang === "java" ? "Cs.cmp(" : "Cs.Cmp(") + l + ", " + r + ") " + sym + " 0)";
+  return "(" + rowNumOperand(node.l, l, lang, ctx) + " " + sym + " " + rowNumOperand(node.r, r, lang, ctx) + ")";
+}
+/* An expression whose value is a row (or a class instance, which
+   travels as a field map in every target): a row literal, a wth
+   copy of one, or a variable the env tracks as row / cls. eq on
+   such a value is field-by-field (§5a.2), which the plain
+   operators do not give in JavaScript (=== is identity) or C#
+   (== on a Dictionary is identity) — those two targets route
+   through the csEq / Cs.Eq helpers. Python's == on dicts and
+   Java's Cs.eq (Map.equals) are already field-by-field. */
+function rowishE(node, ctx) {
+  if (!node) return false;
+  if (node.t === "rowlit") return true;
+  if (node.t === "wth") return rowishE(node.obj, ctx);
+  if (node.t === "ident") { var k = ctx.env[node.name]; return !!k && (k.kind === "row" || k.kind === "cls"); }
+  return false;
+}
+/* Replace bare field idents (and ths) in a class get expression
+   with member reads on a given object node — the transpiled form
+   of a get, inlined at each read site, mirroring the interpreter,
+   which evaluates the same expression with the fields in scope. */
+function substFields(expr, objNode, clsFile) {
+  if (!expr || typeof expr !== "object") return expr;
+  if (Array.isArray(expr)) return expr.map(function (e) { return substFields(e, objNode, clsFile); });
+  if (expr.t === "ident") {
+    if (expr.name === "ths") return objNode;
+    if (clsFile.fields.some(function (f) { return f.name === expr.name; }))
+      return { t: "member", obj: objNode, name: expr.name, line: expr.line };
+    return expr;
+  }
+  var out = {};
+  Object.keys(expr).forEach(function (k) { out[k] = substFields(expr[k], objNode, clsFile); });
+  return out;
+}
+function clsOfEnv(envEntry) { return envEntry && envEntry.kind === "cls" ? envEntry.clsId : null; }
+function rowBoolOperand(node, emitted, lang, ctx) {
+  if (!isRowMember(node, ctx)) return emitted;
+  if (lang === "java") return "Cs.truthy(" + emitted + ")";
+  if (lang === "cs") return "Cs.Truthy(" + emitted + ")";
+  return emitted;
+}
+function rowNumOperand(node, emitted, lang, ctx) {
+  if (lang === "java" && isRowMember(node, ctx)) return "Cs.num(" + emitted + ")";
+  return emitted;
+}
+/* Sys migration Step 6 (§5a.6): Python string + coercion. The
+   interpreter's ad coerces: if either side is a string, both
+   sides render in display form and concatenate, so "Count " + 5
+   is "Count 5". JavaScript, Java, and C# do the same for string
+   + natively; Python raises TypeError instead. So in the Python
+   emitter only, a + where one side is statically a string and
+   the other is not emits str(...) around the other side:
+   formatted + v0 becomes formatted + str(v0), and "Count " + 5
+   becomes "Count " + str(5).
+   Exact scope: binary ad nodes in emitE — every string
+   concatenation in a mapp body goes through that one case,
+   including the pure sys.str.format scan's + v0 / + v1 / + v2
+   lines (formatted is str, v0..v2 are any) and sys.lst.join's
+   joined + ths[i] (on lst str items str() is the identity, so
+   join's ordinary output is unchanged). Host join's Python
+   sep.join emission is a different mechanism and is untouched,
+   as is every numeric add: a + where neither side is statically
+   a string emits exactly as before, in every target.
+   pyStrKind is an expression's static string-ness: "str"
+   (definitely a string), "non" (definitely not), or "any"
+   (unknown — an any port, a row or bundle field read, a list
+   element of undeclared type). Wrapping an "any" side is safe
+   when the other side is known str: str() on a string is the
+   identity, and on anything else it is the display coercion
+   the interpreter performs. A + where neither side is known
+   str is left alone — if an any value turns out to be a string
+   at run time, Python still raises, as it did before this
+   step; no static information decides that case. */
+function pyTypeStrKind(typeStr) {
+  var t = String(typeStr || "any").split(" ")[0];
+  if (t === "str" || t === "chr") return "str";
+  if (t === "any") return "any";
+  return "non";
+}
+function pyStrKind(node, ctx) {
+  if (!node) return "any";
+  switch (node.t) {
+    case "str": return "str";
+    case "num": case "bool": case "nul": case "list": case "rowlit": case "new": case "where": return "non";
+    case "cast": return pyTypeStrKind(node.target);
+    case "ident": {
+      if (node.name === "ths" && ctx.file && ctx.file.className) return pyTypeStrKind(primClassOf(ctx.file) || ctx.file.className);
+      /* Declared ports win over ctx.env: emitStmt records the
+         kind of an assignment's right-hand side in env before
+         emitting it, so on a self-assignment (formatted =
+         formatted + v0) env already holds the new expression's
+         kind, not the variable's current one. An accumulator
+         declared as an out port (formatted str) keeps its
+         declared kind here. */
+      var ports = ((ctx.file && ctx.file.inPorts) || []).concat((ctx.file && ctx.file.outPorts) || []);
+      for (var i = 0; i < ports.length; i++) if (ports[i].name === node.name) return pyTypeStrKind(ports[i].type);
+      var env = ctx.env[node.name];
+      if (!env) return "any";
+      if (env.kind === "str") return "str";
+      if (env.kind === "scalar") return "any";
+      return "non";
+    }
+    case "member": {
+      if (node.name === "len" || node.name === "parse") return "non";
+      var oEnv = node.obj.t === "ident" ? ctx.env[node.obj.name] : null;
+      if (oEnv && oEnv.kind === "bundle" && oEnv.ports) {
+        var bp = null;
+        oEnv.ports.forEach(function (p) { if (p.name === node.name) bp = p; });
+        return bp ? pyTypeStrKind(bp.type) : "any";
+      }
+      var mCls = clsOfEnv(oEnv);
+      if (mCls) {
+        var cf = ctx.registry[mCls];
+        if (cf && cf.kind === "cls") {
+          var fld = null;
+          cf.fields.forEach(function (f) { if (f.name === node.name) fld = f; });
+          if (fld) return pyTypeStrKind(fld.type);
+        }
+        return "any";
+      }
+      return "any";
+    }
+    case "index": {
+      if (pyStrKind(node.obj, ctx) === "str") return "str";
+      if (node.obj.t === "ident") {
+        var ip = ((ctx.file && ctx.file.inPorts) || []).filter(function (p) { return p.name === node.obj.name; })[0];
+        if (ip && ip.type.indexOf("lst ") === 0) return pyTypeStrKind(ip.type.slice(4));
+        var bEnv = ctx.env[node.obj.name];
+        if (bEnv && bEnv.kind === "lst") return bEnv.elemKind === "row" ? "non" : "any";
+      }
+      return "any";
+    }
+    case "bin": {
+      if (node.op === "ad") {
+        var lk = pyStrKind(node.l, ctx), rk = pyStrKind(node.r, ctx);
+        if (lk === "str" || rk === "str") return "str";
+        if (lk === "non" && rk === "non") return "non";
+        return "any";
+      }
+      if (node.op === "nco") {
+        var nk = pyStrKind(node.l, ctx);
+        return nk === pyStrKind(node.r, ctx) ? nk : "any";
+      }
+      return "non";
+    }
+    case "listpop": {
+      if (node.obj.t === "ident") {
+        var lp = ((ctx.file && ctx.file.inPorts) || []).filter(function (p) { return p.name === node.obj.name; })[0];
+        if (lp && lp.type.indexOf("lst ") === 0) return pyTypeStrKind(lp.type.slice(4));
+      }
+      return "any";
+    }
+    case "wth": return pyStrKind(node.obj, ctx);
+    case "call": {
+      var parts = flattenCallee(node.callee);
+      var entry = findEntry(parts, ctx);
+      if (!entry && node.callee.t === "member") {
+        var cEnv = node.callee.obj.t === "ident" ? ctx.env[node.callee.obj.name] : null;
+        var cCls = clsOfEnv(cEnv);
+        if (cCls) entry = ctx.registry[cCls + "." + node.callee.name] || null;
+        if (!entry) {
+          var hm = { split: "non", parse: "non", len: "non", contains: "non", trim: "str", upper: "str", lower: "str", replace: "str", format: "str", join: "str" }[node.callee.name];
+          return hm || "any";
+        }
+      }
+      if (entry) return entry.outPorts.length === 1 ? pyTypeStrKind(entry.outPorts[0].type) : "non";
+      return "any";
+    }
+  }
+  return "any";
+}
+function emitE(node, ctx) {
+  var lang = ctx.lang;
+  switch (node.t) {
+    case "num": return String(node.value);
+    case "str": return JSON.stringify(node.value);
+    case "bool": return lang === "py" ? (node.value ? "True" : "False") : String(node.value);
+    case "nul": return lang === "py" ? "None" : "null";
+    case "list": {
+      var items = node.items.map(function (e) { return emitE(e, ctx); });
+      if (lang === "cs") return items.length ? "new List<dynamic> { " + items.join(", ") + " }" : "new List<dynamic>()";
+      if (lang === "java") return items.length ? "new ArrayList<>(List.of(" + items.join(", ") + "))" : "new ArrayList<>()";
+      return "[" + items.join(", ") + "]";
+    }
+    case "ident": return safeName(node.name, lang);
+    case "member": {
+      var name = node.name;
+      var objEnv = node.obj.t === "ident" ? ctx.env[node.obj.name] : null;
+      var objKind = node.obj.t === "ident" ? (objEnv || {}).kind : (node.obj.t === "call" ? "bundle" : node.obj.t === "rowlit" ? "row" : null);
+      var objE = emitE(node.obj, ctx);
+      if (node.obj.t === "ident" && (node.obj.name === "ask" || node.obj.name === "parm" || node.obj.name === "in")) {
+        if (lang === "py") return node.obj.name + "[" + JSON.stringify(name) + "]";
+        if (lang === "java") return node.obj.name + ".get(" + JSON.stringify(name) + ")";
+        return objE + "." + name;
+      }
+      if (name === "len") return lenEmit(objE, lang);
+      if (name === "parse") {
+        /* §5b: csv.parse (a member read, no call) resolves to the
+           sys.str.parse library entry — emit the plain-form call
+           with the receiver first. There is no built-in parse to
+           fall back to any more (§5e / Step 12): with no library
+           entry the read is a transpile-time error naming
+           sys.str.parse. */
+        var pEntry3 = ctx.registry ? ctx.registry["sys.str.parse"] : null;
+        if (pEntry3 && pEntry3.kind !== "cls") {
+          var ovp3 = pickOverloadEmit(pEntry3, [], node);
+          return callName(ovp3, lang) + "(" + objE + ")";
+        }
+        throw CSError("Transpiler: " + formerHostUseText("csv", "parse") + " — and the sys.str.parse library file is not in the library", node.line);
+      }
+      /* §5b: a bare method read on a statically-string receiver
+         (txt.trim with no ()) is a transpile-time error naming the
+         sys.* method — emitting objE.trim would hand back the
+         target's function object, not a result. */
+      if (objKind === "str") {
+        var bmEntry = primShorthandEmitEntry(ctx, "str", name, node);
+        if (bmEntry) throw CSError("Transpiler: '" + name + "' is a method (" + bmEntry.id + ") — a member read does not call it. Call it with (): value." + name + "()", node.line);
+        if (name === "trim" || name === "upper" || name === "lower" || name === "split" || name === "contains" || name === "replace" || name === "format")
+          throw CSError("Transpiler: '" + name + "' is a method (sys.str." + name + ") — a member read does not call it. Call it with (): value." + name + "()", node.line);
+      }
+      /* Reading the sole out port of a single-out call result is
+         the value itself: transpiled single-out functions return
+         the bare value (spec §13), so lab.label where lab came
+         from a one-out mapp is just lab. */
+      if (objEnv && objEnv.kind === "bundle" && objEnv.single && objEnv.single === name) return objE;
+      var memberClsId = clsOfEnv(objEnv);
+      if (memberClsId) {
+        var clsFile = ctx.registry[memberClsId];
+        if (clsFile && clsFile.kind === "cls") {
+          var getDef = null;
+          clsFile.gets.forEach(function (g) { if (g.name === name) getDef = g; });
+          if (getDef) return emitE(substFields(getDef.expr, node.obj, clsFile), ctx);
+          if (lang === "py") return objE + "[" + JSON.stringify(name) + "]";
+          if (lang === "cs") return objE + "[" + JSON.stringify(name) + "]";
+          if (lang === "java") {
+            var fld = null;
+            clsFile.fields.forEach(function (f) { if (f.name === name) fld = f; });
+            var raw = objE + ".get(" + JSON.stringify(name) + ")";
+            if (fld && fld.type === "str") return "(String) " + raw;
+            if (fld && (fld.type === "int" || fld.type === "lng")) return "((Number) " + raw + ").intValue()";
+            if (fld && (fld.type === "num" || fld.type === "dbl" || fld.type === "flt")) return "((Number) " + raw + ").doubleValue()";
+            if (fld && fld.type === "bln") return "(Boolean) " + raw;
+            return raw;
+          }
+          return objE + "." + name;
+        }
+      }
+      if (objKind === "row" || memberRowish(node, ctx)) {
+        /* A row field read is key access in every target whose row
+           is a map / dict: Python dict[key], C# Dictionary[key],
+           Java Map.get(key) (or Cs.fld when the receiver is only
+           Object statically). JavaScript keeps .name on its object.
+           C# used to fall through to .name here, which a Dictionary
+           does not have — that was one of the Step 16 failures. */
+        if (lang === "py") return objE + "[" + JSON.stringify(name) + "]";
+        if (lang === "cs") return objE + "[" + JSON.stringify(name) + "]";
+        if (lang === "java") return javaRowGet(node.obj, objE, name, ctx);
+        return objE + "." + name;
+      }
+      if (objKind === "bundle" && lang === "cs" && node.obj.t === "ident" && (ctx.env[node.obj.name] || {}).bareAll) return objE;
+      if (objKind === "bundle" && lang === "java") return objE + "." + name + "()";
+      return objE + "." + name;
+    }
+    case "index": {
+      var o = emitE(node.obj, ctx), ix = emitE(node.idx, ctx);
+      var ik = node.obj.t === "ident" ? (ctx.env[node.obj.name] || {}).kind : null;
+      /* A positional field read on a row (r.0, r at 0): the field
+         is stored under its position as a string key in every
+         target, so Python and C# index with the string form.
+         Java's Cs.idx already stringifies, and JavaScript reads
+         the numeric key on the object directly. */
+      if ((ik === "row" || node.obj.t === "rowlit") && node.idx.t === "num" && (lang === "py" || lang === "cs"))
+        return o + "[" + JSON.stringify(String(node.idx.value)) + "]";
+      if (lang === "java") {
+        if (ik === "lst") return o + ".get(" + ix + ")";
+        /* §5a.7: Cs.idx returns the codepoint as a String for a
+           string receiver; a statically string receiver casts it
+           back to String so a character can be returned as a str
+           port, not just compared or concatenated as an Object. */
+        if (pyStrKind(node.obj, ctx) === "str") return "(String) Cs.idx(" + o + ", " + ix + ")";
+        return "Cs.idx(" + o + ", " + ix + ")";
+      }
+      /* Codepoint strings (§5a.7): a string index must return one
+         full codepoint in the UTF-16 targets. JavaScript routes
+         every index through csIdx ([...o][i] for a string, o[i]
+         otherwise — lists and rows are unchanged). C# routes a
+         statically string-or-unknown receiver through Cs.Idx
+         (EnumerateRunes for a string, list/dictionary indexing
+         otherwise); a statically non-string receiver keeps the
+         direct typed o[i]. Python indexes codepoints natively —
+         s[i] IS the full character — so it keeps o[i] as-is.
+         Together with lenEmit, this is what makes the transpiled
+         character scans (sys.str.split's ths[i + j] / sep[j],
+         format's ths[i], parse's scan, the upper/lower loops)
+         read codepoints in every target. */
+      if (lang === "js") return "csIdx(" + o + ", " + ix + ")";
+      if (lang === "cs" && pyStrKind(node.obj, ctx) !== "non") return "Cs.Idx(" + o + ", " + ix + ")";
+      return o + "[" + ix + "]";
+    }
+    case "not": return lang === "py" ? "(not " + emitE(node.e, ctx) + ")" : "!(" + rowBoolOperand(node.e, emitE(node.e, ctx), lang, ctx) + ")";
+    case "neg": return "-(" + emitE(node.e, ctx) + ")";
+    case "postinc": return node.obj.t === "ident" ? safeName(node.obj.name, lang) + (lang === "py" ? "" : (node.delta > 0 ? "++" : "--")) : "0";
+    case "listpop": {
+      /* Decision 6: items pop / items pul as an expression. Emitted
+         through the per-target Cs/cs helper (HELP below), which
+         throws on an empty list exactly as the interpreter does;
+         a statically known non-list receiver is a transpile-time
+         error naming the CShort line. */
+      var po = emitE(node.obj, ctx);
+      var pk = node.obj.t === "ident" ? (ctx.env[node.obj.name] || {}).kind : null;
+      if (pk && pk !== "lst") throw CSError("Transpiler: " + node.op + " needs a list — the value here is not a list (" + node.op + " takes " + (node.op === "pop" ? "the last" : "the first") + " item of a list)", node.line);
+      if (lang === "py") return (node.op === "pop" ? "cs_pop(" : "cs_pul(") + po + ")";
+      if (lang === "cs") return (node.op === "pop" ? "Cs.Pop(" : "Cs.Pul(") + po + ")";
+      if (lang === "java") return (node.op === "pop" ? "Cs.pop(" : "Cs.pul(") + po + ")";
+      return (node.op === "pop" ? "csPop(" : "csPul(") + po + ")";
+    }
+    case "cast": {
+      /* Decision 7: every cast routes through the target's cast
+         helper (Cs.Cast / cs_cast / Cs.cast / csCast in HELP),
+         which implements the same cast table as the interpreter —
+         decimal parse for str as num, the empty rule for str as
+         bln, truncation toward zero with a warning for int, and
+         a run-time error naming the value and target type for a
+         failed cast or an int overflow. A native target cast
+         would silently clamp, wrap, or coerce instead. */
+      var castFn = lang === "cs" ? "Cs.Cast" : lang === "py" ? "cs_cast" : lang === "java" ? "Cs.cast" : "csCast";
+      return castFn + "(" + emitE(node.expr, ctx) + ", " + JSON.stringify(node.target) + ")";
+    }
+    case "bin": {
+      var l = emitE(node.l, ctx), r = emitE(node.r, ctx);
+      switch (node.op) {
+        case "and": return "(" + rowBoolOperand(node.l, l, lang, ctx) + (lang === "py" ? " and " : " && ") + rowBoolOperand(node.r, r, lang, ctx) + ")";
+        case "or": return "(" + rowBoolOperand(node.l, l, lang, ctx) + (lang === "py" ? " or " : " || ") + rowBoolOperand(node.r, r, lang, ctx) + ")";
+        case "nco": if (lang === "py") return "(" + l + " if " + l + " is not None else " + r + ")"; if (lang === "java") return "Cs.nco(" + l + ", " + r + ")"; return "(" + l + " ?? " + r + ")";
+        case "eq":
+          if (lang === "java") return "Cs.eq(" + l + ", " + r + ")";
+          if (rowishE(node.l, ctx) || rowishE(node.r, ctx)) {
+            if (lang === "js") return "csEq(" + l + ", " + r + ")";
+            if (lang === "cs") return "Cs.Eq(" + l + ", " + r + ")";
+          }
+          return "(" + l + (lang === "js" ? " === " : " == ") + r + ")";
+        case "neq":
+          if (lang === "java") return "(!Cs.eq(" + l + ", " + r + "))";
+          if (rowishE(node.l, ctx) || rowishE(node.r, ctx)) {
+            if (lang === "js") return "(!csEq(" + l + ", " + r + "))";
+            if (lang === "cs") return "(!Cs.Eq(" + l + ", " + r + "))";
+          }
+          return "(" + l + (lang === "js" ? " !== " : " != ") + r + ")";
+        case "lt": return strCmpE(node, l, r, "<", ctx);
+        case "gt": return strCmpE(node, l, r, ">", ctx);
+        case "lte": return strCmpE(node, l, r, "<=", ctx);
+        case "gte": return strCmpE(node, l, r, ">=", ctx);
+        case "ad": {
+          /* Step 6 (§5a.6): Python only — a string + a non-string
+             emits str(...) around the non-string side, matching
+             the interpreter's display coercion (see pyStrKind). */
+          if (lang === "py") {
+            var alk = pyStrKind(node.l, ctx), ark = pyStrKind(node.r, ctx);
+            if (alk === "str" && ark !== "str") return "(" + l + " + str(" + r + "))";
+            if (ark === "str" && alk !== "str") return "(str(" + l + ") + " + r + ")";
+          }
+          return "(" + l + " + " + r + ")";
+        }
+        case "sb": return "(" + l + " - " + r + ")";
+        case "mu": return "(" + l + " * " + r + ")";
+        case "dv": return "(" + l + " / " + r + ")";
+        case "mod": return "(" + l + " % " + r + ")";
+        case "as": { var tn = node.r.t === "ident" ? tBase(node.r.name, lang) : "object"; return (lang === "cs" || lang === "java") ? "((" + tn + ")" + l + ")" : l; }
+        case "is": { var tn2 = node.r.t === "ident" ? node.r.name : ""; if (lang === "py") return "isinstance(" + l + ", " + tBase(tn2, lang) + ")"; if (lang === "cs") return "(" + l + " is " + tBase(tn2, lang) + ")"; if (lang === "java") return "(" + l + " instanceof " + tBase(tn2, lang) + ")"; return "(" + l + " !== null)"; }
+      }
+      throw CSError("Transpiler: operator " + node.op + " is outside the supported subset", node.line);
+    }
+    case "where": {
+      var src = emitE(node.obj, ctx), val = emitE(node.value, ctx);
+      var sym = { lt: "<", gt: ">", lte: "<=", gte: ">=", eq: "==", neq: "!=" }[node.op] || "==";
+      if (lang === "py") return "[_it for _it in " + src + " if _it[" + JSON.stringify(node.field) + "] " + sym + " " + val + "]";
+      if (lang === "js") return src + ".filter(_it => _it." + node.field + " " + (node.op === "eq" ? "===" : node.op === "neq" ? "!==" : sym) + " " + val + ")";
+      if (lang === "cs") return "Cs.Where(" + src + ", " + JSON.stringify(node.field) + ", " + JSON.stringify(node.op) + ", " + val + ")";
+      return "Cs.where(" + src + ", " + JSON.stringify(node.field) + ", " + JSON.stringify(node.op) + ", " + val + ")";
+    }
+    case "new": {
+      var clsN = ctx.registry[node.classId];
+      if (!clsN || clsN.kind !== "cls") throw CSError("Transpiler: '" + node.classId + "' is not a class in the library — not transpiled", node.line);
+      var byNameN = {}, posN = [];
+      node.args.forEach(function (a) { if (a.name) byNameN[a.name] = a.value; else posN.push(a.value); });
+      var pairs = [], piN = 0;
+      clsN.fields.forEach(function (f) {
+        var v = null;
+        if (Object.prototype.hasOwnProperty.call(byNameN, f.name)) v = byNameN[f.name];
+        else if (piN < posN.length) v = posN[piN++];
+        else if (f.def) v = f.def;
+        else v = { t: "nul", line: node.line };
+        pairs.push({ name: f.name, text: emitE(v, ctx) });
+      });
+      if (lang === "js") return "({ __cls: " + JSON.stringify(node.classId) + ", __v: 1" + (pairs.length ? ", " + pairs.map(function (p) { return p.name + ": " + p.text; }).join(", ") : "") + " })";
+      if (lang === "py") return "({\"__cls\": " + JSON.stringify(node.classId) + ", \"__v\": 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ": " + p.text; }).join(", ") : "") + "})";
+      if (lang === "cs") return "new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(node.classId) + ", [\"__v\"] = 1" + (pairs.length ? ", " + pairs.map(function (p) { return "[\"" + p.name + "\"] = " + p.text; }).join(", ") : "") + " }";
+      return "new java.util.HashMap<String, Object>(java.util.Map.of(\"__cls\", " + JSON.stringify(node.classId) + ", \"__v\", 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ", " + p.text; }).join(", ") : "") + "))";
+    }
+    case "rowlit": {
+      /* Row literal (§5a.2): the target's anonymous shape, in the
+         same representation every other row value uses in that
+         target — a JavaScript object literal, a Python dict, a
+         C# Dictionary<string, dynamic>, a Java HashMap — so a
+         literal row is the same type as a parsed row in every
+         target (the §5a.3 sameness rule), and member reads, wth,
+         and equality work on it unchanged. Unnamed fields are
+         stored under their position as a string key ("0", "1",
+         …), exactly as the interpreter stores them. Field names
+         keep their CShort spelling in every target. */
+      var rpairs = node.fields.map(function (f, i) { return { key: f.name !== null ? f.name : String(i), text: emitE(f.value, ctx) }; });
+      if (lang === "js") return "({ " + rpairs.map(function (p) { return (/^\d+$/.test(p.key) ? JSON.stringify(p.key) : p.key) + ": " + p.text; }).join(", ") + (rpairs.length ? " " : "") + "})";
+      if (lang === "py") return "({ " + rpairs.map(function (p) { return JSON.stringify(p.key) + ": " + p.text; }).join(", ") + (rpairs.length ? " " : "") + "})";
+      if (lang === "cs") return rpairs.length
+        ? "new Dictionary<string, dynamic> { " + rpairs.map(function (p) { return "[" + JSON.stringify(p.key) + "] = " + p.text; }).join(", ") + " }"
+        : "new Dictionary<string, dynamic>()";
+      return rpairs.length
+        ? "new java.util.HashMap<String, Object>(java.util.Map.of(" + rpairs.map(function (p) { return JSON.stringify(p.key) + ", " + p.text; }).join(", ") + "))"
+        : "new java.util.HashMap<String, Object>()";
+    }
+    case "wth": {
+      var wo = emitE(node.obj, ctx);
+      var wcs = node.changes.map(function (c) { return { name: c.name, text: emitE(c.value, ctx) }; });
+      if (lang === "js") return "Object.assign({}, " + wo + ", { " + wcs.map(function (c) { return c.name + ": " + c.text; }).join(", ") + " })";
+      if (lang === "py") return "{**" + wo + ", " + wcs.map(function (c) { return JSON.stringify(c.name) + ": " + c.text; }).join(", ") + "}";
+      if (lang === "cs") return "Cs.Wth(" + wo + wcs.map(function (c) { return ", " + JSON.stringify(c.name) + ", " + c.text; }).join("") + ")";
+      return "Cs.wth(" + wo + wcs.map(function (c) { return ", " + JSON.stringify(c.name) + ", " + c.text; }).join("") + ")";
+    }
+    case "call": {
+      if (node.all) throw CSError("Transpiler: an all multi-call must be the whole right-hand side of an assignment", node.line);
+      return emitCall(node, ctx);
+    }
+  }
+  throw CSError("Transpiler: that expression is outside the supported subset", node.line);
+}
+function orderArgs(entry, args, ctx) {
+  var byName = {}, positional = [];
+  args.forEach(function (a) { if (a.name) byName[a.name] = a.value; else positional.push(a.value); });
+  var out = [], pi = 0;
+  entry.inPorts.forEach(function (p) {
+    var v = null;
+    if (Object.prototype.hasOwnProperty.call(byName, p.name)) v = byName[p.name];
+    else if (pi < positional.length) v = positional[pi++];
+    else if (p.def) v = p.def;
+    else if (p.opt) v = { t: "nul", line: 0 };
+    else return;
+    var s = emitE(v, ctx);
+    out.push(ctx.lang === "py" ? p.name + "=" + s : s);
+  });
+  return out;
+}
+/* (No host emitter any more — deleted in §5e / Step 12 with the
+   interpreter's host dispatch. A member call no library entry
+   claims is an error in emitCall naming its replacement; the
+   per-target native spellings that stay are the syntax emitters:
+   lenEmit for .len, the append / pop / pul emissions, indexing,
+   row construction, and the cast helper.) */
+/* Pick the overload a transpiled call site means, by argument
+   count and names (the transpiler has no value types; the
+   interpreter's selection is the typed one). Returns a copy of
+   the chosen overload entry carrying its _ovIdx for naming. */
+function pickOverloadEmit(entry, args, node) {
+  var cands = entry.overloads && entry.overloads.length > 1 ? entry.overloads : [entry];
+  if (cands.length === 1) { var only = {}; Object.keys(cands[0]).forEach(function (k) { only[k] = cands[0][k]; }); only._ovIdx = 0; return only; }
+  var namedCount = 0, posCount = 0;
+  args.forEach(function (a) { if (a.name) namedCount++; else posCount++; });
+  var fits = [];
+  cands.forEach(function (e, idx) {
+    var namedOk = args.every(function (a) { return !a.name || e.inPorts.some(function (p) { return p.name === a.name; }); });
+    if (!namedOk) return;
+    var uncovered = e.inPorts.filter(function (p) { return !args.some(function (a) { return a.name === p.name; }); });
+    if (posCount > uncovered.length) return;
+    var rest = uncovered.slice(posCount);
+    if (!rest.every(function (p) { return p.def || p.opt; })) return;
+    fits.push({ e: e, idx: idx });
+  });
+  if (!fits.length) throw CSError("Transpiler: no overload of " + entry.id + " fits this call — it has overloads: " + cands.map(function (e) { return "(" + e.inPorts.map(function (p) { return p.type + " " + p.name; }).join(", ") + ")"; }).join(" and "), node ? node.line : null);
+  fits.sort(function (a, b) { return a.e.inPorts.length - b.e.inPorts.length; });
+  var chosen = {};
+  Object.keys(fits[0].e).forEach(function (k) { chosen[k] = fits[0].e[k]; });
+  chosen._ovIdx = fits[0].idx;
+  return chosen;
+}
+/* Generalised shorthand switch (sys-migration v2 §5b): the transpiler
+   twin of the interpreter's primShorthandEntry. A member call whose
+   receiver is statically a str / lst / row looks up sys.<type>.<method>
+   in the registry; any other library mapp with that primitive
+   receiver type is found the same way, and two of them are
+   an ambiguity error naming both plain forms (§3.6). An unknown or
+   scalar receiver kind returns null here — and since the host
+   removal (§5e / Step 12) there is nothing to fall through to:
+   emitCall turns a null into an error naming the replacement. */
+function primShorthandEmitEntry(ctx, type, mName, node) {
+  if (!ctx || !ctx.registry) return null;
+  var exact = ctx.registry["sys." + type + "." + mName];
+  if (exact && exact.kind !== "cls") return exact;
+  var found = [];
+  Object.keys(ctx.registry).forEach(function (id) {
+    var e = ctx.registry[id];
+    if (e && e.kind !== "cls" && e.className === type && e.name === mName && primClassOf(e)) found.push(e);
+  });
+  if (found.length > 1)
+    throw CSError("Transpiler: '" + mName + "' is ambiguous as a shorthand on a " + type + " — " + found.map(function (e) { return e.id; }).join(" and ") + " both define it. Write the plain form instead: " + found.map(function (e) { return e.id + "(value, …)"; }).join(" or "), node ? node.line : null);
+  return found.length ? found[0] : null;
+}
+/* Decision 5 access gate, transpiler twin of the interpreter's
+   checkClassGate (sys-migration v2 §5f): the same class, method,
+   and registry decide here as at run time, with the same wording,
+   so the transpiler refuses exactly what the interpreter refuses
+   and accepts what it accepts — for BOTH spellings (the plain-form
+   entry branch and the shorthand member branch of emitCall below).
+   pub (the default) needs no declaration; pri / pro / itl need the
+   class file's use mapp line, with pro and itl keeping their own
+   wording even though they act like pri for now. The gate covers
+   extension only: construction (new) and field/get reads emit
+   without it, exactly as in the interpreter. */
+function emitClassGate(ctx, clsId, mName, node) {
+  var cls = ctx && ctx.registry ? ctx.registry[clsId] : null;
+  if (!cls || cls.kind !== "cls") return;
+  var access = cls.access || "pub";
+  if (access === "pub") return;
+  if (cls.methods && cls.methods.indexOf(mName) >= 0) return;
+  var extra = access === "pro"
+    ? " Protected (pro) covers the class and its subclasses — there are no subclasses yet, so pro acts like pri for now."
+    : access === "itl"
+    ? " Internal (itl) covers the same library — that boundary is not drawn yet, so itl acts like pri for now."
+    : "";
+  throw CSError("Transpiler: '" + mName + "' is not declared on " + access + " class " + clsId + " — add 'use mapp " + mName + "' to the " + clsId + " class file, or change it to pub." + extra, node ? node.line : null);
+}
+function emitCall(node, ctx) {
+  var lang = ctx.lang;
+  var parts = flattenCallee(node.callee);
+  if (parts && parts.length === 2 && parts[0] === "string" && parts[1] === "format") {
+    /* §5e / Step 12: the static string.format spelling is retired
+       with the host — a transpile-time error naming its
+       replacement, sys.str.format, not generated code. */
+    throw CSError("Transpiler: " + formerHostUseText("string", "format"), node.line);
+  }
+  var entry = findEntry(parts, ctx);
+  if (entry) {
+    if (entry.className) {
+      /* Plain form of a class method: the first argument is the
+         receiver, passed on to the generated function as ths.
+         Decision 5: gated by emitClassGate exactly like the
+         shorthand below (primitive-receiver methods have no cls
+         file, so no gate applies to them — they are pub by
+         definition). */
+      if (!primClassOf(entry)) emitClassGate(ctx, entry.clsId, entry.name, node);
+      if (!node.args.length) throw CSError("Transpiler: " + entry.id + " needs the instance as its first argument", node.line);
+      var ovp = pickOverloadEmit(entry, node.args.slice(1), node);
+      var recvE = emitE(node.args[0].value, ctx);
+      return callName(ovp, lang) + "(" + [recvE].concat(orderArgs(ovp, node.args.slice(1), ctx)).join(", ") + ")";
+    }
+    var ov = pickOverloadEmit(entry, node.args, node);
+    return callName(ov, lang) + "(" + orderArgs(ov, node.args, ctx).join(", ") + ")";
+  }
+  if (node.callee.t === "member") {
+    /* Shorthand method call on a class instance: the receiver
+       becomes the generated method function's ths argument. */
+    var objEnv2 = node.callee.obj.t === "ident" ? ctx.env[node.callee.obj.name] : null;
+    var shorthandCls = clsOfEnv(objEnv2);
+    if (shorthandCls) {
+      /* Decision 5: the shorthand is gated by the same check as
+         the plain form above — no spelling is a backdoor. */
+      emitClassGate(ctx, shorthandCls, node.callee.name, node);
+      var mEntry = ctx.registry[shorthandCls + "." + node.callee.name];
+      if (mEntry) {
+        var ovm = pickOverloadEmit(mEntry, node.args, node);
+        var recvE2 = emitE(node.callee.obj, ctx);
+        return callName(ovm, lang) + "(" + [recvE2].concat(orderArgs(ovm, node.args, ctx)).join(", ") + ")";
+      }
+    }
+    /* §5b generalised shorthand switch: the receiver's static kind
+       picks the registry lookup (str → sys.str.*, lst → sys.lst.*,
+       row → sys.row.*). Emit the plain-form call via callName with
+       the receiver as the first argument, exactly as the class
+       shorthand path above does — callName already drops sys from
+       the emitted name for sys.* primitive methods, so no sys
+       identifier is emitted. */
+    var recvKind = objEnv2 ? objEnv2.kind : null;
+    if (recvKind === "str" || recvKind === "lst" || recvKind === "row") {
+      var pEntry2 = primShorthandEmitEntry(ctx, recvKind, node.callee.name, node);
+      if (pEntry2) {
+        var ovp2 = pickOverloadEmit(pEntry2, node.args, node);
+        var recvE3 = emitE(node.callee.obj, ctx);
+        return callName(ovp2, lang) + "(" + [recvE3].concat(orderArgs(ovp2, node.args, ctx)).join(", ") + ")";
+      }
+    }
+    /* §5e / Step 12: no built-in fall-through remains. A former
+       built-in with no library entry is a transpile-time error
+       naming its replacement — sys.str.split for split, the
+       append syntax for add, the member read for len() — with
+       the CShort line; a class shorthand with no mapp file and
+       any other unknown member call keep the plain not-a-mapp /
+       outside-the-subset wordings. */
+    if (shorthandCls)
+      throw CSError("Transpiler: '" + shorthandCls + "." + node.callee.name + "' is not a library mapp — not transpiled", node.line);
+    var fhTxt = formerHostUseText(node.callee.obj.t === "ident" ? node.callee.obj.name : null, node.callee.name);
+    if (fhTxt) throw CSError("Transpiler: " + fhTxt, node.line);
+    throw CSError("Transpiler: member call ." + node.callee.name + " is outside the supported subset — not transpiled", node.line);
+  }
+  throw CSError("Transpiler: '" + (parts ? parts.join(".") : "?") + "' is not a library mapp or a known member call — not transpiled", node.line);
+}
+function bundleKindFor(callNode, ctx) {
+  var entry = findEntry(flattenCallee(callNode.callee), ctx);
+  if (!entry && callNode.callee.t === "member" && callNode.callee.obj.t === "ident") {
+    var bCls = clsOfEnv(ctx.env[callNode.callee.obj.name]);
+    if (bCls) entry = ctx.registry[bCls + "." + callNode.callee.name] || null;
+  }
+  /* Step 10 (§5d): a plain-form call to a primitive-receiver method
+     (sys.str.parse(csv), sys.str.split(txt, " ")) evaluates to the
+     method's single out value — in the interpreter (invokeShorthand
+     unwrapping, evalCall's primitive path) and in generated code
+     (the generated function returns the bare value) — so the
+     variable's kind is that out port's kind, not a bundle. Without
+     this, rows = sys.str.parse(csv) tracked as a bundle left a feh
+     variable's kind unknown, and Python/Java emitted r.name /
+     r.name instead of r["name"] / r.get("name") on the row dicts —
+     the member-read form (rows = csv.parse) was already tracked
+     as lst row by inferKind's parse case. Class-method and
+     regular-mapp calls keep the bundle kind below: their callers
+     read ports off the result (parsed.count, lab.label). */
+  if (entry && !callNode.all && entry.outPorts.length === 1 && primClassOf(entry)) return portKind(entry.outPorts[0]);
+  return entry ? { kind: "bundle", ports: entry.outPorts, single: entry.outPorts.length === 1 ? entry.outPorts[0].name : null } : { kind: "scalar" };
+}
+/* The env kind for a CShort type word (the shape portKind gives a
+   port, extended to any type the var-types walk resolves): lst
+   types keep their element type alongside the coarse elemKind, so
+   an index into the list can recover the element's own kind. */
+function kindFromTypeStr(t) {
+  if (!t || t === "any" || t === "lst ?") return { kind: "scalar" };
+  if (t === "row") return { kind: "row" };
+  if (t === "str" || t === "chr") return { kind: "str" };
+  if (t.indexOf("lst ") === 0) { var e = t.slice(4); return { kind: "lst", elemKind: e === "row" ? "row" : "scalar", elemType: e }; }
+  if (t === "lst") return { kind: "lst", elemKind: "scalar" };
+  if (t.indexOf(".") > 0) return { kind: "cls", clsId: t };
+  return { kind: "scalar" };
+}
+/* The registry entry a call means, for type inference: the plain
+   form via findEntry, or a shorthand — a class method on an
+   instance variable (its class from the env or the var-types
+   walk), or a primitive-receiver method via the §5b switch. */
+function callEntryFor(callNode, ctx) {
+  var entry = findEntry(flattenCallee(callNode.callee), ctx);
+  if (!entry && callNode.callee.t === "member" && callNode.callee.obj.t === "ident") {
+    var oname = callNode.callee.obj.name;
+    var clsId = clsOfEnv(ctx.env[oname]);
+    if (!clsId) { var vt = (ctx.varTypes || {})[oname]; if (vt && vt.indexOf(".") > 0 && vt.indexOf(" ") < 0) clsId = vt; }
+    if (clsId) entry = ctx.registry[clsId + "." + callNode.callee.name] || null;
+    if (!entry) {
+      var rk = null, ee = ctx.env[oname];
+      if (ee && (ee.kind === "str" || ee.kind === "lst" || ee.kind === "row")) rk = ee.kind;
+      if (!rk) { var vt2 = (ctx.varTypes || {})[oname]; if (vt2 === "str" || vt2 === "lst" || vt2 === "row") rk = vt2; }
+      if (rk) { try { entry = primShorthandEmitEntry(ctx, rk, callNode.callee.name, callNode); } catch (err) { entry = null; } }
+    }
+  }
+  return entry;
+}
+/* The CShort type of an expression, for declaration typing (the
+   hoisted declarations in transpileFile): literals and ports give
+   their type directly, an index takes its container's element
+   type, a call takes its callee's single-out type ("bundle" for a
+   multi-out call), and anything unresolvable is "any". */
+function typeOfExpr(e, ctx) {
+  if (!e || typeof e !== "object") return "any";
+  switch (e.t) {
+    case "str": return "str";
+    case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
+    case "bool": return "bln";
+    case "list": {
+      var ts = e.items.map(function (x) { return typeOfExpr(x, ctx); });
+      if (ts.length && ts.every(function (x) { return x === ts[0] && x !== "any"; })) return "lst " + ts[0];
+      return "lst any";
+    }
+    case "rowlit": return "row";
+    case "new": return e.classId || "any";
+    case "ident": {
+      var vt = (ctx.varTypes || {})[e.name];
+      if (vt) return vt;
+      var ports = ((ctx.file && ctx.file.inPorts) || []).concat((ctx.file && ctx.file.outPorts) || []);
+      for (var i = 0; i < ports.length; i++) if (ports[i].name === e.name) return ports[i].type;
+      return "any";
+    }
+    case "index": { var ot = typeOfExpr(e.obj, ctx); if (ot === "str") return "str"; if (ot.indexOf("lst ") === 0) return ot.slice(4); return "any"; }
+    case "member": if (e.name === "len") return "int"; if (e.name === "parse") return "lst row"; return "any";
+    case "cast": return e.target || "any";
+    case "call": { var en = callEntryFor(e, ctx); if (en && en.outPorts.length === 1) return en.outPorts[0].type; if (en && en.outPorts.length > 1) return "bundle"; return "any"; }
+    case "listpop": { var pt = typeOfExpr(e.obj, ctx); return pt.indexOf("lst ") === 0 ? pt.slice(4) : "any"; }
+    case "wth": return typeOfExpr(e.obj, ctx);
+    case "bin": if (e.op === "ad" && (typeOfExpr(e.l, ctx) === "str" || typeOfExpr(e.r, ctx) === "str")) return "str"; return "any";
+  }
+  return "any";
+}
+function inferKind(expr, ctx) {
+  if (expr.t === "listpop" && expr.obj.t === "ident") { var lok = ctx.env[expr.obj.name]; return lok && lok.elemKind ? { kind: lok.elemKind === "row" ? "row" : "scalar" } : { kind: "scalar" }; }
+  if (expr.t === "index") {
+    /* Step 16 fix: an element's kind comes from the container's
+       resolved type (ctx.varTypes) or env entry — a character of a
+       string is a str, an element of a lst row is a row, an element
+       of a lst str is a str. Without this, names / vals / v / ch in
+       sys.str.parse all tracked as scalar and Java emitted
+       Cs.idx (Object) where a String was required. */
+    var okt = expr.obj.t === "ident" ? (ctx.varTypes || {})[expr.obj.name] : null;
+    if (okt === "str") return { kind: "str" };
+    if (okt && okt.indexOf("lst ") === 0) return kindFromTypeStr(okt.slice(4));
+    if (okt === "row") return { kind: "scalar" };
+    var oke = expr.obj.t === "ident" ? ctx.env[expr.obj.name] : null;
+    if (oke && oke.kind === "str") return { kind: "str" };
+    if (oke && oke.kind === "lst") return oke.elemKind === "row" ? { kind: "row" } : (oke.elemType ? kindFromTypeStr(oke.elemType) : { kind: "scalar" });
+    return { kind: "scalar" };
+  }
+  if (expr.t === "list") return { kind: "lst", elemKind: "scalar" };
+  if (expr.t === "rowlit") return { kind: "row" };
+  if (expr.t === "new") return { kind: "cls", clsId: expr.classId };
+  if (expr.t === "wth" && expr.obj.t === "ident") return ctx.env[expr.obj.name] || { kind: "scalar" };
+  if (expr.t === "cast") {
+    if (expr.target === "lst") return { kind: "lst", elemKind: "scalar" };
+    if (expr.target === "row") return { kind: "row" };
+    if (expr.target === "str" || expr.target === "chr") return { kind: "str" };
+    return { kind: "scalar" };
+  }
+  if (expr.t === "ident") return ctx.env[expr.name] || { kind: "scalar" };
+  if (expr.t === "member" && expr.name === "parse") return { kind: "lst", elemKind: "row" };
+  if (expr.t === "str") return { kind: "str" };
+  return { kind: "scalar" };
+}
+function emitBlock(stmts, em, ctx, ind) { stmts.forEach(function (s) { emitStmt(s, em, ctx, ind); }); }
+/* C# reserves `checked` (a contextual keyword): a user variable
+   named `checked` cannot be emitted verbatim in C# -- it breaks
+   compilation (CS1002 and a cascade at each site). Rename it to
+   `checked1` in C# output only; the interpreter and the other
+   targets keep the source name. Applied at every place a user
+   identifier is emitted; internal env/declared tracking stays
+   keyed by the source name. */
+function safeName(name, lang) {
+  if (lang === "cs" && name === "checked") return "checked1";
+  return name;
+}
+function declarePrefix(name, ctx) {
+  if (ctx.declared[name]) return "";
+  ctx.declared[name] = true;
+  if (ctx.lang === "cs" || ctx.lang === "java") return "var ";
+  if (ctx.lang === "js") return "let ";
+  return "";
+}
+/* Java all-call batch records (Phase 3, piece 1).
+   An `all` call collects one value per input set into a list per out
+   port, so its bundle is NOT the callee's single-call record: batching
+   adds one list level per port (CShort spec §13). The batch record is
+   emitted in the calling file's class by transpileFile (Java branch)
+   and named here; emitAll only looks the name up. */
+function collectAllCallees(stmts, ctx) {
+  var seen = {}, list = [];
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.t === "call" && node.all) {
+      var entry = findEntry(flattenCallee(node.callee), ctx);
+      if (entry) { var id = entry.ns + "." + entry.name; if (!seen[id]) { seen[id] = true; list.push(entry); } }
+    }
+    Object.keys(node).forEach(function (k) { walk(node[k]); });
+  })(stmts);
+  return list;
+}
+function emitAll(stmt, em, ctx, ind) {
+  var lang = ctx.lang, node = stmt.expr;
+  var entry = findEntry(flattenCallee(node.callee), ctx);
+  if (!entry) throw CSError("Transpiler: all needs a library mapp call", stmt.line);
+  var fanIdx = -1, fanPort = null;
+  node.args.forEach(function (a, i) {
+    if (fanIdx >= 0) return;
+    var p = null;
+    if (a.name) p = entry.inPorts.filter(function (x) { return x.name === a.name; })[0] || null;
+    else { var seen = -1; for (var k = 0; k <= i; k++) if (!node.args[k].name) seen++; p = entry.inPorts[seen] || null; }
+    var vk = a.value.t === "ident" ? (ctx.env[a.value.name] || {}).kind : (a.value.t === "list" ? "lst" : null);
+    if (p && p.type.indexOf("lst") !== 0 && vk === "lst") { fanIdx = i; fanPort = p; }
+  });
+  if (fanIdx < 0) throw CSError("Transpiler: all needs one list argument feeding a single-value port", stmt.line);
+  var fanExpr = emitE(node.args[fanIdx].value, ctx);
+  var srcName = stmt.name, name = safeName(stmt.name, lang), coll = {};
+  entry.outPorts.forEach(function (p) {
+    var cn = name + "_" + p.name;
+    coll[p.name] = cn;
+    var ct = tType("lst " + p.type, lang);
+    if (lang === "cs") em.add("var " + cn + " = new " + ct + "();", stmt.line, ind);
+    else if (lang === "java") em.add(ct + " " + cn + " = new ArrayList<>();", stmt.line, ind);
+    else if (lang === "js") em.add("const " + cn + " = [];", stmt.line, ind);
+    else em.add(cn + " = []", stmt.line, ind);
+  });
+  if (lang === "py") em.add("for _item in " + fanExpr + ":", stmt.line, ind);
+  else if (lang === "js") em.add("for (const _item of " + fanExpr + ") {", stmt.line, ind);
+  else if (lang === "java") em.add("for (var _item : " + fanExpr + ") {", stmt.line, ind);
+  else em.add("foreach (var _item in " + fanExpr + ") {", stmt.line, ind);
+  var bi = lang === "py" ? ind + 1 : ind + 1;
+  ctx.env["_item"] = portKind(fanPort);
+  var callNode = { t: "call", callee: node.callee, args: node.args.map(function (a, i) { return { name: a.name, value: i === fanIdx ? { t: "ident", name: "_item", line: stmt.line } : a.value }; }), line: stmt.line };
+  var callStr = emitCall(callNode, ctx);
+  var one = name + "_one";
+  if (lang === "cs" || lang === "java") em.add("var " + one + " = " + callStr + ";", stmt.line, bi);
+  else if (lang === "js") em.add("const " + one + " = " + callStr + ";", stmt.line, bi);
+  else em.add(one + " = " + callStr, stmt.line, bi);
+  entry.outPorts.forEach(function (p) {
+    /* Phase 3, piece 2: a single-out callee returns its one value
+       directly (spec §13), not a bundle — there is no .<port> to
+       read off it. The old code emitted `g_one.greeting()` /
+       `g_one.greeting` on a bare String in every target. */
+    var acc = entry.outPorts.length === 1 ? one : (lang === "java" ? one + "." + p.name + "()" : one + "." + p.name);
+    if (lang === "cs") em.add(coll[p.name] + ".Add(" + acc + ");", stmt.line, bi);
+    else if (lang === "py") em.add(coll[p.name] + ".append(" + acc + ")", stmt.line, bi);
+    else if (lang === "js") em.add(coll[p.name] + ".push(" + acc + ");", stmt.line, bi);
+    else em.add(coll[p.name] + ".add(" + acc + ");", stmt.line, bi);
+  });
+  if (lang !== "py") em.add("}", stmt.line, ind);
+  var partsList = entry.outPorts.map(function (p) { return coll[p.name]; });
+  if (lang === "cs") {
+    /* A single-out `all` has no tuple to build: a one-element tuple
+       is illegal in C# (CS8124). Emit the bare list (spec s13), and
+       reads of `<name>.<solePort>` collapse to `<name>` in emitE. */
+    if (entry.outPorts.length === 1) em.add("var " + name + " = " + coll[entry.outPorts[0].name] + ";", stmt.line, ind);
+    else em.add("var " + name + " = (" + entry.outPorts.map(function (p) { return p.name + ": " + coll[p.name]; }).join(", ") + ");", stmt.line, ind);
+  }
+  else if (lang === "py") { var pyBatch = (ctx.batchNameById && ctx.batchNameById[entry.ns + "." + entry.name]) || (entry.name + "ResultBatch");
+    em.add(name + " = " + pyBatch + "(" + entry.outPorts.map(function (p) { return p.name + "=" + coll[p.name]; }).join(", ") + ")", stmt.line, ind); }
+  else if (lang === "java") { var batchName = (ctx.batchNameById && ctx.batchNameById[entry.ns + "." + entry.name]) || (entry.name + "ResultBatch");
+    em.add("var " + name + " = new " + batchName + "(" + partsList.join(", ") + ");", stmt.line, ind); }
+  else em.add("const " + name + " = { " + entry.outPorts.map(function (p) { return p.name + ": " + coll[p.name]; }).join(", ") + " };", stmt.line, ind);
+  ctx.env[srcName] = { kind: "bundle", ports: entry.outPorts, bareAll: lang === "cs" && entry.outPorts.length === 1 };
+  ctx.declared[srcName] = true;
+}
+/* Step 16 fix (four-target gate): a ret builds the result record /
+   tuple from the out ports' declared types, but the values a body
+   computes are often only Object (Java) or a List<dynamic> (C#)
+   statically — a cast result, a pop / pul, a row field read — and
+   javac / csc refuse them where String / int / List<String> are
+   declared (the probe records in the Step 16 verification).
+   Convert each returned value to its port's type at the ret:
+   Java wraps by target type (the wrappers are no-ops on values
+   already of that type — (String) on a String, ((Number) x)
+   .intValue() on an int via boxing, a List cast on a List); C#
+   casts scalar ports explicitly (a dynamic long does not convert
+   implicitly to an int port) and converts its statically-typed
+   lists element-wise. JavaScript and Python return values as-is. */
+function retConvert(vE, node, port, ctx) {
+  if (!port || !port.type) return vE;
+  var lang = ctx.lang, t = String(port.type);
+  if (lang === "java") {
+    var base = t.split(" ")[0];
+    if (base === "any") return vE;
+    if (base === "lst" || base === "row" || base === "dct" || base.indexOf(".") > 0) return "(" + tType(t, lang) + ") " + vE;
+    if (base === "str" || base === "chr") return "(String) " + vE;
+    if (base === "bln") return "(Boolean) " + vE;
+    if (base === "num" || base === "dbl" || base === "dec") return "((Number) " + vE + ").doubleValue()";
+    if (base === "flt") return "((Number) " + vE + ").floatValue()";
+    if (base === "lng" || base === "ulg") return "((Number) " + vE + ").longValue()";
+    return "((Number) " + vE + ").intValue()";
+  }
+  if (lang === "cs") {
+    if (t.indexOf("lst ") === 0) {
+      var elem = t.slice(4);
+      if (["str", "int", "lng", "dbl", "flt", "dec", "num", "bln"].indexOf(elem) < 0) return vE;
+      if (node && node.t === "ident") { var ee = ctx.env[node.name]; if (ee && ee.elemType === elem && !ee.dynElem) return vE; }
+      if (node && node.t === "list" && node.items.length === 0) return vE;
+      return vE + ".ConvertAll(_cv => (" + tType(elem, lang) + ") _cv)";
+    }
+    /* A dynamic value converts implicitly to string / bool /
+       double at a return, but NOT across a narrowing numeric step
+       (a long from Cs.Cast into an int port is a
+       RuntimeBinderException), so scalar ports get the explicit
+       cast — a no-op on a value already of that type. */
+    var csBase = t.split(" ")[0];
+    if (["str", "bln", "num", "dbl", "flt", "dec", "int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg"].indexOf(csBase) >= 0)
+      return "(" + tType(t, lang) + ") " + vE;
+    return vE;
+  }
+  return vE;
+}
+function emitStmt(stmt, em, ctx, ind) {
+  var lang = ctx.lang, term = lang === "py" ? "" : ";";
+  switch (stmt.t) {
+    case "assign": {
+      if (stmt.expr.t === "call" && stmt.expr.all) { emitAll(stmt, em, ctx, ind); return; }
+      var prevKind = ctx.env[stmt.name] || null;
+      if (stmt.expr.t === "call") ctx.env[stmt.name] = bundleKindFor(stmt.expr, ctx);
+      else ctx.env[stmt.name] = inferKind(stmt.expr, ctx);
+      /* Step 16 fix: prefer the var-types walk's resolved type for
+         a non-call assignment — it sees through containers the
+         local inferKind cannot (names = allRows[0] is a lst str,
+         v = vals[j] and ch = v[k] are str), which the Java / C#
+         index, member, and comparison emissions key off. */
+      if (stmt.expr.t !== "call") { var vtN = (ctx.varTypes || {})[stmt.name]; if (vtN && vtN !== "any" && vtN !== "bundle" && vtN !== "lst ?") ctx.env[stmt.name] = kindFromTypeStr(vtN); }
+      /* Phase 3, piece 2 (Java): an empty list literal carries no
+         element type. Declare it with the type inferred by
+         collectJavaListElems (a later .add), falling back to a
+         matching out port's element type, so the declaration
+         type-checks where the list is returned or passed on. */
+      if (lang === "java" && stmt.expr.t === "list" && stmt.expr.items.length === 0) {
+        var je = (ctx.javaListElem && ctx.javaListElem[stmt.name]) || null;
+        if (!je) { var jp = ctx.file.outPorts.filter(function (x) { return x.name === stmt.name && x.type.indexOf("lst ") === 0; })[0]; if (jp) je = jp.type.slice(4); }
+        if (je && je !== "any") {
+          /* Step 16 fix: a later `fields = []` reset of an already
+             declared list is an assignment, not a new declaration
+             — Java rejected the redeclaration inside sys.str.parse's
+             scan loop. (The C# twin below already went through
+             declarePrefix and was correct.) */
+          if (ctx.declared[stmt.name]) em.add(stmt.name + " = new ArrayList<>();", stmt.line, ind);
+          else { em.add(tType("lst " + je, lang) + " " + stmt.name + " = new ArrayList<>();", stmt.line, ind); ctx.declared[stmt.name] = true; }
+          ctx.env[stmt.name] = { kind: "lst", elemKind: je === "row" ? "row" : "scalar", elemType: je };
+          return;
+        }
+      }
+      if (lang === "cs" && stmt.expr.t === "list" && stmt.expr.items.length === 0 && !stmt.op) {
+        var ce = csListElemFor(stmt.name, ctx);
+        if (ce && ce !== "any") {
+          em.add(declarePrefix(stmt.name, ctx) + safeName(stmt.name, lang) + " = new " + tType("lst " + ce, lang) + "();", stmt.line, ind);
+          ctx.env[stmt.name] = { kind: "lst", elemKind: ce === "row" ? "row" : "scalar", elemType: ce };
+          return;
+        }
+      }
+      var rhs = emitE(stmt.expr, ctx);
+      if (stmt.op) {
+        /* The += trap, transpile-time (sys-migration v2 §5a.1): a
+           compound assignment on a statically known list must not
+           be emitted — in JS it would silently stringify the list,
+           in Python it would extend it character by character.
+           Error naming the append syntax and the CShort line. */
+        if (prevKind && prevKind.kind === "lst") {
+          if (stmt.op === "ad")
+            throw CSError("Transpiler: '" + stmt.name + "' is a list — '" + stmt.name + " += …' does not append to it. To add one item at the end write '" + stmt.name + " app …' or '" + stmt.name + "[] += …'; to add at the front write '" + stmt.name + " prp …'", stmt.line);
+          throw CSError("Transpiler: '" + stmt.name + "' is a list — compound assignment does not work on a list. Add with '" + stmt.name + " app …' / '" + stmt.name + " prp …', remove with '" + stmt.name + " pop' / '" + stmt.name + " pul'", stmt.line);
+        }
+        var sym = { ad: "+=", sb: "-=", mu: "*=", dv: "/=", mod: "%=" }[stmt.op];
+        em.add(safeName(stmt.name, lang) + " " + sym + " " + rhs + term, stmt.line, ind);
+        return;
+      }
+      /* C#: a list literal always emits as List<dynamic>, whatever
+         element type the var-types walk resolved for the variable
+         — remember that on the env entry, so retConvert does not
+         mistake the variable for a typed List<elem> at a ret. */
+      if (lang === "cs" && stmt.expr.t === "list") { var de2 = ctx.env[stmt.name] || {}; de2.dynElem = true; ctx.env[stmt.name] = de2; }
+      em.add(declarePrefix(stmt.name, ctx) + safeName(stmt.name, lang) + " = " + rhs + term, stmt.line, ind);
+      return;
+    }
+    case "listop": {
+      /* Decision 6: items app x / items prp x (and the desktop
+         spelling items[] += x, the same AST node) — the native
+         in-place add per target (sys-migration v2 §5a.1: JS push,
+         Python append, C# Add, Java add; prp is the front form). */
+      var lk = ctx.env[stmt.name] || null;
+      if (lk && lk.kind && lk.kind !== "lst")
+        throw CSError("Transpiler: '" + stmt.name + " " + stmt.op + " …' needs '" + stmt.name + "' to be a list — it is not (" + stmt.op + (stmt.op === "app" ? " adds one item at the end of a list" : " adds one item at the front of a list") + ")", stmt.line);
+      var ltgt = safeName(stmt.name, lang), lvalE = emitE(stmt.expr, ctx);
+      if (stmt.op === "app") {
+        if (lang === "py") em.add(ltgt + ".append(" + lvalE + ")", stmt.line, ind);
+        else if (lang === "cs") em.add(ltgt + ".Add(" + lvalE + ");", stmt.line, ind);
+        else if (lang === "java") em.add(ltgt + ".add(" + lvalE + ");", stmt.line, ind);
+        else em.add(ltgt + ".push(" + lvalE + ");", stmt.line, ind);
+      } else {
+        if (lang === "py") em.add(ltgt + ".insert(0, " + lvalE + ")", stmt.line, ind);
+        else if (lang === "cs") em.add(ltgt + ".Insert(0, " + lvalE + ");", stmt.line, ind);
+        else if (lang === "java") em.add(ltgt + ".add(0, " + lvalE + ");", stmt.line, ind);
+        else em.add(ltgt + ".unshift(" + lvalE + ");", stmt.line, ind);
+      }
+      return;
+    }
+    case "dynassign": {
+      /* Dynamic field assignment (sys-migration v2 §5a.3):
+         r[name] as val, rows only — the native field set on the
+         same row representation the row literal emits (a JS
+         object, a Python dict, a C# Dictionary<string, dynamic>,
+         a Java HashMap), so a dynamically built row is the same
+         type as a literal row in every target (§5a.3's sameness
+         rule — Java sets via put, the others via []). A target
+         whose kind is statically known and is not a row is a
+         transpile-time error naming the CShort line, mirroring
+         the interpreter; an unknown kind emits and is the
+         interpreter's call at run time, as with listop. */
+      var dk2 = ctx.env[stmt.name] || null;
+      if (dk2 && dk2.kind && dk2.kind !== "row")
+        throw CSError("Transpiler: '" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is not a row here" + (dk2.kind === "lst" ? " (it is a list; index assignment to a list is not a form — add with '" + stmt.name + " app …')" : " (it is a " + dk2.kind + ")"), stmt.line);
+      var dtgt = safeName(stmt.name, lang), dnmE = emitE(stmt.idx, ctx), dvlE = emitE(stmt.expr, ctx);
+      if (lang === "java") em.add(dtgt + ".put(" + dnmE + ", " + dvlE + ");", stmt.line, ind);
+      else em.add(dtgt + "[" + dnmE + "] = " + dvlE + term, stmt.line, ind);
+      return;
+    }
+    case "expr": em.add(emitE(stmt.expr, ctx) + term, stmt.line, ind); return;
+    case "ret": {
+      var outs = ctx.file.outPorts;
+      /* Decision 11: a bare ret returns the declared outs, in
+         declared order — the bundle is built from the out ports
+         themselves, exactly as the interpreter builds it from
+         the environment. (A ret carrying values never reaches
+         here in a mapp / pipp — parseFile rejects it as a check
+         error; get fields keep their value-ret, and they are
+         emitted by transpileClass, not by this switch.) */
+      if (stmt.values && stmt.values.length) {
+        var vals = stmt.values.map(function (e, vi) {
+          if (lang === "cs" && e.t === "list" && e.items.length === 0) {
+            var rp = ctx.file.outPorts[vi];
+            if (rp && rp.type.indexOf("lst ") === 0 && rp.type.slice(4) !== "any") return "new " + tType(rp.type, lang) + "()";
+          }
+          return emitE(e, ctx);
+        });
+        vals = vals.map(function (vE, vi) { return retConvert(vE, stmt.values[vi], outs[vi], ctx); });
+        if (!vals.length) { em.add("return" + term, stmt.line, ind); return; }
+        if (outs.length <= 1) { em.add("return " + vals[0] + term, stmt.line, ind); return; }
+        if (lang === "cs") em.add("return (" + vals.join(", ") + ");", stmt.line, ind);
+        else if (lang === "py") em.add("return " + ctx.file.name + "Result(" + vals.join(", ") + ")", stmt.line, ind);
+        else if (lang === "java") em.add("return new " + ctx.file.name + "Result(" + vals.join(", ") + ");", stmt.line, ind);
+        else em.add("return { " + outs.map(function (p, i) { return p.name + ": " + vals[i]; }).join(", ") + " };", stmt.line, ind);
+        return;
+      }
+      if (!outs.length) { em.add("return" + term, stmt.line, ind); return; }
+      var bvals = outs.map(function (p) { return emitE({ t: "ident", name: p.name, line: stmt.line }, ctx); });
+      bvals = bvals.map(function (vE, vi) { return retConvert(vE, { t: "ident", name: outs[vi].name, line: stmt.line }, outs[vi], ctx); });
+      if (outs.length === 1) { em.add("return " + bvals[0] + term, stmt.line, ind); return; }
+      if (lang === "cs") em.add("return (" + bvals.join(", ") + ");", stmt.line, ind);
+      else if (lang === "py") em.add("return " + ctx.file.name + "Result(" + bvals.join(", ") + ")", stmt.line, ind);
+      else if (lang === "java") em.add("return new " + ctx.file.name + "Result(" + bvals.join(", ") + ");", stmt.line, ind);
+      else em.add("return { " + outs.map(function (p, i) { return p.name + ": " + bvals[i]; }).join(", ") + " };", stmt.line, ind);
+      return;
+    }
+    case "thr":
+      if (lang === "cs") em.add("throw new Exception(" + emitE(stmt.expr, ctx) + ");", stmt.line, ind);
+      else if (lang === "py") em.add("raise Exception(" + emitE(stmt.expr, ctx) + ")", stmt.line, ind);
+      else if (lang === "java") em.add("throw new RuntimeException(String.valueOf(" + emitE(stmt.expr, ctx) + "));", stmt.line, ind);
+      else em.add("throw new Error(" + emitE(stmt.expr, ctx) + ");", stmt.line, ind);
+      return;
+    case "brk": em.add("break" + term, stmt.line, ind); return;
+    case "ctn": em.add("continue" + term, stmt.line, ind); return;
+    case "if": {
+      stmt.arms.forEach(function (arm, i) {
+        var c = emitE(arm.cond, ctx);
+        if (lang === "py") em.add((i === 0 ? "if " : "elif ") + c + ":", stmt.line, ind);
+        else em.add((i === 0 ? "if (" : "} else if (") + c + ") {", stmt.line, ind);
+        emitBlock(arm.block, em, ctx, ind + 1);
+      });
+      if (stmt.elseBlock) {
+        if (lang === "py") em.add("else:", stmt.line, ind);
+        else em.add("} else {", stmt.line, ind);
+        emitBlock(stmt.elseBlock, em, ctx, ind + 1);
+      }
+      if (lang !== "py") em.add("}", stmt.line, ind);
+      return;
+    }
+    case "feh": {
+      var list = emitE(stmt.list, ctx);
+      var lk = stmt.list.t === "ident" ? (ctx.env[stmt.list.name] || {}) : {};
+      ctx.env[stmt.varName] = { kind: lk.elemKind || "scalar" };
+      ctx.declared[stmt.varName] = true;
+      if (lang === "py") em.add("for " + safeName(stmt.varName, lang) + " in " + list + ":", stmt.line, ind);
+      else if (lang === "js") em.add("for (const " + safeName(stmt.varName, lang) + " of " + list + ") {", stmt.line, ind);
+      else if (lang === "java") em.add("for (var " + safeName(stmt.varName, lang) + " : " + list + ") {", stmt.line, ind);
+      else em.add("foreach (var " + safeName(stmt.varName, lang) + " in " + list + ") {", stmt.line, ind);
+      emitBlock(stmt.block, em, ctx, ind + 1);
+      if (lang !== "py") em.add("}", stmt.line, ind);
+      return;
+    }
+    case "for": {
+      var initStr, stepStr;
+      if (stmt.init.t === "assign") { initStr = (ctx.declared[stmt.init.name] ? "" : (lang === "py" ? "" : "var ")) + safeName(stmt.init.name, lang) + " = " + emitE(stmt.init.expr, ctx); ctx.declared[stmt.init.name] = true; ctx.env[stmt.init.name] = { kind: "scalar" }; }
+      else initStr = emitE(stmt.init.expr, ctx);
+      if (stmt.step.t === "assign") stepStr = safeName(stmt.step.name, lang) + " = " + emitE(stmt.step.expr, ctx);
+      else if (stmt.step.t === "expr") stepStr = emitE(stmt.step.expr, ctx);
+      else stepStr = "";
+      var cond = emitE(stmt.cond, ctx);
+      if (lang === "py") {
+        em.add(initStr, stmt.line, ind);
+        em.add("while " + cond + ":", stmt.line, ind);
+        emitBlock(stmt.block, em, ctx, ind + 1);
+        if (stepStr) em.add(stepStr, stmt.line, ind + 1);
+      } else {
+        em.add("for (" + initStr + "; " + cond + "; " + stepStr + ") {", stmt.line, ind);
+        emitBlock(stmt.block, em, ctx, ind + 1);
+        em.add("}", stmt.line, ind);
+      }
+      return;
+    }
+    case "whl": {
+      var wc = emitE(stmt.cond, ctx);
+      if (lang === "py") em.add("while " + wc + ":", stmt.line, ind);
+      else em.add("while (" + wc + ") {", stmt.line, ind);
+      emitBlock(stmt.block, em, ctx, ind + 1);
+      if (lang !== "py") em.add("}", stmt.line, ind);
+      return;
+    }
+    case "try": {
+      var cn = stmt.catchName || "err";
+      var cnE = safeName(cn, lang);
+      if (lang === "py") {
+        em.add("try:", stmt.line, ind);
+        emitBlock(stmt.block, em, ctx, ind + 1);
+        if (stmt.catchBlock) { em.add("except Exception as " + cnE + ":", stmt.line, ind); emitBlock(stmt.catchBlock, em, ctx, ind + 1); }
+        if (stmt.finBlock) { em.add("finally:", stmt.line, ind); emitBlock(stmt.finBlock, em, ctx, ind + 1); }
+      } else {
+        em.add("try {", stmt.line, ind);
+        emitBlock(stmt.block, em, ctx, ind + 1);
+        if (stmt.catchBlock) {
+          var csig = lang === "cs" ? "Exception " + cnE : lang === "java" ? "Exception " + cn : cnE;
+          em.add("} catch (" + csig + ") {", stmt.line, ind);
+          emitBlock(stmt.catchBlock, em, ctx, ind + 1);
+        }
+        if (stmt.finBlock) { em.add("} finally {", stmt.line, ind); emitBlock(stmt.finBlock, em, ctx, ind + 1); }
+        em.add("}", stmt.line, ind);
+      }
+      return;
+    }
+    case "swi": {
+      var se = emitE(stmt.expr, ctx);
+      if (lang === "py") {
+        em.add("match " + se + ":", stmt.line, ind);
+        stmt.cases.forEach(function (c) {
+          em.add("case " + emitE(c.value, ctx) + ":", stmt.line, ind + 1);
+          emitBlock(c.block, em, ctx, ind + 2);
+        });
+        if (stmt.defBlock) { em.add("case _:", stmt.line, ind + 1); emitBlock(stmt.defBlock, em, ctx, ind + 2); }
+      } else {
+        em.add("switch (" + se + ") {", stmt.line, ind);
+        stmt.cases.forEach(function (c) {
+          em.add("case " + emitE(c.value, ctx) + ":", stmt.line, ind + 1);
+          emitBlock(c.block, em, ctx, ind + 2);
+          em.add("break;", stmt.line, ind + 2);
+        });
+        if (stmt.defBlock) { em.add("default:", stmt.line, ind + 1); emitBlock(stmt.defBlock, em, ctx, ind + 2); }
+        em.add("}", stmt.line, ind);
+      }
+      return;
+    }
+  }
+  throw CSError("Transpiler: that statement is outside the supported subset", stmt.line);
+}
+var HELP = {
+  cs: [
+    "static class Cs {",
+    "  public static int Len(dynamic v) { if (v == null) return 0; if (v is string s) { int n = 0; foreach (var r in s.EnumerateRunes()) n++; return n; } return (int)v.Count; }",
+    "  public static dynamic Idx(dynamic o, dynamic i) { if (o is string s) { int idx = Convert.ToInt32(i); int k = 0; foreach (var r in s.EnumerateRunes()) { if (k == idx) return r.ToString(); k++; } throw new Exception(\"Index \" + idx + \" is outside the string\"); } if (o is System.Collections.IList l) return l[Convert.ToInt32(i)]; if (o is System.Collections.IDictionary d) return d[Convert.ToString(i)]; return ((dynamic)o)[Convert.ToInt32(i)]; }",
+    "  public static int Cmp(dynamic a, dynamic b) { return string.Compare(Convert.ToString(a), Convert.ToString(b), StringComparison.Ordinal); }",
+    "  public static bool Truthy(dynamic v) { if (v == null) return false; if (v is bool b) return b; if (v is string s) return s.Length > 0; if (v is double d) return d != 0; if (v is System.Collections.ICollection c) return c.Count > 0; return true; }",
+    "  public static List<dynamic> ParseCsv(string text) { var rows = new List<dynamic>(); var lines = text.Replace(\"\\r\", \"\").Split((char)10); if (lines.Length == 0) return rows; var heads = lines[0].Split(','); for (int i = 1; i < lines.Length; i++) { if (lines[i].Length == 0) continue; var cells = lines[i].Split(','); dynamic row = new ExpandoObject(); var d = (IDictionary<string, object>)row; for (int k = 0; k < heads.Length; k++) { var cell = k < cells.Length ? cells[k].Trim() : \"\"; d[heads[k].Trim()] = double.TryParse(cell, out var n) ? (object)n : cell; } rows.Add(row); } return rows; }",
+    "  public static List<dynamic> Where(List<dynamic> src, string field, string op, dynamic val) { var outp = new List<dynamic>(); foreach (var it in src) { dynamic fv = ((IDictionary<string, object>)it)[field]; bool keep; switch (op) { case \"lt\": keep = fv < val; break; case \"gt\": keep = fv > val; break; case \"lte\": keep = fv <= val; break; case \"gte\": keep = fv >= val; break; case \"neq\": keep = fv != val; break; default: keep = fv == val; break; } if (keep) outp.Add(it); } return outp; }",
+    "  public static Dictionary<string, dynamic> Wth(dynamic src, params object[] kv) { var d = new Dictionary<string, dynamic>(); if (src is System.Collections.Generic.IDictionary<string, dynamic> dd) { foreach (var p in dd) d[p.Key] = p.Value; } else if (src is System.Collections.Generic.IDictionary<string, object> id) { foreach (var p in id) d[p.Key] = p.Value; } for (int i = 0; i + 1 < kv.Length; i += 2) d[(string)kv[i]] = kv[i + 1]; return d; }",
+    "  public static bool Eq(dynamic a, dynamic b) { if (a == null && b == null) return true; if (a == null || b == null) return false; var da = a as System.Collections.IDictionary; var db = b as System.Collections.IDictionary; if (da != null && db != null) { if (da.Count != db.Count) return false; foreach (System.Collections.DictionaryEntry p in da) { if (!db.Contains(p.Key)) return false; if (!Eq((dynamic)p.Value, (dynamic)db[p.Key])) return false; } return true; } var la = a as System.Collections.IList; var lb = b as System.Collections.IList; if (la != null || lb != null) { if (la == null || lb == null || la.Count != lb.Count) return false; for (int i = 0; i < la.Count; i++) { if (!Eq((dynamic)la[i], (dynamic)lb[i])) return false; } return true; } return (bool)(a == b); }",
+    "  public static dynamic Pop(dynamic v) { System.Collections.IList l = v as System.Collections.IList; if (l == null) throw new Exception(\"pop needs a list\"); if (l.Count == 0) throw new Exception(\"pop on an empty list\"); dynamic x = l[l.Count - 1]; l.RemoveAt(l.Count - 1); return x; }",
+    "  public static dynamic Pul(dynamic v) { System.Collections.IList l = v as System.Collections.IList; if (l == null) throw new Exception(\"pul needs a list\"); if (l.Count == 0) throw new Exception(\"pul on an empty list\"); dynamic x = l[0]; l.RemoveAt(0); return x; }",
+    "  public static string Disp(dynamic v) { if (v == null) return \"nul\"; if (v is string s) return s; if (v is bool b) return b ? \"true\" : \"false\"; if (v is System.Collections.IList li) { var parts = new System.Collections.Generic.List<string>(); foreach (var x in li) parts.Add(Disp(x)); return \"[\" + string.Join(\", \", parts) + \"]\"; } if (v is System.Collections.IDictionary di) { var parts = new System.Collections.Generic.List<string>(); foreach (System.Collections.DictionaryEntry p in di) parts.Add(\"\\\"\" + p.Key + \"\\\": \" + Disp(p.Value)); return \"{\" + string.Join(\", \", parts) + \"}\"; } if (v is double dd && dd == Math.Floor(dd) && Math.Abs(dd) < 1e16) return ((long)dd).ToString(); return Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture); }",
+    "  public static string CastVal(dynamic v) { return v is string s ? \"\\\"\" + s + \"\\\"\" : Disp(v); }",
+    "  public static double CastNum(dynamic v, string t) { if (v is bool bb) return bb ? 1 : 0; if (v is string sv) { if (!System.Text.RegularExpressions.Regex.IsMatch(sv, @\"^-?\\d+(\\.\\d+)?$\")) throw new Exception(CastVal(v) + \" cannot be read as \" + t); return double.Parse(sv, System.Globalization.CultureInfo.InvariantCulture); } try { return Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture); } catch { throw new Exception(CastVal(v) + \" cannot be read as \" + t); } }",
+    "  public static dynamic Cast(dynamic v, string t) { if (t == \"any\") return v; if (t == \"str\") return Disp(v); if (t == \"chr\") { if (v is string) return v; throw new Exception(CastVal(v) + \" cannot be read as chr\"); } if (t == \"bln\") { if (v is bool) return v; if (v == null) return false; if (v is string bs) return bs.Length > 0; if (v is System.Collections.IList bl) return bl.Count > 0; if (v is System.Collections.IDictionary bd) return bd.Count > 0; try { return Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) != 0; } catch { return true; } } if (t == \"num\" || t == \"dbl\" || t == \"flt\" || t == \"dec\") { if (v is string ns) { double np = CastNum(v, t); if (!ns.Contains(\".\")) return (dynamic)(long)np; return (dynamic)np; } if (v is bool) return (dynamic)(v ? 1 : 0); return v; } var ranges = new System.Collections.Generic.Dictionary<string, long[]> { { \"int\", new long[] { -2147483648L, 2147483647L } }, { \"lng\", new long[] { -9007199254740991L, 9007199254740991L } }, { \"sht\", new long[] { -32768L, 32767L } }, { \"byt\", new long[] { 0L, 255L } }, { \"sbt\", new long[] { -128L, 127L } }, { \"ush\", new long[] { 0L, 65535L } }, { \"uin\", new long[] { 0L, 4294967295L } }, { \"ulg\", new long[] { 0L, 9007199254740991L } } }; if (ranges.ContainsKey(t)) { double n = CastNum(v, t); double tr = Math.Truncate(n); long[] rg = ranges[t]; if (double.IsNaN(n) || double.IsInfinity(n) || tr < rg[0] || tr > rg[1]) throw new Exception(CastVal(v) + \" cannot be read as \" + t); if (tr != n) Console.Error.WriteLine(\"Cast warning: \" + CastVal(v) + \" as \" + t + \" \\u2192 \" + (long)tr + \" (fraction \" + Disp(Math.Round(n - tr, 10)) + \" dropped \\u2014 truncated toward zero)\"); if (t == \"lng\" || t == \"ulg\") return (dynamic)(long)tr; return (dynamic)(int)tr; } if (t == \"lst\") { if (v is System.Collections.IList) return v; throw new Exception(CastVal(v) + \" cannot be read as lst\"); } if (t == \"row\") { if (v is System.Collections.IDictionary) return v; throw new Exception(CastVal(v) + \" cannot be read as row\"); } throw new Exception(CastVal(v) + \" cannot be read as \" + t); }",
+    "}"
+  ],
+  py: [
+    "# Codepoint strings (§5a.7): a Python str is a sequence of codepoints, so len(s), s[i], and iteration already give the codepoint count and full characters — no helper is needed in this target.",
+    "def parse_csv(text):",
+    "    rows = list(csv.reader(io.StringIO(text)))",
+    "    if not rows:",
+    "        return []",
+    "    heads = [h.strip() for h in rows[0]]",
+    "    out = []",
+    "    for r in rows[1:]:",
+    "        if not r:",
+    "            continue",
+    "        row = {}",
+    "        for k, h in enumerate(heads):",
+    "            cell = r[k].strip() if k < len(r) else ''",
+    "            try:",
+    "                row[h] = float(cell) if '.' in cell else int(cell)",
+    "            except ValueError:",
+    "                row[h] = cell",
+    "        out.append(row)",
+    "    return out",
+    "",
+    "def cs_pop(a):",
+    "    if not isinstance(a, list):",
+    "        raise Exception('pop needs a list')",
+    "    if not a:",
+    "        raise Exception('pop on an empty list')",
+    "    return a.pop()",
+    "",
+    "def cs_pul(a):",
+    "    if not isinstance(a, list):",
+    "        raise Exception('pul needs a list')",
+    "    if not a:",
+    "        raise Exception('pul on an empty list')",
+    "    return a.pop(0)",
+    "",
+    "def cs_disp(v):",
+    "    if v is None:",
+    "        return 'nul'",
+    "    if isinstance(v, bool):",
+    "        return 'true' if v else 'false'",
+    "    if isinstance(v, str):",
+    "        return v",
+    "    if isinstance(v, (int, float)):",
+    "        return str(int(v)) if isinstance(v, float) and v == int(v) and abs(v) < 1e16 else str(v)",
+    "    if isinstance(v, list):",
+    "        return '[' + ', '.join(cs_disp(x) for x in v) + ']'",
+    "    if isinstance(v, dict):",
+    "        return '{' + ', '.join('\"' + str(k) + '\": ' + cs_disp(val) for k, val in v.items()) + '}'",
+    "    return str(v)",
+    "",
+    "def cs_cast_val(v):",
+    "    return '\"' + v + '\"' if isinstance(v, str) else cs_disp(v)",
+    "",
+    "def cs_cast_num(v, t):",
+    "    if isinstance(v, bool):",
+    "        return 1 if v else 0",
+    "    if isinstance(v, (int, float)):",
+    "        return v",
+    "    if isinstance(v, str):",
+    "        s = v[1:] if v.startswith('-') else v",
+    "        parts = s.split('.')",
+    "        if len(parts) <= 2 and all(p.isdigit() and p for p in parts):",
+    "            return float(v) if '.' in v else int(v)",
+    "    raise Exception(cs_cast_val(v) + ' cannot be read as ' + t)",
+    "",
+    "def cs_cast(v, t):",
+    "    ranges = {'int': (-2147483648, 2147483647), 'lng': (-9007199254740991, 9007199254740991), 'sht': (-32768, 32767), 'byt': (0, 255), 'sbt': (-128, 127), 'ush': (0, 65535), 'uin': (0, 4294967295), 'ulg': (0, 9007199254740991)}",
+    "    if t == 'any':",
+    "        return v",
+    "    if t == 'str':",
+    "        return cs_disp(v)",
+    "    if t == 'chr':",
+    "        if not isinstance(v, str):",
+    "            raise Exception(cs_cast_val(v) + ' cannot be read as chr')",
+    "        return v",
+    "    if t == 'bln':",
+    "        if isinstance(v, bool):",
+    "            return v",
+    "        if v is None:",
+    "            return False",
+    "        if isinstance(v, str):",
+    "            return len(v) > 0",
+    "        if isinstance(v, (int, float)):",
+    "            return v != 0",
+    "        if isinstance(v, (list, dict)):",
+    "            return len(v) > 0",
+    "        return bool(v)",
+    "    if t in ('num', 'dbl', 'flt', 'dec'):",
+    "        if isinstance(v, (int, float)) and not isinstance(v, bool):",
+    "            return v",
+    "        return cs_cast_num(v, t)",
+    "    if t in ranges:",
+    "        n = cs_cast_num(v, t)",
+    "        tr = int(n)",
+    "        lo, hi = ranges[t]",
+    "        if tr < lo or tr > hi:",
+    "            raise Exception(cs_cast_val(v) + ' cannot be read as ' + t)",
+    "        if tr != n:",
+    "            print('Cast warning: ' + cs_cast_val(v) + ' as ' + t + ' \\u2192 ' + str(tr) + ' (fraction ' + cs_disp(round(n - tr, 10)) + ' dropped \\u2014 truncated toward zero)')",
+    "        return tr",
+    "    if t == 'lst':",
+    "        if isinstance(v, list):",
+    "            return v",
+    "        raise Exception(cs_cast_val(v) + ' cannot be read as lst')",
+    "    if t == 'row':",
+    "        if isinstance(v, dict):",
+    "            return v",
+    "        raise Exception(cs_cast_val(v) + ' cannot be read as row')",
+    "    raise Exception(cs_cast_val(v) + ' cannot be read as ' + t)",
+    ""
+  ],
+  java: [
+    "class Cs {",
+    "  static int len(Object v) { if (v == null) return 0; if (v instanceof String s) return s.codePointCount(0, s.length()); if (v instanceof java.util.Collection<?> c) return c.size(); return 0; }",
+    "  static java.util.List<java.util.Map<String, Object>> parseCsv(String text) { var rows = new java.util.ArrayList<java.util.Map<String, Object>>(); var lines = text.split(String.valueOf((char) 10)); if (lines.length == 0) return rows; var heads = lines[0].split(\",\"); for (int i = 1; i < lines.length; i++) { if (lines[i].isBlank()) continue; var cells = lines[i].split(\",\"); var row = new java.util.HashMap<String, Object>(); for (int k = 0; k < heads.length; k++) { var cell = k < cells.length ? cells[k].trim() : \"\"; Object v = cell; try { v = cell.contains(\".\") ? Double.parseDouble(cell) : Long.parseLong(cell); } catch (NumberFormatException ex) { } row.put(heads[k].trim(), v); } rows.add(row); } return rows; }",
+    "  static Object nco(Object a, Object b) { return a != null ? a : b; }",
+    "  static boolean truthy(Object v) { if (v == null) return false; if (v instanceof Boolean b) return b; if (v instanceof String s) return !s.isEmpty(); if (v instanceof Number n) return n.doubleValue() != 0; if (v instanceof java.util.Collection<?> c) return !c.isEmpty(); return true; }",
+    "  static double num(Object v) { if (v instanceof Number n) return n.doubleValue(); if (v instanceof String s) { try { return Double.parseDouble(s); } catch (NumberFormatException ex) { return Double.NaN; } } return Double.NaN; }",
+    "  static Object idx(Object o, Object i) { if (o instanceof String s) { int idx = ((Number) i).intValue(); return new String(Character.toChars(s.codePointAt(s.offsetByCodePoints(0, idx)))); } if (o instanceof java.util.List<?> l) return l.get(((Number) i).intValue()); return ((java.util.Map<?, ?>) o).get(String.valueOf(i)); }",
+    "  static int cmp(Object a, Object b) { if (a == b) return 0; if (a == null) return -1; if (b == null) return 1; return a.toString().compareTo(b.toString()); }",
+    "  static Object fld(Object o, String k) { return ((java.util.Map<?, ?>) o).get(k); }",
+    "  static boolean eq(Object a, Object b) { if (a == b) return true; if (a == null || b == null) return false; if (a instanceof Number na && b instanceof Number nb) { if (a instanceof Double || a instanceof Float || b instanceof Double || b instanceof Float) return na.doubleValue() == nb.doubleValue(); return na.longValue() == nb.longValue(); } return a.equals(b); }",
+    "  static java.util.List<java.util.Map<String, Object>> where(java.util.List<java.util.Map<String, Object>> src, String field, String op, Object val) { var outp = new java.util.ArrayList<java.util.Map<String, Object>>(); for (var it : src) { Object fv = it.get(field); int cmp = ((Comparable) fv).compareTo((Comparable) val); boolean keep = switch (op) { case \"lt\" -> cmp < 0; case \"gt\" -> cmp > 0; case \"lte\" -> cmp <= 0; case \"gte\" -> cmp >= 0; case \"neq\" -> !fv.equals(val); default -> fv.equals(val); }; if (keep) outp.add(it); } return outp; }",
+    "  static java.util.Map<String, Object> wth(java.util.Map<String, Object> src, Object... kv) { var m = new java.util.HashMap<String, Object>(src); for (int i = 0; i + 1 < kv.length; i += 2) m.put((String) kv[i], kv[i + 1]); return m; }",
+    "  static Object pop(java.util.List l) { if (l == null) throw new RuntimeException(\"pop needs a list\"); if (l.isEmpty()) throw new RuntimeException(\"pop on an empty list\"); return l.remove(l.size() - 1); }",
+    "  static Object pul(java.util.List l) { if (l == null) throw new RuntimeException(\"pul needs a list\"); if (l.isEmpty()) throw new RuntimeException(\"pul on an empty list\"); return l.remove(0); }",
+    "  static String disp(Object v) { if (v == null) return \"nul\"; if (v instanceof String s) return s; if (v instanceof Boolean b) return b ? \"true\" : \"false\"; if (v instanceof Double || v instanceof Float) { double d = ((Number) v).doubleValue(); if (d == Math.floor(d) && Math.abs(d) < 1e16) return Long.toString((long) d); return v.toString(); } if (v instanceof java.util.List<?> li) { var parts = new java.util.ArrayList<String>(); for (var x : li) parts.add(disp(x)); return \"[\" + String.join(\", \", parts) + \"]\"; } if (v instanceof java.util.Map<?, ?> mp) { var parts = new java.util.ArrayList<String>(); for (var e : mp.entrySet()) parts.add(\"\\\"\" + e.getKey() + \"\\\": \" + disp(e.getValue())); return \"{\" + String.join(\", \", parts) + \"}\"; } return v.toString(); }",
+    "  static String castVal(Object v) { return v instanceof String s ? \"\\\"\" + s + \"\\\"\" : disp(v); }",
+    "  static double castNum(Object v, String t) { if (v instanceof Boolean b) return b ? 1 : 0; if (v instanceof Number n) return n.doubleValue(); if (v instanceof String s) { if (!s.matches(\"^-?\\\\d+(\\\\.\\\\d+)?$\")) throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); return Double.parseDouble(s); } throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); }",
+    "  static Object cast(Object v, String t) { if (t.equals(\"any\")) return v; if (t.equals(\"str\")) return disp(v); if (t.equals(\"chr\")) { if (v instanceof String) return v; throw new RuntimeException(castVal(v) + \" cannot be read as chr\"); } if (t.equals(\"bln\")) { if (v instanceof Boolean) return v; if (v == null) return false; if (v instanceof String s) return !s.isEmpty(); if (v instanceof Number n) return n.doubleValue() != 0; if (v instanceof java.util.Collection<?> c) return !c.isEmpty(); if (v instanceof java.util.Map<?, ?> m) return !m.isEmpty(); return true; } if (t.equals(\"num\") || t.equals(\"dbl\") || t.equals(\"flt\") || t.equals(\"dec\")) { if (v instanceof Number) return v; if (v instanceof Boolean b) return b ? 1 : 0; if (v instanceof String s) { double np = castNum(v, t); if (!s.contains(\".\")) return (Object) (long) np; return (Object) np; } throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); } java.util.Map<String, long[]> ranges = java.util.Map.of(\"int\", new long[] { -2147483648L, 2147483647L }, \"lng\", new long[] { -9007199254740991L, 9007199254740991L }, \"sht\", new long[] { -32768L, 32767L }, \"byt\", new long[] { 0L, 255L }, \"sbt\", new long[] { -128L, 127L }, \"ush\", new long[] { 0L, 65535L }, \"uin\", new long[] { 0L, 4294967295L }, \"ulg\", new long[] { 0L, 9007199254740991L }); if (ranges.containsKey(t)) { double n = castNum(v, t); double tr = n < 0 ? Math.ceil(n) : Math.floor(n); long[] rg = ranges.get(t); if (Double.isNaN(n) || Double.isInfinite(n) || tr < rg[0] || tr > rg[1]) throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); if (tr != n) System.err.println(\"Cast warning: \" + castVal(v) + \" as \" + t + \" \\u2192 \" + (long) tr + \" (fraction \" + disp(Math.round((n - tr) * 1e10) / 1e10) + \" dropped \\u2014 truncated toward zero)\"); if (t.equals(\"lng\") || t.equals(\"ulg\")) return (Object) (long) tr; return (Object) (int) tr; } if (t.equals(\"lst\")) { if (v instanceof java.util.List) return v; throw new RuntimeException(castVal(v) + \" cannot be read as lst\"); } if (t.equals(\"row\")) { if (v instanceof java.util.Map) return v; throw new RuntimeException(castVal(v) + \" cannot be read as row\"); } throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); }",
+    "}"
+  ],
+  js: [
+    "function parseCsv(text) { const rows = []; const lines = String(text).split(/\\r?\\n/); if (!lines.length) return rows; const heads = lines[0].split(',').map(h => h.trim()); for (let i = 1; i < lines.length; i++) { if (!lines[i]) continue; const cells = lines[i].split(','); const row = {}; heads.forEach((h, k) => { const cell = (cells[k] || '').trim(); row[h] = /^-?\\d+(\\.\\d+)?$/.test(cell) ? parseFloat(cell) : cell; }); rows.push(row); } return rows; }",
+    "function fmtStr(fmt, ...args) { return String(fmt).replace(/\\{(\\d+)\\}/g, (_, n) => args[Number(n)] === undefined ? '{' + n + '}' : String(args[Number(n)])); }",
+    "function csLen(v) { return typeof v === 'string' ? [...v].length : v.length; }",
+    "function csIdx(o, i) { if (typeof o === 'string') return [...o][i]; return o[i]; }",
+    "function csPop(a) { if (!Array.isArray(a)) throw new Error('pop needs a list'); if (!a.length) throw new Error('pop on an empty list'); return a.pop(); }",
+    "function csPul(a) { if (!Array.isArray(a)) throw new Error('pul needs a list'); if (!a.length) throw new Error('pul on an empty list'); return a.shift(); }",
+    "function csDisp(v) { if (v === null || v === undefined) return 'nul'; if (typeof v === 'string') return v; if (typeof v === 'number' || typeof v === 'boolean') return String(v); if (Array.isArray(v)) return '[' + v.map(csDisp).join(', ') + ']'; return JSON.stringify(v); }",
+    "function csCastVal(v) { return typeof v === 'string' ? '\"' + v + '\"' : csDisp(v); }",
+    "function csCastNum(v, t) { if (typeof v === 'number') return v; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v === 'string') { if (!/^-?\\d+(\\.\\d+)?$/.test(v)) throw new Error(csCastVal(v) + ' cannot be read as ' + t); return v.indexOf('.') >= 0 ? parseFloat(v) : parseInt(v, 10); } throw new Error(csCastVal(v) + ' cannot be read as ' + t); }",
+    "function csCast(v, t) { var RANGES = { int: [-2147483648, 2147483647], lng: [-9007199254740991, 9007199254740991], sht: [-32768, 32767], byt: [0, 255], sbt: [-128, 127], ush: [0, 65535], uin: [0, 4294967295], ulg: [0, 9007199254740991] }; if (t === 'any') return v; if (t === 'str') return csDisp(v); if (t === 'chr') { if (typeof v !== 'string') throw new Error(csCastVal(v) + ' cannot be read as chr'); return v; } if (t === 'bln') { if (typeof v === 'boolean') return v; if (v === null || v === undefined) return false; if (typeof v === 'string') return v.length > 0; if (typeof v === 'number') return v !== 0; if (Array.isArray(v)) return v.length > 0; return Object.keys(v).length > 0; } if (t === 'num' || t === 'dbl' || t === 'flt' || t === 'dec') { if (typeof v === 'number') return v; return csCastNum(v, t); } if (RANGES[t]) { var n = csCastNum(v, t); if (!isFinite(n)) throw new Error(csCastVal(v) + ' cannot be read as ' + t); var tr = Math.trunc(n); var rg = RANGES[t]; if (tr < rg[0] || tr > rg[1]) throw new Error(csCastVal(v) + ' cannot be read as ' + t); if (tr !== n) console.warn('Cast warning: ' + csCastVal(v) + ' as ' + t + ' \\u2192 ' + tr + ' (fraction ' + (Math.round((n - tr) * 1e10) / 1e10) + ' dropped \\u2014 truncated toward zero)'); return tr; } if (t === 'lst') { if (Array.isArray(v)) return v; throw new Error(csCastVal(v) + ' cannot be read as lst'); } if (t === 'row') { if (v && typeof v === 'object' && !Array.isArray(v)) return v; throw new Error(csCastVal(v) + ' cannot be read as row'); } throw new Error(csCastVal(v) + ' cannot be read as ' + t); }",
+    "function csEq(a, b) { if (a === b) return true; var an = a === null || a === undefined, bn = b === null || b === undefined; if (an || bn) return an && bn; if (Array.isArray(a) || Array.isArray(b)) { if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false; for (var i = 0; i < a.length; i++) if (!csEq(a[i], b[i])) return false; return true; } if (typeof a === 'object' && typeof b === 'object') { var ka = Object.keys(a), kb = Object.keys(b); if (ka.length !== kb.length) return false; for (var j = 0; j < ka.length; j++) { if (!Object.prototype.hasOwnProperty.call(b, ka[j]) || !csEq(a[ka[j]], b[ka[j]])) return false; } return true; } return false; }"
+  ]
+};
+function literalDefault(p, ctx) {
+  if (!p.def) return null;
+  if (p.def.t === "str" || p.def.t === "num" || p.def.t === "bool") return emitE(p.def, ctx);
+  return null;
+}
+/* Phase 3, piece 2 + Step 16 fix: track the CShort type of every
+   variable in a file body. The elems half infers the element type
+   of a list variable that starts life as an empty list literal,
+   so Java can declare it with its real element type instead of
+   `var x = new ArrayList<>()` (which javac infers as
+   ArrayList<Object> and then refuses where a typed list is
+   needed — e.g. returning it as an out port). The kinds half
+   (ctx.varTypes) gives emitStmt / emitE the resolved type of each
+   variable — an index into a typed list or string then has a
+   known kind of its own.
+   Step 16: the walk runs twice with a resolve pass between, so
+   element types propagate through variables: in sys.str.parse,
+   fields collects strings (elems = str), allRows collects fields
+   (elems = lst str, so allRows is lst lst str), and names / vals
+   / v / ch then resolve to lst str / lst str / str / str. The
+   single-pass version left allRows at lst lst Object (its element
+   was recorded as "lst ?" before fields' own element was known),
+   and Java refused allRows.add(fields), row.put(Cs.idx(names, j))
+   as a Map key, and ch < "0". Returns { kinds, elems }. */
+function collectVarTypes(file, ctx) {
+  var kinds = {}, elems = {}, elemSrc = {};
+  file.inPorts.forEach(function (p) { kinds[p.name] = p.type; });
+  file.outPorts.forEach(function (p) { if (!kinds[p.name]) kinds[p.name] = p.type; });
+  if (file.className) kinds.ths = primClassOf(file) || file.clsId || "any";
+  function kindOf(e) {
+    if (!e || typeof e !== "object") return "any";
+    if (e.t === "list") return "lst ?";
+    if (e.t === "str") return "str";
+    if (e.t === "num") return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
+    if (e.t === "bool") return "bln";
+    if (e.t === "rowlit") return "row";
+    if (e.t === "new") return e.classId || "any";
+    if (e.t === "cast") return e.target || "any";
+    if (e.t === "ident") return kinds[e.name] || "any";
+    if (e.t === "listpop") { var ek2 = elemOfListKind(kindOf(e.obj)); return ek2 || "any"; }
+    if (e.t === "index") { var ok = kindOf(e.obj); if (ok === "str") return "str"; var oe = elemOfListKind(ok); return oe || "any"; }
+    if (e.t === "wth") return kindOf(e.obj);
+    if (e.t === "member" && e.name === "parse") return "lst row";
+    if (e.t === "member" && e.name === "len") return "int";
+    if (e.t === "member") return "any";
+    if (e.t === "call") {
+      var en = findEntry(flattenCallee(e.callee), ctx);
+      if (!en && e.callee.t === "member" && e.callee.obj.t === "ident") {
+        var rk = kinds[e.callee.obj.name] || null;
+        if (rk && rk.indexOf(".") > 0 && rk.indexOf(" ") < 0) en = ctx.registry[rk + "." + e.callee.name] || null;
+        if (!en && (rk === "str" || rk === "lst" || rk === "row")) { try { en = primShorthandEmitEntry(ctx, rk, e.callee.name, e); } catch (err) { en = null; } }
+      }
+      if (en && en.outPorts.length === 1) return en.outPorts[0].type;
+      return "bundle";
+    }
+    if (e.t === "bin") return (e.op === "and" || e.op === "or" || e.op === "eq" || e.op === "neq" || e.op === "lt" || e.op === "gt" || e.op === "lte" || e.op === "gte") ? "bln" : "any";
+    return "any";
+  }
+  function elemOfListKind(k) { return (k && k.indexOf("lst ") === 0) ? k.slice(4) : null; }
+  function resolve() {
+    var changed = true, guard = 0;
+    while (changed && guard++ < 12) {
+      changed = false;
+      Object.keys(kinds).forEach(function (n) {
+        if (kinds[n] === "lst ?" && elems[n] && elems[n] !== "any") { kinds[n] = "lst " + elems[n]; changed = true; }
+      });
+      Object.keys(elems).forEach(function (n) {
+        if (elems[n] === "lst ?" && elemSrc[n] && kinds[elemSrc[n]] && kinds[elemSrc[n]] !== "lst ?") { elems[n] = kinds[elemSrc[n]]; changed = true; }
+      });
+    }
+  }
+  function walkStmts(stmts) {
+    (stmts || []).forEach(function (s) {
+      if (!s) return;
+      if (s.t === "assign") { var nk = s.declType || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; kinds[s.name] = nk; }
+      else if (s.t === "listop") { var ak3 = kindOf(s.expr); if (ak3 === "lst ?" && s.expr.t === "ident" && elems[s.expr.name]) ak3 = "lst " + elems[s.expr.name]; if (ak3 && ak3 !== "any" && ak3 !== "bundle") { elems[s.name] = ak3; if (s.expr.t === "ident") elemSrc[s.name] = s.expr.name; } return; }
+      else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); if (ek) kinds[s.varName] = ek; walkStmts(s.block); return; }
+      else if (s.t === "expr" && s.expr && s.expr.t === "call" && s.expr.callee && s.expr.callee.t === "member" && s.expr.callee.name === "add" && s.expr.callee.obj && s.expr.callee.obj.t === "ident" && s.expr.args.length) {
+        var ak = kindOf(s.expr.args[0].value);
+        if (ak && ak !== "any" && ak !== "bundle") elems[s.expr.callee.obj.name] = ak;
+        return;
+      }
+      if (s.t === "if") { (s.arms || []).forEach(function (a) { walkStmts(a.block); }); walkStmts(s.elseBlock); }
+      else if (s.t === "for" || s.t === "whl" || s.t === "try") { walkStmts(s.block); walkStmts(s.catchBlock); walkStmts(s.finBlock); }
+      else if (s.t === "swi") { (s.cases || []).forEach(function (c) { walkStmts(c.block); }); walkStmts(s.defBlock); }
+    });
+  }
+  walkStmts(file.body);
+  resolve();
+  walkStmts(file.body);
+  resolve();
+  return { kinds: kinds, elems: elems };
+}
+function collectJavaListElems(file, ctx) { return collectVarTypes(file, ctx).elems; }
+/* C# empty-list typing from context: `x = []` carries no element
+   type, so the generic emitE fallback (new List<dynamic>()) does
+   not convert to a typed out port such as List<string> (CS0029).
+   Resolve the element type from context, in order: a same-named
+   out port, a same-named in port, the element type a later ret
+   returns this variable as, then the type inferred from a later
+   .add(v) by collectJavaListElems (its kind tracking is
+   language-agnostic). Returns a CShort element type or null. */
+function collectRetListElems(file) {
+  var elems = {};
+  function walk(stmts) {
+    (stmts || []).forEach(function (s) {
+      if (!s) return;
+      if (s.t === "ret") {
+        /* Decision 11: a bare ret returns the out ports
+           themselves, so a list out port's element type is its
+           own declared element type. */
+        if (!s.values || !s.values.length) {
+          (file.outPorts || []).forEach(function (p) { if (p.type.indexOf("lst ") === 0) elems[p.name] = p.type.slice(4); });
+          return;
+        }
+        (s.values || []).forEach(function (v, i) {
+          var p = file.outPorts[i];
+          if (v && v.t === "ident" && p && p.type.indexOf("lst ") === 0) elems[v.name] = p.type.slice(4);
+        });
+        return;
+      }
+      if (s.t === "if") { (s.arms || []).forEach(function (a) { walk(a.block); }); walk(s.elseBlock); }
+      else if (s.t === "feh" || s.t === "for" || s.t === "whl" || s.t === "try") { walk(s.block); walk(s.catchBlock); walk(s.finBlock); }
+      else if (s.t === "swi") { (s.cases || []).forEach(function (c) { walk(c.block); }); walk(s.defBlock); }
+    });
+  }
+  walk(file.body);
+  return elems;
+}
+function csListElemFor(name, ctx) {
+  var ports = (ctx.file.outPorts || []).concat(ctx.file.inPorts || []);
+  for (var i = 0; i < ports.length; i++) {
+    if (ports[i].name === name && ports[i].type.indexOf("lst ") === 0) return ports[i].type.slice(4);
+  }
+  if (ctx.csRetListElem && ctx.csRetListElem[name]) return ctx.csRetListElem[name];
+  if (ctx.csListElem && ctx.csListElem[name]) return ctx.csListElem[name];
+  return null;
+}
+/* Step 16 fix (four-target gate): the interpreter's env is one
+   flat scope per mapp, so a variable first assigned inside a
+   block is one variable for the whole body. The emitters declared
+   it with var / let at that first assignment — inside the first
+   block — so a second assignment in a sibling block named a
+   variable out of scope there in Java and C# (sys.str.trim's c,
+   declared in the first while loop and reassigned in the second),
+   and a use after the block failed the same way. collectHoisted
+   finds those variables — a first assignment at block depth 1 or
+   deeper (a for-init counts as inside its loop), not a port, not
+   a feh loop variable (its header declares it), not an all
+   multi-call (emitAll declares its own) — and transpileFile
+   declares each once at the top of the function body, typed from
+   its first assignment (hoistDeclText), so every assignment then
+   emits as a plain assignment, exactly the interpreter's scoping. */
+function collectHoisted(file, ctx) {
+  var first = {}, order = [], fehVars = {};
+  (function scan(stmts) {
+    (stmts || []).forEach(function (s) {
+      if (!s) return;
+      if (s.t === "feh") fehVars[s.varName] = true;
+      ["block", "catchBlock", "finBlock", "elseBlock", "defBlock"].forEach(function (k) { scan(s[k]); });
+      (s.arms || []).forEach(function (a) { scan(a.block); });
+      (s.cases || []).forEach(function (c) { scan(c.block); });
+    });
+  })(file.body);
+  (function walk(stmts, depth) {
+    (stmts || []).forEach(function (s) {
+      if (!s) return;
+      if (s.t === "assign" && !first[s.name]) { first[s.name] = { depth: depth, expr: s.expr, all: !!(s.expr && s.expr.t === "call" && s.expr.all) }; order.push(s.name); }
+      if (s.t === "for" && s.init && s.init.t === "assign" && !first[s.init.name]) { first[s.init.name] = { depth: depth + 1, expr: s.init.expr, all: false }; order.push(s.init.name); }
+      if (s.t === "if") { (s.arms || []).forEach(function (a) { walk(a.block, depth + 1); }); walk(s.elseBlock, depth + 1); }
+      else if (s.t === "try") { walk(s.block, depth + 1); walk(s.catchBlock, depth + 1); walk(s.finBlock, depth + 1); }
+      else if (s.t === "swi") { (s.cases || []).forEach(function (c) { walk(c.block, depth + 1); }); walk(s.defBlock, depth + 1); }
+      else if (s.block) walk(s.block, depth + 1);
+    });
+  })(file.body, 0);
+  return order.filter(function (n) { var f = first[n]; return f.depth >= 1 && !f.all && !ctx.declared[n] && !fehVars[n]; })
+    .map(function (n) { return { name: n, expr: first[n].expr }; });
+}
+function hoistDeclText(h, ctx) {
+  var lang = ctx.lang, name = h.name;
+  if (lang === "js") return "let " + name + ";";
+  var ct = typeOfExpr(h.expr, ctx);
+  if (ct === "bundle") {
+    var en = findEntry(flattenCallee(h.expr.callee), ctx);
+    if (lang === "java") {
+      var rec = en ? en.name + "Result" : "Object";
+      var wc = en ? wrapperClassOf(en) : null;
+      return (wc && wc !== wrapperClassOf(ctx.file) ? wc + "." + rec : rec) + " " + name + " = null;";
+    }
+    return (en ? "(" + en.outPorts.map(function (p) { return tType(p.type, lang); }).join(", ") + ")" : "dynamic") + " " + safeName(name, lang) + " = default;";
+  }
+  var rt = tType(ct, lang), def = "null";
+  if (lang === "java") {
+    if (rt === "int" || rt === "long" || rt === "double" || rt === "float") def = "0";
+    else if (rt === "boolean") def = "false";
+    else if (rt === "char") def = "(char) 0";
+  } else {
+    if (rt === "int" || rt === "long" || rt === "double" || rt === "float" || rt === "decimal") def = "0";
+    else if (rt === "bool") def = "false";
+    else if (rt === "char") def = "'\\0'";
+  }
+  return rt + " " + safeName(name, lang) + " = " + def + ";";
+}
+/* Transpile a cls file: a factory that builds the fields-only
+   instance (type tag + version + fields) and one function per
+   get field, in each target's row-like representation. Method
+   mapps transpile as ordinary functions taking ths first. */
+function transpileClass(file, lang, registry) {
+  var em = new Em(lang);
+  var ctx = { lang: lang, registry: registry, file: file, env: { ths: { kind: "cls", clsId: file.id } }, declared: { ths: true } };
+  /* Decision 8: factory / get names carry the class name exactly
+     as typed, like every other generated name. */
+  var factory = { cs: file.name + "Make", java: file.name + "_make", py: file.ns + "_" + file.name + "_make", js: file.ns + "_" + file.name + "_make" }[lang];
+  var getName = function (g) {
+    return { cs: file.name + "Get" + g.name, java: file.name + "_get_" + g.name, py: file.ns + "_" + file.name + "_get_" + g.name, js: file.ns + "_" + file.name + "_get_" + g.name }[lang];
+  };
+  var open = function () {
+    if (lang === "cs") {
+      em.add("// Transpiled from CShort: " + file.id + " (cls)", 1, 0);
+      em.add("using System;", 1, 0);
+      em.add("using System.Collections.Generic;", null, 0);
+      em.add("using System.Dynamic;", null, 0);
+      em.add("", null, 0);
+      HELP.cs.forEach(function (l) { em.add(l, null, 0); });
+      em.add("", null, 0);
+      em.add("public static class " + file.ns + " {", 1, 0);
+      return 1;
+    }
+    if (lang === "java") {
+      em.add("// Transpiled from CShort: " + file.id + " (cls)", 1, 0);
+      em.add("import java.util.*;", null, 0);
+      em.add("", null, 0);
+      HELP.java.forEach(function (l) { em.add(l, null, 0); });
+      em.add("", null, 0);
+      em.add("public class " + file.ns + " {", 1, 0);
+      return 1;
+    }
+    if (lang === "py") {
+      em.add("# Transpiled from CShort: " + file.id + " (cls)", 1, 0);
+      em.add("import csv, io", null, 0);
+      em.add("from typing import NamedTuple, Any", null, 0);
+      em.add("from decimal import Decimal", null, 0);
+      em.add("", null, 0);
+      HELP.py.forEach(function (l) { em.add(l, null, 0); });
+      return 0;
+    }
+    em.add("// Transpiled from CShort: " + file.id + " (cls)", 1, 0);
+    HELP.js.forEach(function (l) { em.add(l, null, 0); });
+    em.add("", null, 0);
+    return 0;
+  };
+  var ind = open();
+  /* Decision 5: emit the class's access modifier where the target
+     supports it. The transpiled class is a fields-only record plus
+     a factory, so the modifier's enforcement lives in the checker
+     (emitClassGate / checkClassGate); here it is preserved as the
+     target's own access word — C#: public / private / protected /
+     internal, Java: public / private / protected (itl noted as
+     package-private, Java's internal), Python: the leading-
+     underscore convention named in a comment, JavaScript: the word
+     kept in a comment, as the closest approximation this
+     representation has. Construction and field reads are NOT
+     gated by the modifier, so the factory keeps its public
+     spelling in every target. */
+  var clsAcc = file.access || "pub";
+  var accWord = { pub: "public", pri: "private", pro: "protected", itl: "internal" }[clsAcc];
+  if (lang === "py") {
+    em.add("# CShort access: " + clsAcc + " (" + (clsAcc === "pub" ? "public" : accWord + " — Python convention: a leading underscore marks it non-public") + ") — gates adding methods to the class, not construction or field reads", 1, 0);
+  } else if (lang === "js") {
+    em.add("// CShort access: " + clsAcc + " (" + accWord + ", approximated — this representation has no native access modifier; the CShort checker enforces it) — gates adding methods to the class, not construction or field reads", 1, 0);
+  } else {
+    em.add("// CShort access: " + clsAcc + " (" + accWord + (clsAcc === "itl" && lang === "java" ? " — Java spells internal as package-private" : "") + ") — gates adding methods to the class, not construction or field reads", 1, ind);
+  }
+  var dflt = function (f) { return literalDefault(f, ctx); };
+  if (lang === "cs") {
+    var cparams = file.fields.map(function (f) { var d = dflt(f); return tType(f.type, lang) + " " + f.name + (d !== null ? " = " + d : ""); }).join(", ");
+    em.add("public static Dictionary<string, dynamic> " + factory + "(" + cparams + ") {", 2, ind);
+    em.add("return new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(file.id) + ", [\"__v\"] = 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return "[\"" + f.name + "\"] = " + f.name; }).join(", ") : "") + " };", 2, ind + 1);
+    em.add("}", 2, ind);
+  } else if (lang === "java") {
+    var jparams = file.fields.map(function (f) { return tType(f.type, lang) + " " + f.name; }).join(", ");
+    em.add("public static java.util.Map<String, Object> " + factory + "(" + jparams + ") {", 2, ind);
+    em.add("var m = new java.util.HashMap<String, Object>();", 2, ind + 1);
+    em.add("m.put(\"__cls\", " + JSON.stringify(file.id) + "); m.put(\"__v\", 1);", 2, ind + 1);
+    file.fields.forEach(function (f) { em.add("m.put(\"" + f.name + "\", " + f.name + ");", 2, ind + 1); });
+    em.add("return m;", 2, ind + 1);
+    em.add("}", 2, ind);
+  } else if (lang === "py") {
+    var pparams = file.fields.map(function (f) { var d = dflt(f); return f.name + (d !== null ? " = " + d : " = None"); }).join(", ");
+    em.add("def " + factory + "(" + pparams + "):", 2, 0);
+    em.add("return {\"__cls\": " + JSON.stringify(file.id) + ", \"__v\": 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return JSON.stringify(f.name) + ": " + f.name; }).join(", ") : "") + "}", 2, 1);
+  } else {
+    var jsparams = file.fields.map(function (f) { return f.name; }).join(", ");
+    em.add("function " + factory + "(" + jsparams + ") {", 2, 0);
+    em.add("return { __cls: " + JSON.stringify(file.id) + ", __v: 1" + (file.fields.length ? ", " + file.fields.map(function (f) { var d = dflt(f); return f.name + ": " + f.name + " === undefined ? " + (d !== null ? d : "null") + " : " + f.name; }).join(", ") : "") + " };", 2, 1);
+    em.add("}", 2, 0);
+  }
+  file.gets.forEach(function (g) {
+    var expr = emitE(substFields(g.expr, { t: "ident", name: "ths", line: g.line }, file), ctx);
+    if (lang === "cs") {
+      em.add("public static dynamic " + getName(g) + "(dynamic ths) {", g.line, ind);
+      em.add("return " + expr + ";", g.line, ind + 1);
+      em.add("}", g.line, ind);
+    } else if (lang === "java") {
+      em.add("public static Object " + getName(g) + "(java.util.Map<String, Object> ths) {", g.line, ind);
+      em.add("return " + expr + ";", g.line, ind + 1);
+      em.add("}", g.line, ind);
+    } else if (lang === "py") {
+      em.add("def " + getName(g) + "(ths):", g.line, 0);
+      em.add("return " + expr, g.line, 1);
+    } else {
+      em.add("function " + getName(g) + "(ths) {", g.line, 0);
+      em.add("return " + expr + ";", g.line, 1);
+      em.add("}", g.line, 0);
+    }
+  });
+  if (lang === "cs" || lang === "java") em.add("}", null, 0);
+  var res = em.result();
+  res.lang = lang;
+  res.fileId = file.id;
+  return res;
+}
+function transpileFile(file, lang, registry) {
+  if (file.kind === "parm") throw CSError("A parm is a run configuration, not code — transpile the mapp or pipp it runs instead", 1);
+  if (file.kind === "cls") return transpileClass(file, lang, registry);
+  if (file.overloads && file.overloads.length > 1 && !file._single) {
+    /* One generated function per overload, concatenated, with the
+       line maps offset so they still point into the one output. */
+    var oparts = [], ooffset = 0, oMap = {};
+    file.overloads.forEach(function (ov, idx) {
+      var copy = {};
+      Object.keys(ov).forEach(function (k) { copy[k] = ov[k]; });
+      copy._single = true; copy._ovIdx = idx; copy.overloads = [copy];
+      var r = transpileFile(copy, lang, registry);
+      var stripped = r.code.replace(/\n+$/, "");
+      oparts.push(stripped);
+      Object.keys(r.map).forEach(function (k) { oMap[k] = (oMap[k] || []).concat(r.map[k].map(function (n) { return n + ooffset; })); });
+      ooffset += stripped.split("\n").length;
+    });
+    return { code: oparts.join("\n") + "\n", map: oMap, lang: lang, fileId: file.id };
+  }
+  /* Decision 10: transpiling runs the same declared-type check
+     as the interpreter — a type mismatch is a check error in
+     both back ends, never emitted code. */
+  checkDeclaredTypes(file, registry);
+  var srcEntry = LIBRARY.filter(function (x) { return x.id === file.id; })[0];
+  var srcText = srcEntry ? (sessionOverrides[file.id] || srcEntry.source) : "";
+  if (/\b(asy|awt)\b/.test(srcText)) throw CSError("asy / awt are outside the supported subset for now — the transpiler rejects them plainly rather than emulating them", null);
+  var em = new Em(lang);
+  var ctx = { lang: lang, registry: registry, file: file, env: {}, declared: {} };
+  if (file.className) {
+    /* A primitive receiver (sys.str → str) types ths as the
+       primitive kind, not a class instance, so member reads,
+       indexing, and comparisons on ths emit as string operations. */
+    var primThs = primClassOf(file);
+    ctx.env.ths = primThs ? portKind({ type: primThs }) : { kind: "cls", clsId: file.clsId };
+    ctx.declared.ths = true;
+  }
+  /* Phase 3, piece 2: one batch record per distinct `all` callee,
+     shared by the Java branch (piece 1) and the Python branch
+     below. Each out port is widened by exactly one list level
+     (spec §13). The callee's single-call Result class is defined
+     in the callee's own file, not the caller's, so assembling
+     with it was a NameError in Python (and the wrong record in
+     Java before piece 1). */
+  var batchEntries = collectAllCallees(file.body, ctx);
+  var batchNameById = {};
+  batchEntries.forEach(function (e) {
+    var base = e.name + "ResultBatch";
+    var nm = base;
+    if (batchEntries.some(function (o) { return o !== e && o.name === e.name; })) nm = e.ns + "_" + base;
+    batchNameById[e.ns + "." + e.name] = nm;
+  });
+  ctx.batchNameById = batchNameById;
+  file.inPorts.forEach(function (p) { ctx.env[p.name] = portKind(p); ctx.declared[p.name] = true; });
+  /* Decision 11: out ports get an env kind (not a declaration),
+     so a bare ret's per-port conversion (retConvert) sees the
+     declared type of the value it returns. */
+  file.outPorts.forEach(function (p) { if (!ctx.env[p.name]) ctx.env[p.name] = portKind(p); });
+  /* Decision 11: the declared outs exist from the start of the
+     generated function, initialised to the target's null — a
+     bare ret (including an early one) returns them with their
+     values so far, and an out that was never assigned is null,
+     exactly the interpreter's bundle. Without this, generated
+     code would read an undeclared variable for such an out. An
+     out sharing an in port's name is that parameter instead. */
+  var outDecls = file.outPorts.filter(function (p) { return !ctx.declared[p.name] && p.name !== "ths"; });
+  outDecls.forEach(function (p) { ctx.declared[p.name] = true; });
+  function outDeclText(p) {
+    if (lang === "js") return "let " + safeName(p.name, lang) + " = null;";
+    if (lang === "py") return safeName(p.name, lang) + " = None";
+    if (lang === "cs") return "var " + safeName(p.name, lang) + " = default(" + tType(p.type, lang) + ");";
+    var base = String(p.type).split(" ")[0];
+    var jd = (base === "bln") ? "false" : (base === "chr") ? "(char) 0" : (["int","lng","sht","byt","sbt","ush","uin","ulg","num","dbl","flt","dec"].indexOf(base) >= 0) ? "0" : "null";
+    return tType(p.type, lang) + " " + safeName(p.name, lang) + " = " + jd + ";";
+  }
+  /* Step 16 fix: one var-types walk per file (all targets use its
+     kinds; C# / Java also use its list elems), and the hoisted
+     declarations for block-first-assigned variables, emitted at
+     the top of the body in the C# / Java / JavaScript branches
+     (Python needs no declarations). The names are marked declared
+     up front so no later assignment redeclares them. */
+  var varTypes = collectVarTypes(file, ctx);
+  ctx.varTypes = varTypes.kinds;
+  ctx.listElems = varTypes.elems;
+  var hoisted = lang === "py" ? [] : collectHoisted(file, ctx);
+  hoisted.forEach(function (h) { ctx.declared[h.name] = true; });
+  var multi = file.outPorts.length > 1;
+  var resultName = file.name + "Result";
+  var sigLine = 2;
+  if (lang === "cs") {
+    em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
+    em.add("using System;", 1, 0);
+    em.add("using System.Collections.Generic;", null, 0);
+    em.add("using System.Dynamic;", null, 0);
+    em.add("", null, 0);
+    HELP.cs.forEach(function (l) { em.add(l, null, 0); });
+    em.add("", null, 0);
+    em.add("public static class " + wrapperClassOf(file) + " {", 1, 0);
+    var ret = file.outPorts.length === 0 ? "void" : multi ? "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ")" : tType(file.outPorts[0].type, lang);
+    var params = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return tType(p.type, lang) + " " + safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
+    if (file.className) params = tType(primClassOf(file) || file.clsId, lang) + " ths" + (params ? ", " + params : "");
+    em.add("public static " + ret + " " + defName(file, lang) + "(" + params + ") {", sigLine, 1);
+    ctx.csListElem = ctx.listElems;
+    ctx.csRetListElem = collectRetListElems(file);
+    hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
+    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
+    emitBlock(file.body, em, ctx, 2);
+    em.add("}", sigLine, 1);
+    em.add("}", null, 0);
+  } else if (lang === "py") {
+    em.add("# Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
+    em.add("import csv, io", null, 0);
+    em.add("from typing import NamedTuple, Any", null, 0);
+    em.add("from decimal import Decimal", null, 0);
+    em.add("", null, 0);
+    HELP.py.forEach(function (l) { em.add(l, null, 0); });
+    if (multi) {
+      em.add("class " + resultName + "(NamedTuple):", sigLine, 0);
+      file.outPorts.forEach(function (p) { em.add(p.name + ": " + tType(p.type, lang), sigLine, 1); });
+      em.add("", null, 0);
+    }
+    /* Phase 3, piece 2: batch records for `all` callees (same
+       records as the Java branch, as NamedTuples). Needed even
+       when this file is single-out and defines no Result class
+       of its own. */
+    batchEntries.forEach(function (e) {
+      var nm = batchNameById[e.ns + "." + e.name];
+      em.add("class " + nm + "(NamedTuple):", sigLine, 0);
+      e.outPorts.forEach(function (p) { em.add(p.name + ": " + tType("lst " + p.type, lang), sigLine, 1); });
+      em.add("", null, 0);
+    });
+    var retA = file.outPorts.length === 0 ? "None" : multi ? resultName : tType(file.outPorts[0].type, lang);
+    var pparams = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return safeName(p.name, lang) + ": " + tType(p.type, lang) + (d !== null ? " = " + d : ""); }).join(", ");
+    if (file.className) pparams = "ths: " + (primClassOf(file) ? tType(file.className, lang) : "dict") + (pparams ? ", " + pparams : "");
+    em.add("def " + defName(file, lang) + "(" + pparams + ") -> " + retA + ":", sigLine, 0);
+    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 1); });
+    if (!file.body.length && !outDecls.length) em.add("pass", sigLine, 1);
+    emitBlock(file.body, em, ctx, 1);
+  } else if (lang === "java") {
+    em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
+    em.add("import java.util.*;", null, 0);
+    em.add("", null, 0);
+    HELP.java.forEach(function (l) { em.add(l, null, 0); });
+    em.add("", null, 0);
+    em.add("public class " + wrapperClassOf(file) + " {", 1, 0);
+    if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + p.name; }).join(", ") + ") {}", sigLine, 1);
+    /* Phase 3, piece 1: one batch record per distinct `all` callee in
+       this file. Each out port is widened by exactly one list level
+       (spec §13: lst int -> List<Integer>, lst row -> List<List<Row>>),
+       so the `all` assembly in emitAll type-checks, while the
+       callee's single-call record — and every single call — is
+       untouched. Defined here, in the calling file's class, so a
+       cross-namespace `all` call needs no reference into the
+       callee's class. */
+    batchEntries.forEach(function (e) {
+      var nm = batchNameById[e.ns + "." + e.name];
+      em.add("public record " + nm + "(" + e.outPorts.map(function (p) { return tType("lst " + p.type, lang) + " " + p.name; }).join(", ") + ") {}", sigLine, 1);
+    });
+    file.inPorts.forEach(function (p) { var d = literalDefault(p, ctx); if (d !== null) em.add("// Java has no default parameters: " + p.name + " defaults to " + d + " in CShort — callers pass it explicitly.", sigLine, 1); });
+    ctx.javaListElem = ctx.listElems;
+    var jret = file.outPorts.length === 0 ? "void" : multi ? resultName : tType(file.outPorts[0].type, lang);
+    var jparams = file.inPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ");
+    if (file.className) jparams = (primClassOf(file) ? tType(file.className, lang) : "Map<String, Object>") + " ths" + (jparams ? ", " + jparams : "");
+    em.add("public static " + jret + " " + defName(file, lang) + "(" + jparams + ") {", sigLine, 1);
+    hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
+    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
+    emitBlock(file.body, em, ctx, 2);
+    em.add("}", sigLine, 1);
+    em.add("}", null, 0);
+  } else {
+    em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
+    HELP.js.forEach(function (l) { em.add(l, null, 0); });
+    em.add("", null, 0);
+    var jsparams = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
+    if (file.className) jsparams = "ths" + (jsparams ? ", " + jsparams : "");
+    em.add("function " + defName(file, lang) + "(" + jsparams + ") {", sigLine, 0);
+    hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 1); });
+    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 1); });
+    emitBlock(file.body, em, ctx, 1);
+    em.add("}", sigLine, 0);
+  }
+  var res = em.result();
+  res.lang = lang;
+  res.fileId = file.id;
+  return res;
+}

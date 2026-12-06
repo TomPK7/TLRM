@@ -1,0 +1,2507 @@
+
+    "use strict";
+    /* ============================================================
+       LAYER 1 — LANGUAGE CORE
+       Responsibility: the CShort tokeniser, parser, and AST —
+       tokenizeLine, splitLines, the expression parser (EP), the
+       statement / file parser, and parseFile. Shared by
+       everything above it.
+       Boundary: pure and storage-free. No DOM access, no storage
+       access, no UI code. Source text in, AST out (or a CSError
+       carrying the CShort source line) — it can be tested in
+       isolation.
+       ============================================================ */
+
+    /* Decisions 10 + 11 + better debug messages: a CSError may
+       carry a stage ("parse" — the file could not be read;
+       "check" — it reads, but a declaration, name, or type does
+       not line up; "run" — it ran and failed partway), the
+       offending token and its column on the line (for the caret
+       in the Run panel), what was expected vs. what was found,
+       and a likely-fix hint. Every field is optional: older
+       throw sites keep working with just (message, line). */
+    function CSError(message, line, opts) {
+      var e = new Error(message);
+      e.isCSError = true;
+      e.csLine = line || null;
+      if (opts) {
+        if (opts.stage) e.stage = opts.stage;
+        if (opts.token != null) e.csToken = opts.token;
+        if (opts.col != null) e.csCol = opts.col;
+        if (opts.hint) e.hint = opts.hint;
+        if (opts.expected) e.expected = opts.expected;
+        if (opts.found) e.found = opts.found;
+        if (opts.fileId) e.fileId = opts.fileId;
+      }
+      return e;
+    }
+
+    /* ---------------- Decision 8: case rules ----------------
+       Names are case-sensitive and may mix case in every naming
+       context (namespace, mapp / pipp, class, variable, port,
+       field): Test.HelloWorld and test.helloworld are two
+       different mapps, and Card vs card stays meaningful. Syntax
+       is case-insensitive: every keyword, type name, and
+       operator-word below parses the same in any case, so a phone
+       keyboard autocapitalising the first word of a line (Ns,
+       Mapp, In, Str, App, AS, D / B) is accepted. The tokeniser
+       enforces the split: a word whose lowercase form is a syntax
+       word is emitted in its canonical lowercase form, and every
+       other word is emitted exactly as typed — so the parser,
+       checker, registry, and transpilers below never fold case
+       themselves, and a name is never folded either. String
+       literals stay case-sensitive (handled before words below).
+       A word that spells a syntax word in any case IS that syntax
+       word — names colliding with keywords stay reserved, as in
+       any language with case-insensitive keywords. `.len` is
+       syntax (boundary definition), so len is in the set and
+       txt.Len reads the length; library method names (split,
+       parse, …) are names, not syntax, and stay case-sensitive. */
+    var CS_SYNTAX_WORDS = {};
+    ("ns mapp pipp cls parm imp run sav ask in out use get " +
+     "pub pri pro itl ret thr brk ctn if els feh for whl try cth fin swi cas def " +
+     "new row d b q p u n cm dt at where wth inc dec app prp pop pul all not as is to opt " +
+     "or and nco eq neq lt gt lte gte ad sb mu dv mod ada sba mua dva mda " +
+     "tru true fal false nul null cmt qu ths len " +
+     "str string chr int lng sht byt sbt ush uin ulg num dbl flt dec bln bool lst dct any obj var dyn non fil"
+    ).split(" ").forEach(function (w) { CS_SYNTAX_WORDS[w] = true; });
+
+    /* The one name rule (Decision 8), shared identically by
+       create (+ New), rename, the checkers, and sync import:
+       a name part starts with a letter and uses only letters,
+       digits, and underscores — mixed case allowed. A mapp /
+       pipp / cls name is two such parts (ns.name). */
+    var CS_NAME_PART = /^[A-Za-z][A-Za-z0-9_]*$/;
+    function csNamePartOk(s) { return typeof s === "string" && CS_NAME_PART.test(s); }
+
+    /* ---------------- Decision 9: default namespace ----------------
+       The default namespace is "user". A mapp / pipp / cls file
+       with no ns line is in the default namespace: its internal
+       identity is still the full ns.name (a file whose header is
+       just "mapp count_words" IS user.count_words), and the full
+       name is what is stored on disk, in bundles, and in sync —
+       the short name is only how it is shown and how it can be
+       called. parseFile records nsImplicit on such a file so the
+       UI can say it is in the default namespace.
+       An unqualified call (a call written with no namespace,
+       like count_words(...)) resolves in the calling file's own
+       namespace first, then the default namespace. Fully
+       qualified calls work from anywhere, as before. If neither
+       step resolves and library files with that short name exist
+       elsewhere, the call is an error naming the candidates —
+       never a guess. resolveUnqualified is the one rule, shared
+       by the interpreter (evalCall), the transpiler (findEntry),
+       the parm runner, and the Library dependency checkers. */
+    var DEFAULT_NS = "user";
+    function namespaceOfId(id) {
+      if (!id || typeof id !== "string") return null;
+      var i = id.indexOf(".");
+      return i < 0 ? null : id.slice(0, i);
+    }
+    function shortNameFor(id) {
+      if (!id || typeof id !== "string") return id;
+      return id.indexOf(DEFAULT_NS + ".") === 0 ? id.slice(DEFAULT_NS.length + 1) : id;
+    }
+    function displayNameFor(id) {
+      var ns = namespaceOfId(id);
+      return { full: id, short: shortNameFor(id), ns: ns, isDefault: ns === DEFAULT_NS };
+    }
+    /* Callable entries with this short name: plain mapp / pipp
+       files only — not classes (not callable) and not class
+       methods (they need a receiver, so they are never the
+       meaning of an unqualified call). */
+    function unqualifiedCandidates(registry, name) {
+      var out = [];
+      if (!registry) return out;
+      Object.keys(registry).forEach(function (id) {
+        var e = registry[id];
+        if (e && e.kind !== "cls" && !e.className && e.name === name) out.push(id);
+      });
+      out.sort();
+      return out;
+    }
+    function resolveUnqualified(registry, name, callerNs) {
+      if (registry) {
+        if (callerNs) {
+          var own = registry[callerNs + "." + name];
+          if (own && own.kind !== "cls" && !own.className) return { id: callerNs + "." + name, candidates: [callerNs + "." + name] };
+        }
+        var def = registry[DEFAULT_NS + "." + name];
+        if (def && def.kind !== "cls" && !def.className) return { id: DEFAULT_NS + "." + name, candidates: [DEFAULT_NS + "." + name] };
+      }
+      return { id: null, candidates: unqualifiedCandidates(registry, name) };
+    }
+    function unqualifiedProblemText(name, callerNs, candidates) {
+      if (candidates.length > 1)
+        return "'" + name + "' is ambiguous — it could mean " + candidates.join(" or ") + ". Write the full name to say which one you mean.";
+      if (candidates.length === 1)
+        return "'" + name + "' is not in " + (callerNs ? "namespace '" + callerNs + "' or the default namespace '" + DEFAULT_NS + "'" : "the default namespace '" + DEFAULT_NS + "'") + " — it exists as " + candidates[0] + "; write " + candidates[0] + "(...) to call it.";
+      return "'" + name + "' is not a mapp in the library, and not a member call";
+    }
+
+    /* ---------------- tokenizer (per line) ---------------- */
+    function tokenizeLine(text, lineNo) {
+      var toks = [], i = 0, n = text.length;
+      while (i < n) {
+        var c = text[i], st = i;
+        if (c === " " || c === "\t" || c === "\r") { i++; continue; }
+        if (c === "#") break;
+        if (c === "\"") {
+          var s = "", j = i + 1, closed = false;
+          while (j < n) {
+            var ch = text[j];
+            if (ch === "\\" && j + 1 < n) {
+              var nx = text[j + 1];
+              s += nx === "n" ? "\n" : nx === "t" ? "\t" : nx === "r" ? "\r" : nx === "\"" ? "\"" : nx === "\\" ? "\\" : nx;
+              j += 2;
+            } else if (ch === "\"") { closed = true; j++; break; }
+            else { s += ch; j++; }
+          }
+          if (!closed) throw CSError("Unterminated string", lineNo);
+          toks.push({ type: "str", value: s, col: st });
+          i = j; continue;
+        }
+        if (/[0-9]/.test(c)) {
+          var num = "";
+          while (i < n && /[0-9_]/.test(text[i])) { if (text[i] !== "_") num += text[i]; i++; }
+          if (text[i] === "." && /[0-9]/.test(text[i + 1] || "")) {
+            num += "."; i++;
+            while (i < n && /[0-9]/.test(text[i])) { num += text[i]; i++; }
+          }
+          toks.push({ type: "num", value: parseFloat(num), col: st });
+          continue;
+        }
+        if (/[A-Za-z_]/.test(c)) {
+          var w = "";
+          while (i < n && /[A-Za-z0-9_]/.test(text[i])) { w += text[i]; i++; }
+          var lw = w.toLowerCase();
+          if (lw === "qu") {
+            var rest = text.slice(i);
+            var m = rest.match(/^([\s\S]*?)\bqu\b/i);
+            if (!m) throw CSError("qu string is missing its closing qu", lineNo);
+            toks.push({ type: "str", value: m[1].trim(), col: st });
+            i += m[0].length; continue;
+          }
+          if (lw === "cmt" && toks.length === 0) break; /* alpha comment */
+          /* Decision 8: syntax words normalise to lowercase;
+             names pass through exactly as typed. */
+          toks.push({ type: "word", value: CS_SYNTAX_WORDS[lw] ? lw : w, col: st });
+          continue;
+        }
+        var two = text.substr(i, 2);
+        if (["==", "!=", ">=", "<=", "+=", "-=", "*=", "/=", "%=", "++", "--", "?.", ".."].indexOf(two) >= 0) {
+          toks.push({ type: "sym", value: two, col: st }); i += 2; continue;
+        }
+        if ("()[]{},:.=<>+-*/%!".indexOf(c) >= 0) { toks.push({ type: "sym", value: c, col: st }); i++; continue; }
+        throw CSError("Unexpected character '" + c + "'", lineNo);
+      }
+      return toks;
+    }
+
+    function splitLines(src) {
+      var raw = String(src).replace(/\r\n?/g, "\n").split("\n"), out = [];
+      for (var k = 0; k < raw.length; k++) {
+        var line = raw[k];
+        var lead = line.match(/^[ \t]*/)[0];
+        var indent = 0;
+        for (var q = 0; q < lead.length; q++) indent += lead[q] === "\t" ? 2 : 1;
+        var toks = tokenizeLine(line, k + 1);
+        if (!toks.length) continue;
+        out.push({ indent: Math.round(indent / 2), toks: toks, lineNo: k + 1, raw: line.trim(), text: line });
+      }
+      return out;
+    }
+
+    function splitTopLevel(toks) {
+      var groups = [[]], depth = 0;
+      for (var i = 0; i < toks.length; i++) {
+        var t = toks[i];
+        if (t.type === "sym" && (t.value === "(" || t.value === "[")) depth++;
+        if (t.type === "word" && (t.value === "q" || t.value === "u")) depth++;
+        if (t.type === "sym" && (t.value === ")" || t.value === "]")) { if (depth > 0) depth--; }
+        if (t.type === "word" && (t.value === "p" || t.value === "n")) { if (depth > 0) depth--; }
+        if (depth === 0 && ((t.type === "sym" && t.value === ",") || (t.type === "word" && t.value === "cm"))) { groups.push([]); continue; }
+        groups[groups.length - 1].push(t);
+      }
+      return groups.filter(function (g) { return g.length > 0; });
+    }
+
+    /* ---------------- expression parser ---------------- */
+    var BINOPS = {
+      "or": { op: "or", prec: 1 }, "||": { op: "or", prec: 1 },
+      "and": { op: "and", prec: 2 }, "&&": { op: "and", prec: 2 },
+      "nco": { op: "nco", prec: 2 }, "??": { op: "nco", prec: 2 },
+      "eq": { op: "eq", prec: 3 }, "==": { op: "eq", prec: 3 },
+      "neq": { op: "neq", prec: 3 }, "!=": { op: "neq", prec: 3 },
+      "lt": { op: "lt", prec: 4 }, "<": { op: "lt", prec: 4 },
+      "gt": { op: "gt", prec: 4 }, ">": { op: "gt", prec: 4 },
+      "lte": { op: "lte", prec: 4 }, "<=": { op: "lte", prec: 4 },
+      "gte": { op: "gte", prec: 4 }, ">=": { op: "gte", prec: 4 },
+      "is": { op: "is", prec: 4 }, "as": { op: "as", prec: 4 },
+      "ad": { op: "ad", prec: 5 }, "+": { op: "ad", prec: 5 },
+      "sb": { op: "sb", prec: 5 }, "-": { op: "sb", prec: 5 },
+      "mu": { op: "mu", prec: 6 }, "*": { op: "mu", prec: 6 },
+      "dv": { op: "dv", prec: 6 }, "/": { op: "dv", prec: 6 },
+      "mod": { op: "mod", prec: 6 }, "%": { op: "mod", prec: 6 }
+    };
+
+    /* Cast targets (Decision 7, sys-migration v2 §5a.4): `x as type`
+       (alpha) and `(type) x` (desktop) are the same Cast node
+       ({ t: "cast", expr, target }). Type names are reserved, so a
+       word from this set after `as` — or inside a leading `( … )` —
+       is always a type, never a variable. Aliases normalise to the
+       canonical CShort spelling (string → str, bool → bln). `lst`
+       is a cast target in its own right (lst as bln / lst as str);
+       its element type, when written (as lst str), is ports syntax,
+       not cast syntax, and is not consumed here. */
+    var CAST_TYPE_WORDS = { str: "str", string: "str", chr: "chr",
+      int: "int", lng: "lng", sht: "sht", byt: "byt", sbt: "sbt", ush: "ush", uin: "uin", ulg: "ulg",
+      num: "num", dbl: "dbl", flt: "flt", dec: "dec",
+      bln: "bln", bool: "bln", lst: "lst", row: "row", any: "any", obj: "any" };
+    function castTargetAt(ep, off) {
+      var tk = ep.peek(off);
+      return tk && tk.type === "word" && CAST_TYPE_WORDS[tk.value] ? CAST_TYPE_WORDS[tk.value] : null;
+    }
+
+    function EP(toks, lineNo) { this.t = toks; this.i = 0; this.line = lineNo; }
+    EP.prototype.peek = function (off) { return this.t[this.i + (off || 0)] || null; };
+    EP.prototype.next = function () { return this.t[this.i++]; };
+    EP.prototype.atEnd = function () { return this.i >= this.t.length; };
+    EP.prototype.isWord = function (w, off) { var tk = this.peek(off); return !!tk && tk.type === "word" && tk.value === w; };
+    EP.prototype.isSym = function (s, off) { var tk = this.peek(off); return !!tk && tk.type === "sym" && tk.value === s; };
+    EP.prototype.expectCloser = function (alpha, sym) {
+      if (this.isWord(alpha) || this.isSym(sym)) { this.next(); return; }
+      throw CSError("Expected '" + sym + "' to close the group", this.line);
+    };
+    EP.prototype.parseList = function () {
+      var items = [this.parseExpr(0)];
+      while (this.isSym(",") || this.isWord("cm")) { this.next(); items.push(this.parseExpr(0)); }
+      return items;
+    };
+    EP.prototype.parseExpr = function (min) {
+      var left = this.parseUnary();
+      for (;;) {
+        if (this.isWord("where")) {
+          this.next();
+          var f = this.next();
+          if (!f || f.type !== "word") throw CSError("where needs a field name", this.line);
+          var cmpTok = this.next();
+          var cmp = cmpTok && BINOPS[cmpTok.value];
+          if (!cmp || cmp.prec !== 4) throw CSError("where needs a comparison (lt, gt, eq, …)", this.line);
+          var val = this.parseExpr(5);
+          left = { t: "where", obj: left, field: f.value, op: cmp.op, value: val, line: this.line };
+          continue;
+        }
+        /* Cast (Decision 7): `x as type`, where the word after
+           `as` is a type name, is a Cast node — not the generic
+           `as` binop below. It is handled in this loop (not as a
+           precedence-climbing binop) so chains read left to
+           right: `x as str as int` is ((x as str) as int). The
+           statement-level `as` (assignment) never reaches here —
+           parseStatementFromToks claims it first — so the chained
+           line `myvar as mystring as int` is an assignment whose
+           right-hand side is this cast. An `as` whose right side
+           is not a type name falls through to the legacy binop. */
+        if (this.isWord("as")) {
+          var ct = castTargetAt(this, 1);
+          if (ct) {
+            this.next(); this.next();
+            left = { t: "cast", expr: left, target: ct, line: this.line };
+            continue;
+          }
+        }
+        var tk = this.peek();
+        if (!tk) break;
+        var b = BINOPS[tk.value];
+        if (!b || b.prec < min) break;
+        this.next();
+        var right = this.parseExpr(b.prec + 1);
+        left = { t: "bin", op: b.op, l: left, r: right, line: this.line };
+      }
+      return left;
+    };
+    EP.prototype.parseUnary = function () {
+      /* Desktop cast (Decision 7): `(type) x` — C#'s spelling —
+         is the same Cast node as the alpha `x as type`. A leading
+         parenthesis (or the alpha q … p pair) holding exactly one
+         type word is a cast prefix, never a grouped expression:
+         type names are reserved, so no variable can be named
+         `int` and grouped this way. The cast binds to the unary
+         expression that follows it, so `(int) x + 1` casts x,
+         then adds. */
+      var symCast = this.isSym("(") && castTargetAt(this, 1) && this.isSym(")", 2);
+      var alphaCast = this.isWord("q") && castTargetAt(this, 1) && this.isWord("p", 2);
+      if (symCast || alphaCast) {
+        this.next(); var dtn = CAST_TYPE_WORDS[this.next().value]; this.next();
+        return { t: "cast", expr: this.parseUnary(), target: dtn, line: this.line };
+      }
+      if (this.isWord("not") || this.isSym("!")) { this.next(); return { t: "not", e: this.parseUnary(), line: this.line }; }
+      if (this.isWord("sb") || this.isSym("-")) { this.next(); return { t: "neg", e: this.parseUnary(), line: this.line }; }
+      if (this.isWord("all")) {
+        this.next();
+        var node = this.parsePostfix();
+        if (node.t !== "call") throw CSError("all must come before a call", this.line);
+        node.all = true;
+        return node;
+      }
+      return this.parsePostfix();
+    };
+    /* The operand of `at` (the letters-only spelling of [ ]):
+       a single primary, with only the unary prefixes (not / neg /
+       a prefix cast) in front of it — never a full postfix chain.
+       `at` has no closing bracket to say where its index ends, so
+       a chain after the index must bind to the indexed value, not
+       to the index: `lst at 0 .name` is (lst at 0).name, exactly
+       as `lst[0].name` reads with desktop brackets. Parsing the
+       index with parseUnary here used to swallow that chain into
+       the index itself — member(0, name) — so a row held in a list
+       failed with "No member .name on a num", even though the same
+       rows in a [ ] list, and the two-step form (lst at 0, then
+       .name on the result), both worked. A computed index is
+       still available, grouped: lst at (i + 1), lst at q i + 1 p,
+       lst at (foo.bar) — the group is a primary, and the full
+       expression inside it parses as before. Nested `at` chains
+       also read left to right under this rule: grid at 0 at 1 is
+       (grid at 0) at 1. */
+    EP.prototype.parseAtOperand = function () {
+      var symCast = this.isSym("(") && castTargetAt(this, 1) && this.isSym(")", 2);
+      var alphaCast = this.isWord("q") && castTargetAt(this, 1) && this.isWord("p", 2);
+      if (symCast || alphaCast) {
+        this.next(); var dtn = CAST_TYPE_WORDS[this.next().value]; this.next();
+        return { t: "cast", expr: this.parseAtOperand(), target: dtn, line: this.line };
+      }
+      if (this.isWord("not") || this.isSym("!")) { this.next(); return { t: "not", e: this.parseAtOperand(), line: this.line }; }
+      if (this.isWord("sb") || this.isSym("-")) { this.next(); return { t: "neg", e: this.parseAtOperand(), line: this.line }; }
+      return this.parsePrimary();
+    };
+    EP.prototype.parsePostfix = function () {
+      var node = this.parsePrimary();
+      for (;;) {
+        if (this.isSym(".") || this.isWord("dt")) {
+          this.next();
+          var m = this.next();
+          if (!m) throw CSError("Member access needs a name after '.'", this.line);
+          if (m.type === "num") { node = { t: "index", obj: node, idx: { t: "num", value: m.value, line: this.line }, line: this.line }; }
+          else if (m.type === "word") { node = { t: "member", obj: node, name: m.value, line: this.line }; }
+          else throw CSError("Member access needs a name after '.'", this.line);
+          continue;
+        }
+        if (this.isWord("at")) {
+          this.next();
+          node = { t: "index", obj: node, idx: this.parseAtOperand(), line: this.line };
+          continue;
+        }
+        if (this.isSym("[") || this.isWord("u")) {
+          this.next();
+          var idx = this.parseExpr(0);
+          this.expectCloser("n", "]");
+          node = { t: "index", obj: node, idx: idx, line: this.line };
+          continue;
+        }
+        if (this.isSym("(") || this.isWord("q")) {
+          this.next();
+          var args = [];
+          if (!(this.isSym(")") || this.isWord("p"))) {
+            for (;;) {
+              var name = null;
+              var p0 = this.peek(0), p1 = this.peek(1);
+              if (p0 && p0.type === "word" && p1 && ((p1.type === "sym" && p1.value === ":") || (p1.type === "word" && p1.value === "to"))) {
+                name = p0.value; this.next(); this.next();
+              }
+              var v = this.parseExpr(0);
+              args.push({ name: name, value: v });
+              if (this.isSym(",") || this.isWord("cm")) { this.next(); continue; }
+              break;
+            }
+          }
+          this.expectCloser("p", ")");
+          node = { t: "call", callee: node, args: args, line: this.line };
+          continue;
+        }
+        if (this.isWord("wth")) {
+          /* wth copy: obj wth field = value, field2 = value2 — a copy
+             of obj with the named fields replaced; obj is unchanged. */
+          this.next();
+          var changes = [];
+          for (;;) {
+            var cn = this.next();
+            if (!cn || cn.type !== "word") throw CSError("wth needs field names, like: card wth cost = 5", this.line);
+            var eq = this.next();
+            if (!eq || !((eq.type === "sym" && eq.value === "=") || (eq.type === "word" && eq.value === "as")))
+              throw CSError("A wth change reads: field = value", this.line);
+            changes.push({ name: cn.value, value: this.parseExpr(0) });
+            if (this.isSym(",") || this.isWord("cm")) { this.next(); continue; }
+            break;
+          }
+          node = { t: "wth", obj: node, changes: changes, line: this.line };
+          continue;
+        }
+        if (this.isWord("inc") || this.isSym("++")) { this.next(); node = { t: "postinc", obj: node, delta: 1, line: this.line }; continue; }
+        if (this.isWord("dec") || this.isSym("--")) { this.next(); node = { t: "postinc", obj: node, delta: -1, line: this.line }; continue; }
+        /* List remove (Decision 6): `items pop` takes the last item
+           and returns it, `items pul` takes the first. Postfix words,
+           no argument — indexed pop (items pop 0) is not a form, so a
+           value after pop / pul is a stray token and errors. psh and
+           shf are deliberately NOT keywords here: they stay ordinary
+           words and fail as stray tokens in this position. */
+        if (this.isWord("pop") || this.isWord("pul")) { var popOp = this.next().value; node = { t: "listpop", op: popOp, obj: node, line: this.line }; continue; }
+        break;
+      }
+      return node;
+    };
+    EP.prototype.parsePrimary = function () {
+      var tk = this.next();
+      if (!tk) throw CSError("Expected a value but the line ended", this.line);
+      if (tk.type === "num") return { t: "num", value: tk.value, line: this.line };
+      if (tk.type === "str") return { t: "str", value: tk.value, line: this.line };
+      if (tk.type === "sym" && (tk.value === "(")) {
+        var e1 = this.parseExpr(0); this.expectCloser("p", ")"); return e1;
+      }
+      if (tk.type === "word" && tk.value === "q") {
+        var e2 = this.parseExpr(0); this.expectCloser("p", ")"); return e2;
+      }
+      if (tk.type === "sym" && tk.value === "[") {
+        if (this.isSym("]")) { this.next(); return { t: "list", items: [], line: this.line }; }
+        var items = this.parseList(); this.expectCloser("n", "]");
+        return { t: "list", items: items, line: this.line };
+      }
+      if (tk.type === "word" && tk.value === "u") {
+        if (this.isWord("n")) { this.next(); return { t: "list", items: [], line: this.line }; }
+        var items2 = this.parseList(); this.expectCloser("n", "]");
+        return { t: "list", items: items2, line: this.line };
+      }
+      if (tk.type === "word" && tk.value === "new") {
+        /* Row literal (sys-migration v2 §5a.2): new d … b — an
+           anonymous row whose fields sit between the alpha scope
+           brackets d / b (desktop spelling: new { … }). The b is
+           what makes the end of the row unambiguous next to
+           ordinary assignments. new row d … b is the same node
+           with the type name written out. One `new`, told apart
+           by what follows it (§5a.5): d (or {), row + d, or a
+           class name. */
+        if (this.isWord("d") || this.isSym("{")) return this.parseRowLit();
+        if (this.isWord("row") && (this.isWord("d", 1) || this.isSym("{", 1))) { this.next(); return this.parseRowLit(); }
+        /* Construction: new cards.Card(name: "X", cost: 3). The class
+           name is a dotted path; the argument list, when present, uses
+           the same named/positional forms as a call. */
+        var nparts = [];
+        var nt = this.next();
+        if (!nt || nt.type !== "word") throw CSError("new needs a class name, like new cards.Card(...)", this.line);
+        nparts.push(nt.value);
+        while (this.isSym(".") || this.isWord("dt")) {
+          this.next();
+          var mp = this.next();
+          if (!mp || mp.type !== "word") throw CSError("new needs a class name after '.'", this.line);
+          nparts.push(mp.value);
+        }
+        var nargs = [];
+        if (this.isSym("(") || this.isWord("q")) {
+          this.next();
+          if (!(this.isSym(")") || this.isWord("p"))) {
+            for (;;) {
+              var aname = null;
+              var q0 = this.peek(0), q1 = this.peek(1);
+              if (q0 && q0.type === "word" && q1 && ((q1.type === "sym" && q1.value === ":") || (q1.type === "word" && q1.value === "to"))) {
+                aname = q0.value; this.next(); this.next();
+              }
+              nargs.push({ name: aname, value: this.parseExpr(0) });
+              if (this.isSym(",") || this.isWord("cm")) { this.next(); continue; }
+              break;
+            }
+          }
+          this.expectCloser("p", ")");
+        }
+        return { t: "new", classId: nparts.join("."), args: nargs, line: this.line };
+      }
+      if (tk.type === "word") {
+        if (tk.value === "tru" || tk.value === "true") return { t: "bool", value: true, line: this.line };
+        if (tk.value === "fal" || tk.value === "false") return { t: "bool", value: false, line: this.line };
+        if (tk.value === "nul" || tk.value === "null") return { t: "nul", line: this.line };
+        return { t: "ident", name: tk.value, line: this.line };
+      }
+      throw CSError("Unexpected token '" + tk.value + "'", this.line);
+    };
+    /* Row literal body: the fields between the opener (d or {)
+       and the closer (b or }). One parser path covers every form
+       in §5a.2: named (name as value), inferred (a bare name),
+       unnamed positional values (0-based, in order), nested rows
+       (a field value that is itself a row literal — each b closes
+       the nearest open d), and the empty row (new d b). Named and
+       unnamed fields may not mix in one row: that is a check-time
+       error naming the row's line, thrown here as the parse error
+       the checker surfaces. */
+    EP.prototype.parseRowLit = function () {
+      this.next(); /* the d / { opener */
+      var fields = [], mode = null;
+      for (;;) {
+        if (this.isWord("b") || this.isSym("}")) { this.next(); break; }
+        if (this.atEnd()) throw CSError("This row is missing its closing 'b' — a row reads: new d name as value b", this.line);
+        var f = this.parseRowField();
+        var fm = f.name !== null ? "named" : "unnamed";
+        if (mode && mode !== fm)
+          throw CSError("A row cannot mix named and unnamed fields — this row starts with " + mode + " fields, so every field in it must be " + (mode === "named" ? "named (name as value, or a bare name to take the field from a variable of that name)" : "an unnamed value, read back by position (r.0, r.1, …)"), this.line);
+        mode = fm;
+        fields.push(f);
+      }
+      return { t: "rowlit", fields: fields, line: this.line };
+    };
+    EP.prototype.parseRowField = function () {
+      var p0 = this.peek(0), p1 = this.peek(1);
+      /* Named: a word followed by as (or =) — name as value. */
+      if (p0 && p0.type === "word" && p0.value !== "b" && p1 && ((p1.type === "word" && p1.value === "as") || (p1.type === "sym" && p1.value === "="))) {
+        this.next(); this.next();
+        return { name: p0.value, value: this.parseExpr(0), inferred: false };
+      }
+      var v = this.parseExpr(0);
+      /* Inferred: a bare name on its own is a named field whose
+         value is the variable of that name (C#'s inferred names).
+         An unknown name fails when the row is built, naming it. */
+      if (v.t === "ident") return { name: v.name, value: v, inferred: true };
+      /* Unnamed: any other value, positional and 0-based. */
+      return { name: null, value: v, inferred: false };
+    };
+    function parseExprFrom(toks, lineNo) {
+      var ep = new EP(toks, lineNo);
+      var e = ep.parseExpr(0);
+      if (!ep.atEnd()) throw CSError("Could not read the whole expression — check for a stray token", lineNo);
+      return e;
+    }
+    function parseListFrom(toks, lineNo) {
+      var ep = new EP(toks, lineNo);
+      var items = ep.parseList();
+      if (!ep.atEnd()) throw CSError("Could not read the whole list", lineNo);
+      return items;
+    }
+
+    /* ---------------- statement & file parser ---------------- */
+    var COMPOUND = { "+=": "ad", "-=": "sb", "*=": "mu", "/=": "dv", "%=": "mod",
+                     "ada": "ad", "sba": "sb", "mua": "mu", "dva": "dv", "mda": "mod" };
+
+    function parseBlock(lines, idx, indent) {
+      var stmts = [];
+      while (idx < lines.length) {
+        var L = lines[idx];
+        if (L.indent < indent) break;
+        if (L.indent > indent) throw CSError("Unexpected indentation — blocks indent one level at a time", L.lineNo);
+        var r = parseStatement(lines, idx, indent);
+        stmts.push(r.stmt);
+        idx = r.next;
+      }
+      return { stmts: stmts, next: idx };
+    }
+
+    function parseStatement(lines, idx, indent) {
+      var L = lines[idx], toks = L.toks, t0 = toks[0];
+      var w0 = t0.type === "word" ? t0.value : null;
+
+      if (w0 === "if") {
+        var arms = [], elseBlock = null;
+        var cond = parseExprFrom(toks.slice(1), L.lineNo);
+        var b = parseBlock(lines, idx + 1, indent + 1);
+        arms.push({ cond: cond, block: b.stmts });
+        var next = b.next;
+        while (next < lines.length && lines[next].indent === indent && lines[next].toks[0].type === "word" && lines[next].toks[0].value === "els") {
+          var el = lines[next];
+          if (el.toks[1] && el.toks[1].type === "word" && el.toks[1].value === "if") {
+            var c2 = parseExprFrom(el.toks.slice(2), el.lineNo);
+            var b2 = parseBlock(lines, next + 1, indent + 1);
+            arms.push({ cond: c2, block: b2.stmts });
+            next = b2.next;
+          } else {
+            var b3 = parseBlock(lines, next + 1, indent + 1);
+            elseBlock = b3.stmts;
+            next = b3.next;
+            break;
+          }
+        }
+        return { stmt: { t: "if", arms: arms, elseBlock: elseBlock, line: L.lineNo }, next: next };
+      }
+      if (w0 === "feh") {
+        if (!toks[1] || toks[1].type !== "word" || !toks[2] || toks[2].value !== "in")
+          throw CSError("A loop reads: feh item in list", L.lineNo);
+        var list = parseExprFrom(toks.slice(3), L.lineNo);
+        var fb = parseBlock(lines, idx + 1, indent + 1);
+        return { stmt: { t: "feh", varName: toks[1].value, list: list, block: fb.stmts, line: L.lineNo }, next: fb.next };
+      }
+      if (w0 === "for") {
+        var groups = splitTopLevel(toks.slice(1));
+        if (groups.length !== 3) throw CSError("A counted loop reads: for i as 0, i lt n, i inc", L.lineNo);
+        var init = parseStatementFromToks(groups[0], L.lineNo);
+        var fcond = parseExprFrom(groups[1], L.lineNo);
+        var step = parseStatementFromToks(groups[2], L.lineNo);
+        var fob = parseBlock(lines, idx + 1, indent + 1);
+        return { stmt: { t: "for", init: init, cond: fcond, step: step, block: fob.stmts, line: L.lineNo }, next: fob.next };
+      }
+      if (w0 === "whl") {
+        var wcond = parseExprFrom(toks.slice(1), L.lineNo);
+        var wb = parseBlock(lines, idx + 1, indent + 1);
+        return { stmt: { t: "whl", cond: wcond, block: wb.stmts, line: L.lineNo }, next: wb.next };
+      }
+      if (w0 === "try") {
+        var tb = parseBlock(lines, idx + 1, indent + 1);
+        var nxt = tb.next, catchName = null, catchBlock = null, finBlock = null;
+        if (nxt < lines.length && lines[nxt].indent === indent && lines[nxt].toks[0].value === "cth") {
+          catchName = lines[nxt].toks[1] ? lines[nxt].toks[1].value : "err";
+          var cb = parseBlock(lines, nxt + 1, indent + 1);
+          catchBlock = cb.stmts; nxt = cb.next;
+        }
+        if (nxt < lines.length && lines[nxt].indent === indent && lines[nxt].toks[0].value === "fin") {
+          var fib = parseBlock(lines, nxt + 1, indent + 1);
+          finBlock = fib.stmts; nxt = fib.next;
+        }
+        if (!catchBlock && !finBlock) throw CSError("try needs a cth or fin block after it", L.lineNo);
+        return { stmt: { t: "try", block: tb.stmts, catchName: catchName, catchBlock: catchBlock, finBlock: finBlock, line: L.lineNo }, next: nxt };
+      }
+      if (w0 === "swi") {
+        var sexpr = parseExprFrom(toks.slice(1), L.lineNo);
+        var cases = [], defBlock = null, j = idx + 1;
+        while (j < lines.length && lines[j].indent === indent + 1) {
+          var cl = lines[j], cw = cl.toks[0].value;
+          if (cw === "cas") {
+            var cval = parseExprFrom(cl.toks.slice(1), cl.lineNo);
+            var cbl = parseBlock(lines, j + 1, indent + 2);
+            cases.push({ value: cval, block: cbl.stmts });
+            j = cbl.next;
+          } else if (cw === "def") {
+            var dbl = parseBlock(lines, j + 1, indent + 2);
+            defBlock = dbl.stmts; j = dbl.next;
+          } else break;
+        }
+        return { stmt: { t: "swi", expr: sexpr, cases: cases, defBlock: defBlock, line: L.lineNo }, next: j };
+      }
+      var stmt = parseStatementFromToks(toks, L.lineNo);
+      return { stmt: stmt, next: idx + 1 };
+    }
+
+    function parseStatementFromToks(toks, lineNo) {
+      if (!toks.length) throw CSError("Empty statement", lineNo);
+      var t0 = toks[0], w0 = t0.type === "word" ? t0.value : null;
+      if (w0 === "ret") return { t: "ret", values: toks.length > 1 ? parseListFrom(toks.slice(1), lineNo) : [], line: lineNo };
+      /* Decision 10: a typed local reads type-first — `dbl tip as
+         (bill / 100) * 10` (alpha) / `dbl tip = ...` (desktop) —
+         the same `type name` order as ports and class fields. The
+         name-first form is the typed-local trap: `tip dbl as ...`
+         (a name, then a type word, then as / =) gets a specific
+         check error naming the fix, instead of the generic stray-
+         token parse error it used to fall through to. Detection
+         runs before the listop / dynassign / plain-assign forms
+         below: none of them has a type in this position, and a
+         cast (`x as type` — value first, type after as) never
+         matches either pattern, because its second token is `as`
+         itself, not a type. */
+      if (t0.type === "word" && toks.length >= 3) {
+        var trapType = parseTypeAt(toks, 1);
+        if (trapType) {
+          var trapAfter = toks[trapType.next];
+          if (trapAfter && ((trapAfter.type === "word" && trapAfter.value === "as") || (trapAfter.type === "sym" && trapAfter.value === "="))) {
+            var trapTok = toks[1];
+            throw CSError("Local variables don't take a type here — `" + t0.value + " " + trapType.type + " as …` isn't valid. Drop the type (`" + t0.value + " as …` / `" + trapType.type + " " + t0.value + " as …` in the new type-first form); a typed local declares its type before its name. `type name` appears on declarations; a plain assignment is `name as …`.", lineNo,
+              { stage: "check", token: trapTok.value, col: trapTok.col,
+                expected: "`as` after the name (a plain assignment), or the type before the name (a declaration)",
+                found: "the type '" + trapType.type + "' after the name '" + t0.value + "'",
+                hint: "Write `" + trapType.type + " " + t0.value + " as …` to declare a typed local, or `" + t0.value + " as …` for a plain assignment — never `" + t0.value + " " + trapType.type + " as …`." });
+          }
+        }
+        var declType = parseTypeAt(toks, 0);
+        if (declType && declType.next < toks.length) {
+          var nmTok = toks[declType.next], afterNm = toks[declType.next + 1];
+          if (nmTok && nmTok.type === "word" && !TYPE_WORDS[nmTok.value] && nmTok.value !== "lst" && nmTok.value !== "dct" &&
+              afterNm && ((afterNm.type === "word" && afterNm.value === "as") || (afterNm.type === "sym" && afterNm.value === "="))) {
+            return { t: "assign", name: nmTok.value, op: null, declType: declType.type, expr: parseExprFrom(toks.slice(declType.next + 2), lineNo), line: lineNo };
+          }
+          if (nmTok && nmTok.type === "word" && !TYPE_WORDS[nmTok.value] && nmTok.value !== "lst" && nmTok.value !== "dct") {
+            throw CSError("A typed declaration reads: " + declType.type + " <name> as <value> — like `dbl tip as 0` (Decision 10: type first, then the name, then as / = and the value)", lineNo,
+              { stage: "check", token: nmTok.value, col: nmTok.col, expected: "`as` (or `=`) and a value after the name '" + nmTok.value + "'", found: afterNm ? "'" + afterNm.value + "'" : "the end of the line",
+                hint: "Declarations read `type name as value` everywhere: `dbl tip as (bill / 100) * 10`." });
+          }
+        }
+      }
+      if (w0 === "thr") return { t: "thr", expr: parseExprFrom(toks.slice(1), lineNo), line: lineNo };
+      if (w0 === "brk") return { t: "brk", line: lineNo };
+      if (w0 === "ctn") return { t: "ctn", line: lineNo };
+      /* List add (Decision 6, sys-migration v2 §5a.1/§5a.1b): one
+         statement, two spellings, one AST node ({ t: "listop" }).
+         Alpha: `items app x` (append at the end) and `items prp x`
+         (prepend at the front). Desktop: `items[] += x` — the []
+         marks "the end of the list"; the alpha bracket/compound
+         spellings (u n, ada) name the same node. Append/prepend are
+         statements: they change the list in place and return
+         nothing. psh is not a keyword (it was a duplicate of app)
+         and shf is not one either — both fall through and error as
+         stray tokens. */
+      if (toks.length >= 3 && t0.type === "word") {
+        var lt1 = toks[1];
+        if (lt1.type === "word" && (lt1.value === "app" || lt1.value === "prp")) {
+          return { t: "listop", op: lt1.value, name: t0.value, expr: parseExprFrom(toks.slice(2), lineNo), line: lineNo };
+        }
+        if (toks.length >= 4) {
+          var isOpen = (lt1.type === "sym" && lt1.value === "[") || (lt1.type === "word" && lt1.value === "u");
+          var lt2 = toks[2], lt3 = toks[3];
+          var isClose = (lt2.type === "sym" && lt2.value === "]") || (lt2.type === "word" && lt2.value === "n");
+          var isPlusEq = (lt3.type === "sym" && lt3.value === "+=") || (lt3.type === "word" && lt3.value === "ada");
+          if (isOpen && isClose && isPlusEq) {
+            return { t: "listop", op: "app", name: t0.value, expr: parseExprFrom(toks.slice(4), lineNo), line: lineNo };
+          }
+        }
+      }
+      /* Dynamic field assignment (sys-migration v2 §5a.3):
+         `r[name] as val` — set the field named by a string
+         expression on the row r, creating it if it does not
+         exist. Rows only: the target is a bare name, the index
+         is any string expression (a name, a "literal", or a
+         nested index like names[j] — the scan below finds the
+         bracket that closes the first one, counting nesting).
+         Desktop spelling is the same statement with = for as.
+         A numeric-literal index is NOT this form: list index
+         assignment (items[0] as "z") is not a CShort form at
+         all and stays unparseable — it is refused here by name
+         rather than falling through to the expression parser,
+         where `as` would read it as a cast and silently do
+         nothing. A non-literal index on a list target parses
+         and then errors in the interpreter, which knows the
+         target's type and names the append syntax instead. */
+      if (toks.length >= 5 && t0.type === "word" &&
+          ((toks[1].type === "sym" && toks[1].value === "[") || (toks[1].type === "word" && toks[1].value === "u"))) {
+        var dDepth = 0, dClose = -1;
+        for (var di = 1; di < toks.length; di++) {
+          var dtk = toks[di];
+          if ((dtk.type === "sym" && (dtk.value === "[" || dtk.value === "(")) || (dtk.type === "word" && (dtk.value === "u" || dtk.value === "q"))) dDepth++;
+          else if ((dtk.type === "sym" && (dtk.value === "]" || dtk.value === ")")) || (dtk.type === "word" && (dtk.value === "n" || dtk.value === "p"))) {
+            dDepth--;
+            if (dDepth === 0) { dClose = di; break; }
+          }
+        }
+        if (dClose > 2) {
+          var dAs = toks[dClose + 1];
+          if (dAs && ((dAs.type === "word" && dAs.value === "as") || (dAs.type === "sym" && dAs.value === "="))) {
+            var dIdxToks = toks.slice(2, dClose);
+            if (dIdxToks.length === 1 && dIdxToks[0].type === "num")
+              throw CSError("'" + t0.value + "[" + dIdxToks[0].value + "] as …' is not a form — index assignment by position does not exist in CShort. To set a row field by name write '" + t0.value + "[name] as …' with a string name; to add to a list write '" + t0.value + " app …' / '" + t0.value + " prp …', or build a row with new d … b", lineNo);
+            return { t: "dynassign", name: t0.value, idx: parseExprFrom(dIdxToks, lineNo), expr: parseExprFrom(toks.slice(dClose + 2), lineNo), line: lineNo };
+          }
+        }
+      }
+      if (toks.length >= 2 && t0.type === "word") {
+        var t1 = toks[1];
+        if ((t1.type === "sym" && t1.value === "=") || (t1.type === "word" && t1.value === "as")) {
+          return { t: "assign", name: t0.value, op: null, expr: parseExprFrom(toks.slice(2), lineNo), line: lineNo };
+        }
+        if (COMPOUND[t1.value] && (t1.type === "sym" || t1.type === "word")) {
+          return { t: "assign", name: t0.value, op: COMPOUND[t1.value], expr: parseExprFrom(toks.slice(2), lineNo), line: lineNo };
+        }
+      }
+      return { t: "expr", expr: parseExprFrom(toks, lineNo), line: lineNo };
+    }
+
+    var TYPE_WORDS = { str: 1, int: 1, lng: 1, sht: 1, byt: 1, sbt: 1, ush: 1, uin: 1, ulg: 1,
+      flt: 1, dbl: 1, dec: 1, num: 1, bln: 1, chr: 1, obj: 1, var: 1, dyn: 1, any: 1, non: 1, fil: 1, row: 1 };
+
+    /* Decision 10: read a type at toks[start] — a plain type
+       word (str, int, dbl, bln, …), a compound type whose pieces
+       stay together (lst str, dct str int), or a dotted class
+       type (cards.Card, alpha: cards dt Card). Returns
+       { type, next } or null when no type starts there. An
+       element type after lst / dct is consumed only when a
+       further word follows it for the name — `lst parts` is the
+       type lst and the name parts, `lst str parts` is the type
+       lst str and the name parts. With greedy set, element types
+       are consumed regardless (used to name the type in the
+       name-first error message). */
+    function parseTypeAt(toks, start, greedy) {
+      var t0 = toks[start];
+      if (!t0 || t0.type !== "word") return null;
+      if (t0.value === "lst" || t0.value === "dct") {
+        var parts = [t0.value], i = start + 1, maxElem = t0.value === "lst" ? 1 : 2;
+        for (var k = 0; k < maxElem; k++) {
+          var sub = parseTypeAt(toks, i, greedy);
+          if (!sub) break;
+          if (!greedy && !(sub.next < toks.length && toks[sub.next].type === "word")) break;
+          parts.push(sub.type); i = sub.next;
+        }
+        return { type: parts.join(" "), next: i };
+      }
+      if (TYPE_WORDS[t0.value]) return { type: t0.value, next: start + 1 };
+      var j = start, segs = [t0.value];
+      while (j + 2 < toks.length &&
+             ((toks[j + 1].type === "sym" && toks[j + 1].value === ".") || (toks[j + 1].type === "word" && toks[j + 1].value === "dt")) &&
+             toks[j + 2].type === "word") {
+        segs.push(toks[j + 2].value); j += 2;
+      }
+      if (segs.length >= 2) return { type: segs.join("."), next: j + 1 };
+      return null;
+    }
+
+    /* Decision 10 (C# convention, clean break): every port reads
+       type-first — `in dbl bill`, `out str result`, a default as
+       `in int cost = 0`, compound types together before the name
+       (`out lst str parts`, `in lst row rows`, `in cards.Card
+       card`), multi-port lines the same way (`in any v0, any
+       v1`). The old name-first form is a check-time error naming
+       the new form. Class fields parse through this same
+       function, so fields are type-first too. */
+    function parsePorts(toks, lineNo) {
+      var groups = splitTopLevel(toks), ports = [];
+      for (var g = 0; g < groups.length; g++) {
+        var gt = groups[g];
+        if (!gt.length) continue;
+        var tp = parseTypeAt(gt, 0);
+        if (!tp) {
+          if (gt[0].type === "word" && parseTypeAt(gt, 1)) {
+            var greedyType = parseTypeAt(gt, 1, true);
+            var badTok = gt[0];
+            throw CSError("Ports are type-first now (Decision 10): '" + badTok.value + "' comes first here, but a declaration reads type name — write '" + greedyType.type + " " + badTok.value + "', not '" + badTok.value + " " + greedyType.type + "'. Expected: a type first; found: the name '" + badTok.value + "'.", lineNo,
+              { stage: "check", token: badTok.value, col: badTok.col,
+                expected: "a type first — e.g. in " + greedyType.type + " " + badTok.value,
+                found: "the name '" + badTok.value + "' first",
+                hint: "Every declaration reads type name now: ports (in dbl bill), class fields, and locals (dbl tip as …)." });
+          }
+          throw CSError("A port reads: type name — like 'in str txt' or 'out lst str parts' (Decision 10: the type comes first)", lineNo,
+            { stage: "check", token: gt[0].value, col: gt[0].col, expected: "a type first (type name)", found: "'" + gt[0].value + "'",
+              hint: "Write the type before the name: in str txt, out int count, in cards.Card card." });
+        }
+        var nameTok = gt[tp.next];
+        if (!nameTok || nameTok.type !== "word" || TYPE_WORDS[nameTok.value] || nameTok.value === "lst" || nameTok.value === "dct")
+          throw CSError("A port reads: type name — after the type '" + tp.type + "' comes the port's name, like 'in " + tp.type + " value'", lineNo,
+            { stage: "check", token: nameTok ? nameTok.value : null, col: nameTok ? nameTok.col : null, expected: "a name after the type '" + tp.type + "'", found: nameTok ? "'" + nameTok.value + "'" : "the end of the line",
+              hint: "Declarations read type name: in dbl bill, out lst str parts." });
+        var port = { name: nameTok.value, type: tp.type, def: null, opt: false };
+        var i = tp.next + 1;
+        if (i < gt.length && gt[i].type === "word" && gt[i].value === "opt") { port.opt = true; i++; }
+        if (i < gt.length && ((gt[i].type === "sym" && gt[i].value === "=") || (gt[i].type === "word" && gt[i].value === "as"))) {
+          port.def = parseExprFrom(gt.slice(i + 1), lineNo);
+        } else if (i < gt.length) {
+          throw CSError("Could not read port '" + port.name + "' — after type name only opt or a default (= value) can follow", lineNo,
+            { stage: "check", token: gt[i].value, col: gt[i].col, expected: "opt, a default (= value), a comma, or the end of the line", found: "'" + gt[i].value + "'" });
+        }
+        ports.push(port);
+      }
+      return ports;
+    }
+
+    function parseFile(src) {
+      var lines = splitLines(src);
+      if (!lines.length) throw CSError("The file is empty", 1);
+      var first = lines[0], ft = first.toks;
+      if (ft[0].type === "word" && ft[0].value === "parm") {
+        var parm = { kind: "parm", ns: null, name: ft[1] ? ft[1].value : "parm", imports: [], values: [], asks: [], runs: [], savs: [] };
+        for (var i = 1; i < lines.length; i++) {
+          var L = lines[i], tk = L.toks, w = tk[0].value;
+          if (w === "imp") {
+            if (!tk[1] || (tk[2] && tk[2].value !== "=" && tk[2].value !== "as") || !tk[3] || tk[3].type !== "str")
+              throw CSError("An import reads: imp name = \"path\"", L.lineNo);
+            parm.imports.push({ name: tk[1].value, path: tk[3].value, line: L.lineNo });
+          } else if (w === "run") {
+            var call = parseExprFrom(tk.slice(1), L.lineNo);
+            if (call.t !== "call") throw CSError("A run line holds one call", L.lineNo);
+            parm.runs.push({ call: call, line: L.lineNo });
+          } else if (w === "sav") {
+            parm.savs.push(L.raw.replace(/^sav\s+/i, ""));
+          } else if (tk[1] && tk[1].value === "ask" && (tk[0].type === "word")) {
+            /* not a parm line form */
+            throw CSError("Unrecognised parm line", L.lineNo);
+          } else if (tk.length >= 3 && tk[1].type === "word" && tk[1].value === "=" || tk.length >= 3 && tk[1].type === "sym" && tk[1].value === "=" || tk.length >= 3 && tk[1].type === "word" && tk[1].value === "as") {
+            if (tk[2].type === "word" && tk[2].value === "ask") {
+              if (!tk[3] || tk[3].type !== "str") throw CSError("An ask reads: name = ask \"Prompt\"", L.lineNo);
+              parm.asks.push({ name: tk[0].value, prompt: tk[3].value, line: L.lineNo });
+            } else {
+              parm.values.push({ name: tk[0].value, expr: parseExprFrom(tk.slice(2), L.lineNo), line: L.lineNo });
+            }
+          } else {
+            throw CSError("Unrecognised parm line: " + L.raw, L.lineNo);
+          }
+        }
+        if (!parm.runs.length) throw CSError("A parm needs at least one run line", first.lineNo);
+        return parm;
+      }
+      /* Decision 9: the ns line is optional. With one, the file
+         is in the namespace it names (existing files unchanged).
+         Without one — the file starts straight at its mapp /
+         pipp / cls header — the file is in the default namespace
+         ("user"): its id is still the full user.<name>, and
+         nsImplicit records that the namespace was defaulted, so
+         the UI can show it. A method mapp still needs an explicit
+         ns line to state its class (ns <namespace> <Class>). */
+      var hasNsLine = ft[0].type === "word" && ft[0].value === "ns" && !!ft[1];
+      var ACCESS_MODS0 = { pub: true, pri: true, pro: true, itl: true };
+      function looksLikeHeader(toks) {
+        if (!toks || !toks.length || toks[0].type !== "word") return false;
+        if (toks[0].value === "mapp" || toks[0].value === "pipp" || toks[0].value === "cls") return true;
+        return !!(ACCESS_MODS0[toks[0].value] && toks[1] && toks[1].type === "word" && toks[1].value === "cls");
+      }
+      var nsImplicit = false, headerIdx = 1, segs = [];
+      if (hasNsLine) {
+        /* The ns line carries the namespace segments, separated in
+           alpha form by dt (ns a dt b) or by dots. For a method mapp
+           file it also carries the class: ns <namespace> <class> —
+           the last segment is the class, the rest is the namespace
+           (spec amendment, Decision 4). A cls file's ns line is just
+           the namespace; the class name is on the cls line. */
+        for (var si = 1; si < ft.length; si++) {
+          var stk = ft[si];
+          if (stk.type === "word" && stk.value === "dt") continue;
+          if (stk.type === "sym" && stk.value === ".") continue;
+          if (stk.type !== "word") throw CSError("The ns line reads: ns <namespace> — names separated by dt in alpha form", first.lineNo);
+          segs.push(stk.value);
+        }
+        if (!segs.length) throw CSError("The ns line needs a namespace", first.lineNo);
+        if (lines.length < 2) throw CSError("The file needs a mapp, pipp, or cls header line", first.lineNo);
+      } else if (looksLikeHeader(ft)) {
+        segs = [DEFAULT_NS];
+        nsImplicit = true;
+        headerIdx = 0;
+      } else {
+        throw CSError("A mapp, pipp, or cls file starts with: ns <namespace> (optional — without it the file is in the default '" + DEFAULT_NS + "' namespace), then its mapp, pipp, or cls header line", first.lineNo);
+      }
+      var second = lines[headerIdx], st = second.toks;
+      /* Decision 5 (sys-migration v2 §5f): the cls line may carry an
+         access modifier before cls — pub cls Card, pri cls Card,
+         pro cls Card, itl cls Card. No modifier means pub (open),
+         so existing class files (plain cls Card) are unchanged.
+         The modifier is stored on the entry as entry.access and
+         gates extension only (see checkClassGate in the interpreter
+         and emitClassGate in the transpiler): both call spellings
+         enforce it, in both back ends. */
+      var ACCESS_MODS = { pub: true, pri: true, pro: true, itl: true };
+      var isClsLine = st[0].type === "word" && (st[0].value === "cls" || ACCESS_MODS[st[0].value] ||
+        (st[0].value !== "mapp" && st[0].value !== "pipp" && st[1] && st[1].type === "word" && st[1].value === "cls"));
+      if (isClsLine) {
+        var clsAccess = "pub", clsNameTok = null;
+        if (st[0].value === "cls") { clsNameTok = st[1]; }
+        else if (ACCESS_MODS[st[0].value] && st[1] && st[1].type === "word" && st[1].value === "cls") { clsAccess = st[0].value; clsNameTok = st[2]; }
+        else throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
+        if (!clsNameTok || clsNameTok.type !== "word") throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
+        var clsFile = { kind: "cls", ns: segs.join("."), name: clsNameTok.value, access: clsAccess, className: null, nsImplicit: nsImplicit,
+                        fields: [], methods: [], gets: [], inPorts: [], outPorts: [], body: [], lineMap: {} };
+        clsFile.id = clsFile.ns + "." + clsFile.name;
+        var ci = headerIdx + 1;
+        while (ci < lines.length) {
+          var cl = lines[ci], cw = cl.toks[0].type === "word" ? cl.toks[0].value : null;
+          if (cl.indent !== 1) throw CSError("A class file lists fields, use mapp lines, and get fields, indented one level", cl.lineNo);
+          if (cw === "in") {
+            clsFile.fields = clsFile.fields.concat(parsePorts(cl.toks.slice(1), cl.lineNo));
+            ci++;
+          } else if (cw === "use") {
+            if (!(cl.toks[1] && cl.toks[1].type === "word" && cl.toks[1].value === "mapp" && cl.toks[2] && cl.toks[2].type === "word"))
+              throw CSError("A method declaration reads: use mapp <name>", cl.lineNo);
+            clsFile.methods.push(cl.toks[2].value);
+            ci++;
+          } else if (cw === "get") {
+            if (!cl.toks[1] || cl.toks[1].type !== "word") throw CSError("A computed field reads: get <name>", cl.lineNo);
+            var gb = parseBlock(lines, ci + 1, 2);
+            if (!gb.stmts.length || gb.stmts[0].t !== "ret" || gb.stmts[0].values.length !== 1)
+              throw CSError("A get field holds one ret line, like: ret cost gte 100", cl.lineNo);
+            clsFile.gets.push({ name: cl.toks[1].value, expr: gb.stmts[0].values[0], line: cl.lineNo });
+            ci = gb.next;
+          } else {
+            throw CSError("Unrecognised class line: " + cl.raw, cl.lineNo);
+          }
+        }
+        return clsFile;
+      }
+      if (!(st[0].type === "word" && (st[0].value === "mapp" || st[0].value === "pipp")) || !st[1])
+        throw CSError("Second line reads: mapp <name>, pipp <name>, or cls <Name> (a class line may start with one access modifier: pub, pri, pro, or itl — as in pri cls <Name>)", second.lineNo);
+      var className = null, ns = segs.join(".");
+      if (segs.length >= 2) { className = segs[segs.length - 1]; ns = segs.slice(0, -1).join("."); }
+      /* One file per mapp name; all of its overloads live in the
+         file as repeated mapp blocks with the same name and
+         different in ports (Decision 4). The first block is the
+         returned file; every block is in file.overloads. */
+      var entries = [], bidx = headerIdx;
+      while (bidx < lines.length) {
+        var bl = lines[bidx], bt = bl.toks;
+        if (bl.indent !== 0 || !(bt[0].type === "word" && (bt[0].value === "mapp" || bt[0].value === "pipp")) || !bt[1])
+          throw CSError("A mapp file holds mapp blocks at the top level — line " + bl.lineNo + " does not start one", bl.lineNo);
+        var entry = { kind: bt[0].value, ns: ns, className: className, name: bt[1].value, nsImplicit: nsImplicit, inPorts: [], outPorts: [], body: [], lineMap: {} };
+        var pidx = bidx + 1;
+        while (pidx < lines.length && lines[pidx].indent === 1 && lines[pidx].toks[0].type === "word" &&
+               (lines[pidx].toks[0].value === "in" || lines[pidx].toks[0].value === "out")) {
+          var ports2 = parsePorts(lines[pidx].toks.slice(1), lines[pidx].lineNo);
+          /* Ports accumulate across lines: each in / out line adds
+             its ports to the ones before it (the class branch above
+             does the same with fields). Assigning here instead used
+             to drop every earlier line's ports, so a second in line
+             silently lost the first port. */
+          if (lines[pidx].toks[0].value === "in") entry.inPorts = entry.inPorts.concat(ports2); else entry.outPorts = entry.outPorts.concat(ports2);
+          pidx++;
+        }
+        var ebody = parseBlock(lines, pidx, 1);
+        entry.body = ebody.stmts;
+        /* Decision 11: in a mapp or pipp, ret takes no values —
+           it always returns all the declared out ports, in
+           declared order. A ret carrying values is a check-time
+           error here (the get-field exception lives in the cls
+           branch above, whose ret keeps its one value — a get
+           field has no out lines to return). */
+        (function checkBareRets(stmts) {
+          (stmts || []).forEach(function (rs) {
+            if (!rs) return;
+            if (rs.t === "ret" && rs.values && rs.values.length) {
+              var rl = null;
+              for (var li2 = 0; li2 < lines.length; li2++) if (lines[li2].lineNo === rs.line) { rl = lines[li2]; break; }
+              var rtok = rl && rl.toks[0] ? rl.toks[0] : null;
+              throw CSError("ret takes no values — the declared outs are always returned. Assign the values to the out ports above the ret line, then write a bare ret. (ret with a value is only valid in a get field, which has no out lines.)", rs.line,
+                { stage: "check", token: rtok ? rtok.value : "ret", col: rtok ? rtok.col : null,
+                  expected: "a bare ret", found: "ret with " + rs.values.length + (rs.values.length === 1 ? " value" : " values"),
+                  hint: "ret returns every declared out port in declared order — assign each value to its out port, then write ret on its own." });
+            }
+            ["block", "catchBlock", "finBlock", "elseBlock", "defBlock"].forEach(function (bk) { checkBareRets(rs[bk]); });
+            (rs.arms || []).forEach(function (arm) { checkBareRets(arm.block); });
+            (rs.cases || []).forEach(function (cs) { checkBareRets(cs.block); });
+          });
+        })(entry.body);
+        entry.id = className ? ns + "." + className + "." + entry.name : ns + "." + entry.name;
+        entry.clsId = className ? ns + "." + className : null;
+        entries.push(entry);
+        bidx = ebody.next;
+      }
+      if (!entries.length) throw CSError("The file needs a mapp or pipp header line", first.lineNo);
+      entries.forEach(function (e2) { e2.overloads = entries; });
+      return entries[0];
+    }
+
+    /* ============================================================
+       LAYER 2 — EXECUTION (interpreter back end)
+       Responsibility: turning a Layer 1 AST into values — the
+       tree-walking interpreter used by Run, plus the value
+       helpers and the parm runner. The transpiler in the next
+       script is the sibling back end off the same AST.
+       Boundary: no DOM, no storage, no UI. Member calls
+       (split, parse, format, ...) resolve through the registry
+       (§5b shorthand switch, in evalCall / getMember here and
+       their transpiler twins) or are pure syntax (.len) — there
+       are no built-in methods any more (host removal, §5e /
+       Step 12): a call with no library entry is an error naming
+       its sys.* replacement (or the append syntax, for add),
+       never ad-hoc at a call site.
+       ============================================================ */
+
+    /* ---------------- values & operations ---------------- */
+    function truthy(v) { return !(v === null || v === undefined || v === false || v === 0 || v === ""); }
+    function display(v) {
+      if (v === null || v === undefined) return "nul";
+      if (typeof v === "string") return v;
+      if (typeof v === "number" || typeof v === "boolean") return String(v);
+      if (Array.isArray(v)) return "[" + v.map(display).join(", ") + "]";
+      return JSON.stringify(v);
+    }
+    function typeName(v) {
+      if (v === null || v === undefined) return "nul";
+      if (Array.isArray(v)) return "lst";
+      return typeof v === "string" ? "str" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bln" : "row";
+    }
+    /* ---------------- codepoint strings (Decision 7, sys-migration v2 §5a.7) ----------------
+       A TLRM string is a sequence of Unicode codepoints. Indexing
+       gives a full character (one codepoint) and .len counts
+       codepoints, in the interpreter and in every transpiled
+       target. JavaScript strings are UTF-16 code units under the
+       hood, so a naive s[i] / s.length here would return a lone
+       surrogate half and count an astral character ("😀") as 2 —
+       that is a bug under this rule. [...s] iterates codepoints:
+       cpLen("😀") is 1, cpAt("a😀b", 1) is "😀", cpLen("café")
+       is 4. Every place the interpreter reads a character of a
+       CShort string goes through these helpers — getMember (.len),
+       the index evaluator, and parseCSV's scan — so the pure
+       library scans built on them (sys.str.split, format's scan,
+       parse's scan, and the upper/lower alphabet loops) are
+       codepoint-correct without their sources changing.
+       upper/lower stay ASCII a–z only and trim stays
+       space/tab/CR/LF in their pure forms. */
+    function cpChars(s) { return [...String(s)]; }
+    function cpLen(s) { return [...String(s)].length; }
+    function cpAt(s, i) { return [...String(s)][i]; }
+    /* ---------------- casting (Decision 7, sys-migration v2 §5a.4) ----------------
+       One implementation of the locked cast table, used by the
+       interpreter for every Cast node ({ t: "cast" }); the four
+       transpilers emit the same table as their Cs/cs cast helper.
+       A cast is a semantic conversion — the value still means the
+       same thing in the target type's terms. Rules:
+       - to str is the display form, and always works (any as str);
+       - str as num parses decimal text matching /^-?\d+(\.\d+)?$/
+         only ("3" as num is the integer 3, not 3.0);
+       - str as bln is the empty rule ("" fal, "false" tru);
+       - casts to int / lng truncate toward zero and log a warning
+         in the run output (ctx.warnings) naming the cast, the
+         source value, the target type, and the fraction dropped;
+       - a cast with no sensible value — "abc" as num, an int
+         overflow such as "12345678901234567890" as int — is a
+         run-time error naming the value and the target type,
+         never a silent nul and never a clamped number. Overflow
+         is an error (not a clamp) by the Step 4 build decision,
+         resolving Decision 7's one open sub-point that way. */
+    var CAST_INT_RANGE = { int: [-2147483648, 2147483647], lng: [-9007199254740991, 9007199254740991],
+      sht: [-32768, 32767], byt: [0, 255], sbt: [-128, 127], ush: [0, 65535], uin: [0, 4294967295], ulg: [0, 9007199254740991] };
+    var CAST_NUM_TARGETS = { num: 1, dbl: 1, flt: 1, dec: 1 };
+    function castValText(v) { return typeof v === "string" ? "\"" + v + "\"" : display(v); }
+    function castFail(v, target, line) {
+      throw CSError(castValText(v) + " cannot be read as " + target, line);
+    }
+    function castParseNumText(v, target, line) {
+      if (!/^-?\d+(\.\d+)?$/.test(v)) castFail(v, target, line);
+      return v.indexOf(".") >= 0 ? parseFloat(v) : parseInt(v, 10);
+    }
+    function castNumericValue(v, target, line) {
+      if (typeof v === "number") return v;
+      if (typeof v === "boolean") return v ? 1 : 0;
+      if (typeof v === "string") return castParseNumText(v, target, line);
+      castFail(v, target, line);
+    }
+    function castWarn(ctx, msg) {
+      if (ctx) { if (!ctx.warnings) ctx.warnings = []; ctx.warnings.push(msg); }
+    }
+    function doCast(v, target, line, ctx) {
+      if (target === "any") return v;
+      if (target === "str" || target === "chr") {
+        if (target === "chr" && typeof v !== "string") castFail(v, target, line);
+        return display(v); /* display form — any as str always works */
+      }
+      if (target === "bln") {
+        if (typeof v === "boolean") return v;
+        if (v === null || v === undefined) return false;
+        if (typeof v === "string") return cpLen(v) > 0; /* empty rule: "false" as bln is tru (§5a.7: codepoint length) */
+        if (typeof v === "number") return v !== 0;
+        if (Array.isArray(v)) return v.length > 0;
+        return Object.keys(v).length > 0; /* row / instance: is there anything here? */
+      }
+      if (CAST_NUM_TARGETS[target]) {
+        if (typeof v === "number") return v;
+        return castNumericValue(v, target, line); /* bln → 1/0, str → decimal parse or error */
+      }
+      if (CAST_INT_RANGE[target]) {
+        var n = castNumericValue(v, target, line);
+        if (typeof n !== "number" || !isFinite(n)) castFail(v, target, line);
+        var tr = n < 0 ? Math.ceil(n) : Math.floor(n); /* truncate toward zero */
+        var range = CAST_INT_RANGE[target];
+        if (tr < range[0] || tr > range[1]) castFail(v, target, line); /* overflow: error, never a clamp */
+        if (tr !== n) castWarn(ctx, "Cast warning: " + castValText(v) + " as " + target + " → " + tr + " (fraction " + display(Math.round((n - tr) * 1e10) / 1e10) + " dropped — truncated toward zero)");
+        return tr;
+      }
+      if (target === "lst") {
+        if (Array.isArray(v)) return v;
+        castFail(v, target, line);
+      }
+      if (target === "row") {
+        if (v && typeof v === "object" && !Array.isArray(v) && !isInstance(v)) return v;
+        castFail(v, target, line);
+      }
+      castFail(v, target, line);
+    }
+    /* ---------------- run limits + strict CSV import check (Phase 3, piece 3) ----------------
+       One place for the per-run limits (product plan p. 12: step, time, and
+       output-size limits per run, with a plain-language stop message naming
+       the step that hit the limit). The interpreter enforces the time and
+       output limits on every run; the import card enforces the CSV size and
+       row limits before a run starts, with a strict pre-check (below) that
+       names the file line of any bad row. parseCSV itself is deliberately
+       unchanged, so the language core and the transpiled parse_csv in every
+       target keep their existing behaviour -- strictness lives at the import
+       boundary, not in the language. */
+    var RUN_LIMITS = { maxCsvRows: 5000, maxCsvBytes: 5000000, maxCsvFields: 64, maxOutputRows: 10000, maxRunMs: 30000 };
+    function checkRunDeadline(ctx, line, where) {
+      if (ctx && ctx.runDeadline && Date.now() > ctx.runDeadline)
+        throw CSError("Stopped in " + (where || "this run") + " -- the run passed its " + (RUN_LIMITS.maxRunMs / 1000) + "-second limit (product plan p. 12). Nothing after this step ran.", line);
+    }
+    /* Strict CSV pre-check for imports. Mirrors parseCSV's state machine
+       (quoted fields, "" escapes, embedded newlines in quotes, CRLF, blank
+       lines dropped) but reports instead of silently coping: a ragged row, a
+       duplicate or empty header, or an unterminated quote is an error naming
+       the file line, and blank lines are counted, not hidden. Returns a
+       report; ok is false when anything is wrong or a limit is hit. Nothing
+       is imported on a failed check -- there is no partial or truncated import. */
+    function validateCsvImport(text, fileName, maxRows) {
+      var src = String(text == null ? "" : text);
+      var limit = (typeof maxRows === "number" && maxRows > 0) ? Math.min(maxRows, RUN_LIMITS.maxCsvRows) : RUN_LIMITS.maxCsvRows;
+      var bytes = (typeof byteLength === "function") ? byteLength(src) : src.length;
+      var report = { fileName: fileName || "import.csv", bytes: bytes, dataRows: 0, columns: [], blankLinesSkipped: 0, errors: [], ok: false };
+      function fail(line, message) { report.errors.push({ line: line, message: message }); }
+      if (bytes > RUN_LIMITS.maxCsvBytes) {
+        fail(1, "Stopped at the Import CSV step -- \"" + report.fileName + "\" is " + bytes + " bytes, over the " + RUN_LIMITS.maxCsvBytes + "-byte (5 MB) limit for one import. Split the file into smaller files and import them one at a time. Nothing was imported.");
+        return report;
+      }
+      var inQ = false, quoteLine = 0, lineNo = 1, rowStartLine = 1;
+      var field = "", fields = [], header = null, raggedShown = 0, raggedMore = 0;
+      function endField() { fields.push(field); field = ""; }
+      function endRow() {
+        endField();
+        if (fields.length === 1 && fields[0] === "") { report.blankLinesSkipped++; }
+        else if (header === null) {
+          header = fields.map(function (h) { return String(h).trim(); });
+          if (header.length > RUN_LIMITS.maxCsvFields) fail(rowStartLine, "Line " + rowStartLine + ": the header row has " + header.length + " columns, over the " + RUN_LIMITS.maxCsvFields + "-column limit for one import.");
+          else if (header.every(function (h) { return h === ""; })) fail(rowStartLine, "Line " + rowStartLine + ": the header row is empty -- the first non-blank line must list the column names.");
+          else {
+            var seen = {};
+            header.forEach(function (h) { if (seen[h]) fail(rowStartLine, "Line " + rowStartLine + ": the header lists \"" + h + "\" twice -- the second column would silently overwrite the first, so nothing was imported. Rename one of them."); seen[h] = true; });
+            report.columns = header.slice();
+          }
+        } else {
+          report.dataRows++;
+          if (fields.length !== header.length) {
+            if (raggedShown < 5) { raggedShown++; fail(rowStartLine, "Line " + rowStartLine + ": data row " + report.dataRows + " has " + fields.length + " fields but the header has " + header.length + " -- a missing or extra comma, or an unclosed quote earlier in the file. Nothing was imported."); }
+            else raggedMore++;
+          }
+        }
+        fields = []; field = "";
+      }
+      var cps = cpChars(src); /* §5a.7: scan codepoints, as parseCSV does */
+      for (var i = 0; i < cps.length; i++) {
+        var c = cps[i];
+        if (inQ) {
+          if (c === "\"") { if (cps[i + 1] === "\"") { field += "\""; i++; } else inQ = false; }
+          else { field += c; if (c === "\n") lineNo++; }
+        } else if (c === "\"") { inQ = true; quoteLine = lineNo; }
+        else if (c === ",") endField();
+        else if (c === "\n") { endRow(); lineNo++; rowStartLine = lineNo; }
+        else if (c !== "\r") field += c;
+      }
+      if (inQ) fail(quoteLine, "Line " + quoteLine + ": a quoted field starting here never closes -- a missing closing quote. Nothing was imported.");
+      else if (field !== "" || fields.length) endRow();
+      if (header === null && !report.errors.length) fail(1, "Line 1: the file is empty -- it needs a header row naming the columns, then one data row per line. Nothing was imported.");
+      if (raggedMore) report.errors.push({ line: 0, message: "and " + raggedMore + " more ragged row(s) like the ones above." });
+      if (!report.errors.length && report.dataRows > limit)
+        fail(1, "Stopped at the Import CSV step -- \"" + report.fileName + "\" has " + report.dataRows + " data rows, over the " + limit + "-row limit for one import. Split the file into smaller files and import them one at a time. Nothing was imported, and no rows were dropped or truncated.");
+      report.ok = report.errors.length === 0;
+      return report;
+    }
+    function csvField(s) {
+      if (s === "") return "";
+      if (/^-?\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+      return s;
+    }
+    function parseCSV(text) {
+      var rows = [], row = [], field = "", inQ = false, i, c;
+      /* §5a.7: the scan walks codepoints ([...str]), so an astral
+         character in a field is read as one character, never as
+         two surrogate halves. The delimiters it tests for (quote,
+         comma, newline, CR) are all single codepoints. */
+      var src = cpChars(text);
+      function endField() { row.push(field); field = ""; }
+      function endRow() { endField(); rows.push(row); row = []; }
+      for (i = 0; i < src.length; i++) {
+        c = src[i];
+        if (inQ) {
+          if (c === "\"") { if (src[i + 1] === "\"") { field += "\""; i++; } else inQ = false; }
+          else field += c;
+        } else if (c === "\"") inQ = true;
+        else if (c === ",") endField();
+        else if (c === "\n") endRow();
+        else if (c !== "\r") field += c;
+      }
+      if (field !== "" || row.length) endRow();
+      rows = rows.filter(function (r) { return !(r.length === 1 && r[0] === ""); });
+      if (!rows.length) return [];
+      var heads = rows[0].map(function (h) { return String(h).trim(); });
+      var out = [];
+      for (i = 1; i < rows.length; i++) {
+        var o = {};
+        for (var k = 0; k < heads.length; k++) o[heads[k]] = csvField((rows[i][k] || "").trim());
+        out.push(o);
+      }
+      return out;
+    }
+    function fmtStr(fmt, args) {
+      return String(fmt).replace(/\{(\d+)\}/g, function (_, n) {
+        var v = args[Number(n)];
+        return v === undefined ? "{" + n + "}" : display(v);
+      });
+    }
+    /* ---------------- class instances (cls, Step 1 of the sys migration) ----------------
+       An instance is a plain object: its fields, plus a type tag
+       (__cls) and a version (__v). That is also its serialised form
+       when it crosses a step boundary — fields-only JSON with the
+       type tag and version — so bench artifacts and exports carry
+       exactly what the interpreter holds. */
+    function isInstance(v) { return !!v && typeof v === "object" && !Array.isArray(v) && typeof v.__cls === "string"; }
+    function classDef(ctx, clsId) {
+      var c = ctx && ctx.registry ? ctx.registry[clsId] : null;
+      return c && c.kind === "cls" ? c : null;
+    }
+    /* Decision 5 access gate (sys-migration v2 §5f): a class's
+       modifier (entry.access, default pub) controls extension only —
+       whether a mapp whose file states this class may be called on
+       it without a use mapp declaration in the class file. It does
+       NOT control construction (new), taking the class as a port
+       type, or reading its fields (getMember / makeInstance never
+       call this). pub is open: no declaration needed. pri is
+       closed: declaration required. pro (protected — the class and
+       its subclasses) and itl (internal — the same library) act
+       like pri until inheritance / the library boundary exist, but
+       keep their own modifier and their own error wording, so the
+       behaviour can widen later without renaming anything.
+       Both spellings call this one gate — the shorthand in
+       evalCall's member branch and the plain form in evalCall's
+       entry branch — so neither spelling is a backdoor around the
+       other. The transpiler's emitClassGate is the twin check. */
+    function classAccess(cls) { return cls && cls.access ? cls.access : "pub"; }
+    function checkClassGate(cls, clsId, mName, line) {
+      var access = classAccess(cls);
+      if (access === "pub") return;
+      if (cls.methods && cls.methods.indexOf(mName) >= 0) return;
+      var extra = access === "pro"
+        ? " Protected (pro) covers the class and its subclasses — there are no subclasses yet, so pro acts like pri for now."
+        : access === "itl"
+        ? " Internal (itl) covers the same library — that boundary is not drawn yet, so itl acts like pri for now."
+        : "";
+      throw CSError("'" + mName + "' is not declared on " + access + " class " + clsId + " — add 'use mapp " + mName + "' to the " + clsId + " class file, or change it to pub." + extra, line);
+    }
+    /* Primitive receivers (sys migration, Step 2): a method whose
+       class is a primitive type — ns sys str, class str — has no
+       cls file in the registry; its receiver is a plain value of
+       that primitive type, and ths IS that value (ths.len, ths[i],
+       ths itself). primReceiverType returns the primitive class
+       name when the method takes a primitive receiver, else null. */
+    var PRIM_RECEIVER_TYPES = { str: true, chr: true, int: true, num: true, dbl: true, flt: true, lng: true, dec: true, bool: true, bln: true, lst: true, row: true };
+    function primReceiverType(entry, ctx) {
+      if (!entry || !entry.className || !entry.clsId) return null;
+      if (classDef(ctx, entry.clsId)) return null;
+      return PRIM_RECEIVER_TYPES[entry.className] ? entry.className : null;
+    }
+    function primValueFits(type, v) {
+      switch (type) {
+        case "str": case "chr": return typeof v === "string";
+        case "int": case "lng": return typeof v === "number" && Math.floor(v) === v;
+        case "num": case "dbl": case "flt": case "dec": return typeof v === "number";
+        case "bool": case "bln": return typeof v === "boolean";
+        case "lst": return Array.isArray(v);
+        case "row": return !!v && typeof v === "object" && !Array.isArray(v) && !isInstance(v);
+      }
+      return false;
+    }
+    function makeInstance(cls, argVals, ctx, line) {
+      var inst = { __cls: cls.id, __v: 1 };
+      var positional = [], named = {}, i, a;
+      for (i = 0; i < argVals.length; i++) {
+        a = argVals[i];
+        if (a.name) {
+          if (!cls.fields.some(function (f) { return f.name === a.name; }))
+            throw CSError("new " + cls.id + ": the class has no field named '" + a.name + "' — its fields are: " + cls.fields.map(function (f) { return f.name; }).join(", "), line);
+          if (Object.prototype.hasOwnProperty.call(named, a.name)) throw CSError("new " + cls.id + ": field '" + a.name + "' was given twice", line);
+          named[a.name] = a.value;
+        } else positional.push(a.value);
+      }
+      var pi = 0;
+      cls.fields.forEach(function (f) {
+        if (Object.prototype.hasOwnProperty.call(named, f.name)) { inst[f.name] = named[f.name]; return; }
+        if (pi < positional.length) { inst[f.name] = positional[pi++]; return; }
+        if (f.def) { inst[f.name] = evalExpr(f.def, {}, ctx); return; }
+        if (f.opt) { inst[f.name] = null; return; }
+        throw CSError("new " + cls.id + " is missing the required field '" + f.name + "' (" + f.type + ") — the class declares it with no default, so construction needs a value for it", line);
+      });
+      if (pi < positional.length) throw CSError("new " + cls.id + " got too many values — the class has " + cls.fields.length + " fields", line);
+      return inst;
+    }
+    function evalGet(cls, get, inst, ctx, line) {
+      var env = { ths: inst };
+      cls.fields.forEach(function (f) { env[f.name] = inst[f.name]; });
+      var sub = childCtx(ctx);
+      return evalExpr(get.expr, env, sub);
+    }
+
+    /* ---------------- generalised shorthand switch (sys-migration v2 §5b) ----------------
+       A member call on a primitive value — txt.split(" "), items.join(", "),
+       row.greet() — is resolved by (receiver type, method name) in the
+       registry BEFORE any host fall-through: a string looks up
+       sys.str.<method>, a list sys.lst.<method>, a row sys.row.<method>.
+       No method name is special-cased. If no sys.* entry exists, any other
+       library mapp whose receiver is that primitive type is found the same
+       way (a user-written row method: ns demo row + mapp greet makes
+       row.greet() work, §3.6); two such mapps with the same (type, method)
+       are an ambiguity error naming both plain forms. When the
+       registry has nothing, there is no built-in to fall through
+       to any more (host removal, §5e / Step 12): the caller errors
+       naming the replacement (formerHostUseText below).
+       invokeShorthand unwraps a single-out method to its one out value —
+       the shape a shorthand caller uses (words = txt.split(" ") is
+       a list, not a bundle); a multi-out method returns its bundle,
+       as a class shorthand call does. */
+    function primShorthandEntry(ctx, target, mName, line) {
+      var type = null;
+      if (typeof target === "string") type = "str";
+      else if (Array.isArray(target)) type = "lst";
+      else if (target && typeof target === "object" && !isInstance(target)) type = "row";
+      if (!type || !ctx || !ctx.registry) return null;
+      var exact = ctx.registry["sys." + type + "." + mName];
+      if (exact && exact.kind !== "cls") return exact;
+      var found = [];
+      Object.keys(ctx.registry).forEach(function (id) {
+        var e = ctx.registry[id];
+        if (e && e.kind !== "cls" && e.className === type && e.name === mName && primReceiverType(e, ctx)) found.push(e);
+      });
+      if (found.length > 1)
+        throw CSError("'" + mName + "' is ambiguous as a shorthand on a " + type + " — " + found.map(function (e) { return e.id; }).join(" and ") + " both define it. Write the plain form instead: " + found.map(function (e) { return e.id + "(value, …)"; }).join(" or "), line);
+      return found.length ? found[0] : null;
+    }
+    function invokeShorthand(entry, target, argVals, ctx, line) {
+      var res = invoke(entry, argVals, ctx, line, target);
+      return entry.outPorts.length === 1 ? res[entry.outPorts[0].name] : res;
+    }
+
+    /* ---------------- former built-ins (sys-migration v2 §5e, Step 12) ----------------
+       There are no built-in methods any more: the host dispatch is
+       deleted, and every former built-in lives in the Library as a
+       sys.* mapp (or is syntax). One wording for "you called a
+       former built-in" is shared by the interpreter (evalCall /
+       getMember here), the transpiler (emitCall), and the Library
+       dependency checkers (which prefix it with "Warning: ") — so
+       a check, a run, and a transpile all name the same
+       replacement. formerHostUseText(recv, method) returns that
+       sentence, or null when method was never a built-in:
+       - split / trim / upper / lower / replace / parse / format /
+         join name their sys.* plain form;
+       - contains names sys.str.contains for a string and
+         sys.lst.contains for a list;
+       - len() names the member read — .len is syntax, not a
+         method, so txt.len() is an error and txt.len is the fix;
+       - add names the append syntax, never a sys.* file — there
+         is no add mapp: items[] += x (desktop), or items app x
+         in alpha. */
+    var FORMER_HOST_SYS = { split: "sys.str.split", trim: "sys.str.trim", upper: "sys.str.upper", lower: "sys.str.lower", replace: "sys.str.replace", parse: "sys.str.parse", format: "sys.str.format", join: "sys.lst.join" };
+    var FORMER_HOST_NOARG = { trim: true, upper: true, lower: true, parse: true };
+    function formerHostUseText(recv, method) {
+      recv = recv || "value";
+      if (method === "add")
+        return recv + ".add(...) is not a method any more — there is no add mapp; append is syntax: use items[] += x, or items app x in alpha (here: " + recv + "[] += x, or " + recv + " app x)";
+      if (method === "len")
+        return recv + ".len() is not a method — .len is syntax, not a method: use " + recv + ".len (a member read, no call) instead";
+      if (method === "contains")
+        return recv + ".contains(...) is a built-in — use sys.str.contains(" + recv + ", ...) for a string, or sys.lst.contains(" + recv + ", ...) for a list, instead";
+      if (recv === "string" && method === "format")
+        return "string.format(...) is gone — there are no built-in methods: use sys.str.format(...) instead, with the format string as the first value";
+      var sysId = FORMER_HOST_SYS[method];
+      if (!sysId) return null;
+      return recv + "." + method + "(...) is a built-in — use " + sysId + "(" + recv + (FORMER_HOST_NOARG[method] ? "" : ", ...") + ") instead";
+    }
+    /* The interpreter's end of a member call that no library entry
+       claimed: a former built-in errors naming its replacement
+       (above); anything else keeps the plain no-method wording the
+       host dispatch used for unknown methods. */
+    function unknownMemberCall(target, method, line, recvName) {
+      var recv = recvName || "value";
+      if (typeof target === "string" || Array.isArray(target)) {
+        var txt = formerHostUseText(recv, method);
+        if (txt) throw CSError(txt, line, { hint: txt });
+        throw CSError((typeof target === "string" ? "A string" : "A list") + " has no method ." + method, line);
+      }
+      throw CSError("That value has no method ." + method, line);
+    }
+
+    function getMember(obj, name, line, ctx) {
+      if (obj === null || obj === undefined) throw CSError("Cannot read ." + name + " — the value is nul", line);
+      if (Array.isArray(obj)) {
+        if (name === "len") return obj.length;
+        /* §5e: a bare method read on a list (items.join with no ())
+           names its replacement, like the string case below —
+           a member read does not call a method. */
+        var lEntry = primShorthandEntry(ctx, obj, name, line);
+        if (lEntry) throw CSError("'" + name + "' is a method (" + lEntry.id + ") — a member read does not call it. Call it with (): value." + name + "()", line);
+        if (name === "add") throw CSError(formerHostUseText("items", "add"), line);
+        if (name === "join" || name === "contains") throw CSError("'" + name + "' is a method (sys.lst." + name + ") — a member read does not call it. Call it with (): value." + name + "()", line);
+        throw CSError("No member ." + name + " on a list", line);
+      }
+      if (typeof obj === "string") {
+        if (name === "len") return cpLen(obj); /* §5a.7: codepoints, not UTF-16 units */
+        if (name === "parse") {
+          /* §5b: csv.parse (a member read, no call) resolves to the
+             sys.str.parse library entry, invoked with this string
+             as its receiver. There is no built-in parse to fall
+             back to any more (§5e / Step 12): with no library entry
+             the read is an error naming sys.str.parse. parseCSV
+             itself stays as a host-side utility (the import
+             pre-check's sibling), but it is not callable from
+             CShort. */
+          var pEntry = primShorthandEntry(ctx, obj, "parse", line);
+          if (pEntry) return invokeShorthand(pEntry, obj, [], ctx, line);
+          throw CSError(formerHostUseText("csv", "parse") + " — and the sys.str.parse library file is not in the library", line);
+        }
+        /* §5b: a bare method read (txt.trim with no ()) is an error
+           naming the sys.* method — it must not silently return a
+           trimmed / uppercased / lowercased value, as it did before
+           the switch. .len above is the only string member read that
+           is pure syntax, and csv.parse is handled above. */
+        var mEntry = primShorthandEntry(ctx, obj, name, line);
+        if (mEntry) throw CSError("'" + name + "' is a method (" + mEntry.id + ") — a member read does not call it. Call it with (): value." + name + "()", line);
+        if (name === "trim" || name === "upper" || name === "lower" || name === "split" || name === "contains" || name === "replace" || name === "format")
+          throw CSError("'" + name + "' is a method (sys.str." + name + ") — a member read does not call it. Call it with (): value." + name + "()", line);
+        throw CSError("No member ." + name + " on a string", line);
+      }
+      if (typeof obj === "object") {
+        if (isInstance(obj)) {
+          if (Object.prototype.hasOwnProperty.call(obj, name)) return obj[name];
+          var cls = classDef(ctx, obj.__cls);
+          if (cls) {
+            var get = null;
+            cls.gets.forEach(function (g) { if (g.name === name) get = g; });
+            if (get) return evalGet(cls, get, obj, ctx, line);
+            throw CSError(obj.__cls + " has no field or get named '" + name + "' — the class file declares fields: " +
+              cls.fields.map(function (f) { return f.name; }).join(", ") + (cls.gets.length ? "; gets: " + cls.gets.map(function (g) { return g.name; }).join(", ") : ""), line);
+          }
+          throw CSError("No field '" + name + "' on this " + obj.__cls + " instance (its class file is not in the library)", line);
+        }
+        if (Object.prototype.hasOwnProperty.call(obj, name)) return obj[name];
+        /* Rows are duck-typed (§3.6, §5a.2): a row has no declared
+           field list, so reading a named field it does not have
+           gives nul, not an error — unlike a class instance above,
+           whose fields are declared and checked. */
+        return null;
+      }
+      throw CSError("No member ." + name + " on a " + typeName(obj), line);
+    }
+    /* ---------------- evaluator ---------------- */
+    /* Decision 11: a ret in a mapp / pipp carries no values —
+       invoke builds the result from the declared out ports, in
+       declared order, out of the environment at the moment the
+       ret fires (an early ret returns the outs with their values
+       so far; an unassigned out is nul). */
+    function RetSignal() {}
+    function BrkSignal() {}
+    function CtnSignal() {}
+
+    function flattenCallee(node) {
+      var parts = [];
+      var cur = node;
+      while (cur && cur.t === "member") { parts.unshift(cur.name); cur = cur.obj; }
+      if (cur && cur.t === "ident") { parts.unshift(cur.name); return parts; }
+      return null;
+    }
+
+    /* Better debug messages: the closest declared name to a
+       mistyped one (edit distance 1–2), for "did you mean…?"
+       hints on unknown names and unknown calls. */
+    function editDistance(a, b) {
+      var m = a.length, n = b.length, prev = [], cur = [], i, j;
+      for (j = 0; j <= n; j++) prev[j] = j;
+      for (i = 1; i <= m; i++) {
+        cur[0] = i;
+        for (j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        var tmp = prev; prev = cur; cur = tmp;
+      }
+      return prev[n];
+    }
+    function closestName(name, candidates) {
+      var best = null, bestD = 3;
+      (candidates || []).forEach(function (c) {
+        if (c === name) return;
+        var d = editDistance(String(name), String(c));
+        if (d < bestD) { bestD = d; best = c; }
+      });
+      return best;
+    }
+
+    function evalExpr(node, env, ctx) {
+      switch (node.t) {
+        case "num": case "str": case "bool": return node.value;
+        case "nul": return null;
+        case "list": return node.items.map(function (e) { return evalExpr(e, env, ctx); });
+        case "ident":
+          if (Object.prototype.hasOwnProperty.call(env, node.name)) return env[node.name];
+          var unkSug = closestName(node.name, Object.keys(env).concat(ctx.declaredNames || []));
+          throw CSError("Unknown name '" + node.name + "' — it is not a port, a local, or a step" + (unkSug ? ". Did you mean '" + unkSug + "'?" : ""), node.line,
+            { hint: unkSug ? "Did you mean '" + unkSug + "'? It is declared in this file." : "Declare it first: an in / out port, or a typed local like `str " + node.name + " as …`, or a plain assignment `" + node.name + " as …`.",
+              expected: "a name declared in this file", found: "'" + node.name + "'" });
+        case "member": return getMember(evalExpr(node.obj, env, ctx), node.name, node.line, ctx);
+        case "index": {
+          var o = evalExpr(node.obj, env, ctx), ix = evalExpr(node.idx, env, ctx);
+          if (typeof o === "string") {
+            /* §5a.7: a string index reads one full codepoint —
+               "😀"[0] is "😀", never a lone surrogate half — and
+               the range is the codepoint count, not .length. This
+               one case is what makes every character scan written
+               in CShort (split, format, parse, upper/lower) count
+               and read codepoints. */
+            var cps = cpChars(o);
+            if (typeof ix !== "number" || ix < 0 || ix >= cps.length) throw CSError("Index " + display(ix) + " is outside the list", node.line);
+            return cps[ix];
+          }
+          if (Array.isArray(o)) {
+            if (typeof ix !== "number" || ix < 0 || ix >= o.length) throw CSError("Index " + display(ix) + " is outside the list", node.line);
+            return o[ix];
+          }
+          if (o && typeof o === "object") {
+            /* A numeric index into a row is a positional field
+               read (§5a.2): a miss is an error naming the position
+               and the row's field count — unlike a named read,
+               which is duck-typed and gives nul. */
+            if (!isInstance(o) && typeof ix === "number") {
+              if (Object.prototype.hasOwnProperty.call(o, String(ix))) return o[String(ix)];
+              var nf = Object.keys(o).length;
+              throw CSError("Row position " + ix + " is out of range — this row has " + nf + (nf === 1 ? " field" : " fields") + (nf ? " (positions 0 to " + (nf - 1) + ")" : ""), node.line);
+            }
+            return getMember(o, String(ix), node.line, ctx);
+          }
+          throw CSError("That value cannot be indexed", node.line);
+        }
+        case "new": {
+          var cls = classDef(ctx, node.classId);
+          if (!cls) throw CSError("'" + node.classId + "' is not a class in the library — a class is declared by a cls file (see the Classes subtab)", node.line);
+          var nargVals = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
+          return makeInstance(cls, nargVals, ctx, node.line);
+        }
+        case "rowlit": {
+          /* A row is a plain object, fields in the order written
+             (insertion order). Unnamed fields are stored under
+             their position as a string key ("0", "1", …), so
+             r.0 / r at 0 / r[0] read them through the ordinary
+             index path — the same shape parseCSV rows have, so a
+             literal row and a parsed row are the same type. */
+          var row = {};
+          node.fields.forEach(function (f, i) {
+            row[f.name !== null ? f.name : String(i)] = evalExpr(f.value, env, ctx);
+          });
+          return row;
+        }
+        case "wth": {
+          var src = evalExpr(node.obj, env, ctx);
+          if (!src || typeof src !== "object" || Array.isArray(src)) throw CSError("wth copies a row or a class instance — got a " + typeName(src), node.line);
+          var copy = {};
+          Object.keys(src).forEach(function (k) { copy[k] = src[k]; });
+          node.changes.forEach(function (ch) {
+            if (isInstance(src)) {
+              var cls2 = classDef(ctx, src.__cls);
+              if (cls2 && !cls2.fields.some(function (f) { return f.name === ch.name; }))
+                throw CSError("wth: " + src.__cls + " has no field named '" + ch.name + "' to change", node.line);
+            }
+            copy[ch.name] = evalExpr(ch.value, env, ctx);
+          });
+          return copy;
+        }
+        case "cast": return doCast(evalExpr(node.expr, env, ctx), node.target, node.line, ctx);
+        case "not": return !truthy(evalExpr(node.e, env, ctx));
+        case "neg": {
+          var nv = evalExpr(node.e, env, ctx);
+          if (typeof nv !== "number") throw CSError("Cannot negate a " + typeName(nv), node.line);
+          return -nv;
+        }
+        case "postinc": {
+          if (node.obj.t !== "ident") throw CSError("inc / dec need a plain name", node.line);
+          var old = env[node.obj.name];
+          if (typeof old !== "number") throw CSError("inc / dec need a number", node.line);
+          env[node.obj.name] = old + node.delta;
+          return old;
+        }
+        case "listpop": {
+          /* Decision 6: items pop (last) / items pul (first) —
+             removes the item from the list in place and returns it. */
+          var lo = evalExpr(node.obj, env, ctx);
+          var loName = node.obj.t === "ident" ? "'" + node.obj.name + "' " : "";
+          if (!Array.isArray(lo)) throw CSError(loName + node.op + " needs a list — got a " + typeName(lo) + ". pop takes the last item of a list, pul the first", node.line);
+          if (!lo.length) throw CSError("Cannot " + node.op + " from " + (loName || "the list ") + "— the list is empty, so there is no item to take", node.line);
+          return node.op === "pop" ? lo.pop() : lo.shift();
+        }
+        case "bin": return evalBin(node, env, ctx);
+        case "where": {
+          var src = evalExpr(node.obj, env, ctx);
+          if (!Array.isArray(src)) throw CSError("where filters a list", node.line);
+          var wv = evalExpr(node.value, env, ctx);
+          return src.filter(function (item) {
+            var fv = item && typeof item === "object" ? item[node.field] : undefined;
+            if (fv === undefined) throw CSError("where: no field '" + node.field + "' on the items", node.line);
+            return compare(node.op, fv, wv, node.line);
+          });
+        }
+        case "call": return evalCall(node, env, ctx);
+      }
+      throw CSError("Internal: unknown expression", node.line);
+    }
+
+    /* Value equality (§5a.2): two rows are equal when they have
+       the same fields with equal values, field by field — named
+       fields compare by name (order does not matter), positional
+       fields by their position keys, and nested rows / lists
+       recurse. Scalars keep the plain identity rule, with nul
+       and a missing field's undefined reading as the same empty
+       value. */
+    function valueEq(a, b) {
+      if (a === b) return true;
+      var an = a === null || a === undefined, bn = b === null || b === undefined;
+      if (an || bn) return an && bn;
+      if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) if (!valueEq(a[i], b[i])) return false;
+        return true;
+      }
+      if (typeof a === "object" && typeof b === "object") {
+        var ka = Object.keys(a), kb = Object.keys(b);
+        if (ka.length !== kb.length) return false;
+        for (var j = 0; j < ka.length; j++) {
+          if (!Object.prototype.hasOwnProperty.call(b, ka[j])) return false;
+          if (!valueEq(a[ka[j]], b[ka[j]])) return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function compare(op, a, b, line) {
+      switch (op) {
+        case "eq": return valueEq(a, b);
+        case "neq": return !compare("eq", a, b, line);
+        case "lt": case "gt": case "lte": case "gte": {
+          if (typeof a !== typeof b && !(typeof a === "number" && typeof b === "number"))
+            throw CSError("Cannot compare a " + typeName(a) + " with a " + typeName(b), line);
+          if (op === "lt") return a < b;
+          if (op === "gt") return a > b;
+          if (op === "lte") return a <= b;
+          return a >= b;
+        }
+      }
+      throw CSError("Not a comparison: " + op, line);
+    }
+
+    function evalBin(node, env, ctx) {
+      var op = node.op;
+      if (op === "and") return truthy(evalExpr(node.l, env, ctx)) ? truthy(evalExpr(node.r, env, ctx)) : false;
+      if (op === "or") return truthy(evalExpr(node.l, env, ctx)) ? true : truthy(evalExpr(node.r, env, ctx));
+      if (op === "nco") { var lv = evalExpr(node.l, env, ctx); return (lv === null || lv === undefined) ? evalExpr(node.r, env, ctx) : lv; }
+      var a = evalExpr(node.l, env, ctx), b = evalExpr(node.r, env, ctx);
+      switch (op) {
+        case "eq": case "neq": case "lt": case "gt": case "lte": case "gte": return compare(op, a, b, node.line);
+        case "ad":
+          if (typeof a === "string" || typeof b === "string") return display(a) + display(b);
+          if (typeof a === "number" && typeof b === "number") return a + b;
+          throw CSError("ad needs two numbers or a string", node.line);
+        case "sb": case "mu": case "dv": case "mod": {
+          if (typeof a !== "number" || typeof b !== "number") throw CSError("Arithmetic needs numbers", node.line);
+          if (op === "sb") return a - b;
+          if (op === "mu") return a * b;
+          if (op === "dv") { if (b === 0) throw CSError("Division by zero", node.line); return a / b; }
+          return a % b;
+        }
+        case "as": return a; /* cast: value passes through in the interpreter */
+        case "is": {
+          var tn = node.r.t === "ident" ? node.r.name : "";
+          var map = { str: "str", string: "str", int: "num", num: "num", dbl: "num", lst: "lst", bln: "bln", row: "row" };
+          return (map[tn] || tn) === typeName(a);
+        }
+      }
+      throw CSError("Internal: unknown operator " + op, node.line);
+    }
+
+    function evalCall(node, env, ctx) {
+      var parts = flattenCallee(node.callee);
+      if (parts && parts.length === 2 && parts[0] === "string" && parts[1] === "format") {
+        /* §5e / Step 12: the static string.format spelling is
+           retired with the host — it is an error naming its
+           replacement, sys.str.format, not a call that runs. */
+        throw CSError(formerHostUseText("string", "format"), node.line);
+      }
+      var entry = null, targetId = null;
+      if (parts) {
+        if (parts.length >= 3) {
+          var cand3 = parts[parts.length - 3] + "." + parts[parts.length - 2] + "." + parts[parts.length - 1];
+          if (ctx.registry[cand3] && ctx.registry[cand3].kind !== "cls") { entry = ctx.registry[cand3]; targetId = cand3; }
+        }
+        if (!entry && parts.length >= 2) {
+          var cand = parts[parts.length - 2] + "." + parts[parts.length - 1];
+          if (ctx.registry[cand] && ctx.registry[cand].kind !== "cls") { entry = ctx.registry[cand]; targetId = cand; }
+        }
+        if (!entry && parts.length === 1) {
+          /* Decision 9: an unqualified call resolves in the
+             calling file's own namespace first, then the default
+             namespace ("user"). If neither has it but library
+             files with that short name exist elsewhere, the call
+             is an error naming the candidates — never a guess. */
+          var uq = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
+          if (uq.id) { targetId = uq.id; entry = ctx.registry[uq.id]; }
+          else if (uq.candidates.length) throw CSError(unqualifiedProblemText(parts[0], ctx.currentNs || null, uq.candidates), node.line);
+        }
+      }
+      if (entry) {
+        var argVals = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
+        if (entry.className) {
+          /* Plain form of a class method: cards.Card.label(card) —
+             the first argument is the receiver, the rest are the
+             method's ports. The shorthand below is the same call. */
+          if (node.all) throw CSError("all multi-call does not apply to class methods yet — call " + targetId + " once per instance", node.line);
+          if (!argVals.length) throw CSError(targetId + " is a method on " + entry.clsId + " — its first argument is the instance, as in " + targetId + "(card)", node.line);
+          var receiver = argVals[0].value;
+          var primType = primReceiverType(entry, ctx);
+          if (primType) {
+            /* Primitive receiver: sys.str.split(txt, " ") — the
+               first argument is a plain value of the primitive
+               type, passed through to invoke exactly as the class
+               path passes an instance. The plain form is the same
+               call as the shorthand (§5g: "the plain form is the
+               same call with the value passed first"), so it
+               returns what the shorthand returns: a single-out
+               method's one out value, unwrapped — the shape the
+               §5d-migrated starters use (words =
+               sys.str.split(txt, " ") is the list, not a bundle),
+               and the shape the transpiler's generated function
+               returns. A multi-out method returns its bundle, as
+               invokeShorthand does. (Step 10: before this, the
+               plain form returned the bundle while the shorthand
+               unwrapped, so the two spellings of one call
+               disagreed — the class-instance plain form below
+               keeps the bundle, as its callers read ports off it.) */
+            if (!primValueFits(primType, receiver))
+              throw CSError(targetId + " needs a " + primType + " as its first argument — got a " + (isInstance(receiver) ? receiver.__cls : typeName(receiver)), node.line);
+            return invokeShorthand(entry, receiver, argVals.slice(1), ctx, node.line);
+          }
+          /* Decision 5: the plain form is gated exactly like the
+             shorthand (checkClassGate) — it must not be a backdoor
+             around a pri / pro / itl class's declaration rule. */
+          var plainCls = classDef(ctx, entry.clsId);
+          if (plainCls) checkClassGate(plainCls, entry.clsId, entry.name, node.line);
+          if (!isInstance(receiver) || receiver.__cls !== entry.clsId)
+            throw CSError(targetId + " needs a " + entry.clsId + " instance as its first argument — got a " + (isInstance(receiver) ? receiver.__cls : typeName(receiver)), node.line);
+          return invoke(entry, argVals.slice(1), ctx, node.line, receiver);
+        }
+        if (node.all) return multiCall(entry, targetId, argVals, ctx, node.line);
+        return invoke(entry, argVals, ctx, node.line);
+      }
+      if (node.callee.t === "member") {
+        var target = evalExpr(node.callee.obj, env, ctx);
+        if (isInstance(target)) {
+          /* Shorthand method call on a class instance: card.label()
+             desugars to cards.Card.label(card) — one call, two
+             spellings, and Decision 5 gates both the same way
+             (checkClassGate): a pub class (the default) needs no
+             use mapp declaration, only the method's own mapp file;
+             a pri / pro / itl class also needs the declaration.
+             Either way the method's mapp file must be in the
+             library, and that file always states its class. */
+          var clsId = target.__cls, mName = node.callee.name;
+          var cls = classDef(ctx, clsId);
+          if (!cls) throw CSError("Cannot call ." + mName + " — the class file for " + clsId + " is not in the library", node.line);
+          checkClassGate(cls, clsId, mName, node.line);
+          var mEntry = ctx.registry[clsId + "." + mName];
+          if (!mEntry) {
+            if (cls.methods.indexOf(mName) >= 0)
+              throw CSError("Class " + clsId + " declares '" + mName + "' (use mapp " + mName + ") but no mapp file '" + clsId + "." + mName + "' is in the library — the declaration points at a mapp that does not exist", node.line);
+            throw CSError("No mapp file '" + clsId + "." + mName + "' is in the library — " + clsId + " is " + classAccess(cls) + ", so no 'use mapp " + mName + "' declaration is the blocker; the method's own mapp file (ns " + clsId.split(".").slice(0, -1).join(" ") + " " + clsId.split(".").slice(-1)[0] + ") must exist", node.line);
+          }
+          if (node.all) throw CSError("all multi-call does not apply to class methods yet — call " + clsId + "." + mName + " once per instance", node.line);
+          var iargs = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
+          return invoke(mEntry, iargs, ctx, node.line, target);
+        }
+        /* §5b generalised shorthand switch: the registry lookup by
+           (receiver type, method name) is the whole rule —
+           txt.split(" ") finds sys.str.split here and returns the
+           library answer (["abc"] for an empty separator). There
+           is no built-in fall-through any more (§5e / Step 12): a
+           method with no library entry is an error naming its
+           replacement — sys.str.split for split, the append
+           syntax for add, the member read for len() — with the
+           CShort line (unknownMemberCall). */
+        var sEntry = primShorthandEntry(ctx, target, node.callee.name, node.line);
+        if (sEntry) {
+          if (node.all) throw CSError("all multi-call does not apply to methods yet — call " + sEntry.id + " once per value", node.line);
+          var sargs = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
+          return invokeShorthand(sEntry, target, sargs, ctx, node.line);
+        }
+        unknownMemberCall(target, node.callee.name, node.line, node.callee.obj.t === "ident" ? node.callee.obj.name : null);
+        throw CSError("That value has no method ." + node.callee.name, node.line); /* unreachable — unknownMemberCall always throws */
+      }
+      var callStr = parts ? parts.join(".") : "?";
+      var lastName = parts ? parts[parts.length - 1] : "?";
+      var elsewhere = parts ? unqualifiedCandidates(ctx.registry, lastName) : [];
+      if (elsewhere.length)
+        throw CSError("'" + callStr + "' is not a mapp in the library — '" + lastName + "' exists as " + elsewhere.join(" and ") + "; write the full name, like " + elsewhere[0] + "(...)", node.line,
+          { hint: "Call it by its full name: " + elsewhere[0] + "(...)", expected: "a mapp in the library", found: "'" + callStr + "'" });
+      var shortNames = [];
+      Object.keys(ctx.registry || {}).forEach(function (id) { var e2 = ctx.registry[id]; if (e2 && e2.kind !== "cls" && !e2.className) shortNames.push(e2.name); });
+      var callSug = closestName(lastName, shortNames);
+      throw CSError("'" + callStr + "' is not a mapp in the library, and not a member call" + (callSug ? ". Did you mean '" + callSug + "'?" : ""), node.line,
+        { hint: callSug ? "Did you mean '" + callSug + "'? Calls write the full name: ns." + callSug + "(...)" : null, expected: "a mapp in the library", found: "'" + callStr + "'" });
+    }
+
+    function bindArgs(entry, argVals, ctx, line) {
+      var bound = {}, positional = [], i, a;
+      for (i = 0; i < argVals.length; i++) {
+        a = argVals[i];
+        if (a.name) {
+          var found = entry.inPorts.some(function (p) { return p.name === a.name; });
+          if (!found) throw CSError(entry.id + " has no port named '" + a.name + "'", line);
+          if (Object.prototype.hasOwnProperty.call(bound, a.name)) throw CSError("Port '" + a.name + "' was given twice", line);
+          bound[a.name] = a.value;
+        } else positional.push(a.value);
+      }
+      var pi = 0;
+      for (i = 0; i < entry.inPorts.length && pi < positional.length; i++) {
+        var p = entry.inPorts[i];
+        if (!Object.prototype.hasOwnProperty.call(bound, p.name)) bound[p.name] = positional[pi++];
+      }
+      if (pi < positional.length) throw CSError("Too many values for " + entry.id + " — it takes " + entry.inPorts.length + " input" + (entry.inPorts.length === 1 ? "" : "s") + " (" + entry.inPorts.map(function (p) { return p.type + " " + p.name; }).join(", ") + ")" + (entry.overloads && entry.overloads.length > 1 ? ". Its overloads: " + entry.overloads.map(overloadSig).join(" and ") : ""), line,
+        { hint: "Match the call to one of the overloads: " + (entry.overloads && entry.overloads.length > 1 ? entry.overloads.map(overloadSig).join(" and ") : overloadSig(entry)) + " — or name the arguments to pick ports explicitly.", expected: entry.inPorts.length + " value" + (entry.inPorts.length === 1 ? "" : "s") + " for " + entry.id, found: "more values than that" });
+      for (i = 0; i < entry.inPorts.length; i++) {
+        p = entry.inPorts[i];
+        if (!Object.prototype.hasOwnProperty.call(bound, p.name)) {
+          if (p.def) bound[p.name] = evalExpr(p.def, {}, ctx);
+          else if (p.opt) bound[p.name] = null;
+          else throw CSError("No value for port '" + p.name + "' of " + entry.id, line);
+        }
+      }
+      return bound;
+    }
+
+    function multiCall(entry, targetId, argVals, ctx, line) {
+      var fanIdx = -1, i;
+      for (i = 0; i < argVals.length; i++) {
+        var a = argVals[i];
+        if (!Array.isArray(a.value)) continue;
+        var port = null;
+        if (a.name) port = entry.inPorts.filter(function (p) { return p.name === a.name; })[0] || null;
+        else {
+          var posSeen = -1;
+          for (var k = 0; k <= i; k++) if (!argVals[k].name) posSeen++;
+          port = entry.inPorts[posSeen] || null;
+        }
+        if (port && port.type.indexOf("lst") !== 0) { fanIdx = i; break; }
+      }
+      if (fanIdx < 0) throw CSError("all needs one argument to be a list feeding a single-value port of " + targetId, line);
+      var list = argVals[fanIdx].value;
+      var collected = {};
+      entry.outPorts.forEach(function (p) { collected[p.name] = []; });
+      for (i = 0; i < list.length; i++) {
+        var copy = argVals.map(function (a2, j) { return { name: a2.name, value: j === fanIdx ? list[i] : a2.value }; });
+        var one = invoke(entry, copy, ctx, line);
+        entry.outPorts.forEach(function (p) { collected[p.name].push(one[p.name]); });
+      }
+      return collected;
+    }
+
+    /* ---------------- overload selection (Decision 4) ----------------
+       All overloads of a mapp live in its one file. A call matches
+       an overload when its named arguments are all ports of it, its
+       positional count fits, every required port is covered, and
+       each given value's type fits its port. Exact type fits score
+       above any-ish fits; a tie between two overloads is an
+       ambiguity error, and no fit is an error listing the
+       overloads that exist. */
+    function portTypeScore(type, value) {
+      var base = String(type || "any").split(" ")[0];
+      if (base === "any" || base === "obj" || base === "var" || base === "dyn" || base === "non") return 0;
+      if (base === "lst") return Array.isArray(value) ? 2 : -1;
+      if (base === "row") return (value && typeof value === "object" && !Array.isArray(value) && !isInstance(value)) ? 2 : -1;
+      if (base === "str" || base === "chr") return typeof value === "string" ? 2 : -1;
+      if (base === "bln") return typeof value === "boolean" ? 2 : -1;
+      if (base === "int" || base === "lng" || base === "sht" || base === "byt") return (typeof value === "number" && Math.floor(value) === value) ? 2 : -1;
+      if (base === "num" || base === "dbl" || base === "flt" || base === "dec" || base === "uin" || base === "ulg" || base === "ush" || base === "sbt") return typeof value === "number" ? 2 : -1;
+      if (base.indexOf(".") > 0) return (isInstance(value) && value.__cls === type) ? 2 : -1;
+      return 0;
+    }
+    function overloadSig(e) {
+      return "(" + e.inPorts.map(function (p) { return p.type + " " + p.name; }).join(", ") + ")";
+    }
+    function overloadScore(e, argVals) {
+      var covered = {}, score = 0, i, p;
+      var named = {}, posArgs = [];
+      argVals.forEach(function (a) { if (a.name) named[a.name] = a; else posArgs.push(a); });
+      for (var n in named) {
+        if (!Object.prototype.hasOwnProperty.call(named, n)) continue;
+        p = e.inPorts.filter(function (x) { return x.name === n; })[0];
+        if (!p) return -1;
+        var s0 = portTypeScore(p.type, named[n].value);
+        if (s0 < 0) return -1;
+        covered[p.name] = true; score += s0;
+      }
+      var openPorts = e.inPorts.filter(function (x) { return !covered[x.name]; });
+      if (posArgs.length > openPorts.length) return -1;
+      for (i = 0; i < posArgs.length; i++) {
+        p = openPorts[i];
+        var s1 = portTypeScore(p.type, posArgs[i].value);
+        if (s1 < 0) return -1;
+        covered[p.name] = true; score += s1;
+      }
+      for (i = 0; i < e.inPorts.length; i++) {
+        p = e.inPorts[i];
+        if (!covered[p.name] && !p.def && !p.opt) return -1;
+      }
+      return score;
+    }
+    function selectOverload(overloads, argVals, line, id) {
+      var best = null, bestScore = -1, tied = false;
+      overloads.forEach(function (e) {
+        var s = overloadScore(e, argVals);
+        if (s < 0) return;
+        if (s > bestScore) { best = e; bestScore = s; tied = false; }
+        else if (s === bestScore) tied = true;
+      });
+      if (!best) throw CSError("No overload of " + id + " fits this call — it has overloads: " + overloads.map(overloadSig).join(" and "), line);
+      if (tied) throw CSError("This call to " + id + " is ambiguous — more than one overload fits equally well: " + overloads.map(overloadSig).join(" and ") + ". Name the arguments to pick one.", line);
+      return best;
+    }
+
+    /* ---------------- Decision 10: declared-type checking ----------------
+       The declared type is checked, not just documentation. A
+       static pass over the body (run once per entry by invoke,
+       and again by the transpiler) tracks the type of every name
+       — ports and typed locals declare theirs; other locals take
+       the inferred type of what they are assigned — and an
+       assignment whose value's inferred type does not fit the
+       declared type of its target is a check-time error naming
+       the name, the declared type, and the value's type. The
+       inference is conservative: anything it cannot resolve is
+       "any", which fits everything, so only clear mismatches
+       (a str into a dbl, a num into a str port, …) are errors.
+       Numeric rule: an int-family value fits an int-family or
+       float-family declaration; a float-family value fits only
+       a float-family declaration. lst element types are checked
+       the same way, recursively. An `all` multi-call widens each
+       out port by one list level in its bundle, as everywhere
+       else. */
+    var CHECK_INT_TYPES = { int: 1, lng: 1, sht: 1, byt: 1, sbt: 1, ush: 1, uin: 1, ulg: 1 };
+    var CHECK_FLT_TYPES = { num: 1, dbl: 1, flt: 1, dec: 1 };
+    function checkTypeBase(t) {
+      var b = String(t || "any").split(" ")[0];
+      return { string: "str", bool: "bln", obj: "any", var: "any", dyn: "any", non: "any" }[b] || b;
+    }
+    function typesFit(declared, actual) {
+      if (!declared || !actual) return true;
+      var d = String(declared), a = String(actual);
+      if (a === "nul") return true;
+      var db = checkTypeBase(d), ab = checkTypeBase(a);
+      if (db === "any" || ab === "any") return true;
+      if (a === "bundle") return false;
+      if (d === a) return true;
+      if (db === "lst" || ab === "lst") {
+        if (db !== "lst" || ab !== "lst") return false;
+        var de = d.slice(4), ae = a.slice(4);
+        if (!de || !ae) return true;
+        return typesFit(de, ae);
+      }
+      if (CHECK_INT_TYPES[db] && CHECK_INT_TYPES[ab]) return true;
+      if (CHECK_FLT_TYPES[db] && (CHECK_INT_TYPES[ab] || CHECK_FLT_TYPES[ab])) return true;
+      if ((db === "str" && ab === "chr") || (db === "chr" && ab === "str")) return true;
+      return false;
+    }
+    function numCombineType(a, b) {
+      var ab = checkTypeBase(a), bb = checkTypeBase(b);
+      if (CHECK_FLT_TYPES[ab] || CHECK_FLT_TYPES[bb]) return "dbl";
+      if (CHECK_INT_TYPES[ab] && CHECK_INT_TYPES[bb]) return "int";
+      return "any";
+    }
+    function resolveCheckCall(node, T, entry, registry) {
+      var parts = flattenCallee(node.callee);
+      if (parts) {
+        if (parts.length >= 3) { var c3 = registry[parts.slice(-3).join(".")]; if (c3 && c3.kind !== "cls") return c3; }
+        if (parts.length >= 2) { var c2 = registry[parts.slice(-2).join(".")]; if (c2 && c2.kind !== "cls") return c2; }
+        if (parts.length === 1) { var uq = resolveUnqualified(registry, parts[0], entry ? entry.ns : null); if (uq.id) return registry[uq.id] || null; }
+        return null;
+      }
+      if (node.callee.t === "member") {
+        var rt = inferCheckType(node.callee.obj, T, entry, registry), mn = node.callee.name;
+        if (rt.indexOf(".") > 0 && rt.indexOf(" ") < 0) return registry[rt + "." + mn] || null;
+        if (rt === "str" || rt === "lst" || rt === "row") {
+          var ex = registry["sys." + rt + "." + mn];
+          if (ex && ex.kind !== "cls") return ex;
+          var found = null;
+          Object.keys(registry).forEach(function (id) { var e2 = registry[id]; if (!found && e2 && e2.kind !== "cls" && e2.className === rt && e2.name === mn) found = e2; });
+          return found;
+        }
+      }
+      return null;
+    }
+    function inferCheckType(e, T, entry, registry) {
+      if (!e || typeof e !== "object") return "any";
+      switch (e.t) {
+        case "str": return "str";
+        case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
+        case "bool": return "bln";
+        case "nul": return "nul";
+        case "list": {
+          if (!e.items.length) return "lst any";
+          var lt0 = "any";
+          for (var li = 0; li < e.items.length; li++) { var it = inferCheckType(e.items[li], T, entry, registry); if (it !== "any") { lt0 = it; break; } }
+          return "lst " + lt0;
+        }
+        case "rowlit": return "row";
+        case "new": return e.classId || "any";
+        case "ident": return T.types[e.name] || "any";
+        case "member": {
+          if (e.name === "len") return "int";
+          var ot = inferCheckType(e.obj, T, entry, registry);
+          if (ot === "str" && e.name === "parse") return "lst row";
+          if (e.obj.t === "ident" && T.bundles[e.obj.name]) {
+            var bp = null;
+            T.bundles[e.obj.name].forEach(function (p) { if (p.name === e.name) bp = p; });
+            return bp ? bp.type : "any";
+          }
+          if (ot.indexOf(".") > 0 && ot.indexOf(" ") < 0) {
+            var cls = registry[ot];
+            if (cls && cls.kind === "cls") {
+              var fld = null, gt = null;
+              cls.fields.forEach(function (x) { if (x.name === e.name) fld = x; });
+              if (fld) return fld.type;
+              cls.gets.forEach(function (x) { if (x.name === e.name) gt = x; });
+              if (gt) {
+                var gtT = { types: {}, bundles: {} };
+                cls.fields.forEach(function (x) { gtT.types[x.name] = x.type; });
+                gtT.types.ths = ot;
+                return inferCheckType(gt.expr, gtT, entry, registry);
+              }
+            }
+          }
+          return "any";
+        }
+        case "index": {
+          var it2 = inferCheckType(e.obj, T, entry, registry);
+          if (it2 === "str") return "str";
+          if (it2.indexOf("lst ") === 0) return it2.slice(4);
+          return "any";
+        }
+        case "cast": return e.target === "lst" ? "lst any" : (e.target || "any");
+        case "call": {
+          var ce = resolveCheckCall(e, T, entry, registry);
+          if (!ce) return "any";
+          if (ce.outPorts.length === 1) return e.all ? "lst " + ce.outPorts[0].type : ce.outPorts[0].type;
+          if (ce.outPorts.length > 1) return "bundle";
+          return "any";
+        }
+        case "listpop": {
+          var pt = inferCheckType(e.obj, T, entry, registry);
+          return pt.indexOf("lst ") === 0 ? pt.slice(4) : "any";
+        }
+        case "wth": return inferCheckType(e.obj, T, entry, registry);
+        case "not": return "bln";
+        case "neg": return inferCheckType(e.e, T, entry, registry);
+        case "postinc": return "num";
+        case "where": return inferCheckType(e.obj, T, entry, registry);
+        case "bin": {
+          if (["eq", "neq", "lt", "gt", "lte", "gte", "and", "or"].indexOf(e.op) >= 0) return "bln";
+          if (e.op === "nco") { var nl = inferCheckType(e.l, T, entry, registry); return nl === "nul" ? inferCheckType(e.r, T, entry, registry) : nl; }
+          if (e.op === "ad") {
+            var al = inferCheckType(e.l, T, entry, registry), ar = inferCheckType(e.r, T, entry, registry);
+            if (al === "str" || ar === "str") return "str";
+            return numCombineType(al, ar);
+          }
+          if (["sb", "mu", "dv", "mod"].indexOf(e.op) >= 0) return numCombineType(inferCheckType(e.l, T, entry, registry), inferCheckType(e.r, T, entry, registry));
+          if (e.op === "as") return inferCheckType(e.l, T, entry, registry);
+          if (e.op === "is") return "bln";
+          return "any";
+        }
+      }
+      return "any";
+    }
+    function checkDeclaredTypes(entry, registry) {
+      if (!entry || entry.kind === "cls" || entry.kind === "parm" || !registry) return;
+      var T = { types: {}, bundles: {}, declared: {} };
+      entry.inPorts.forEach(function (p) { T.types[p.name] = p.type; T.declared[p.name] = p.type; });
+      entry.outPorts.forEach(function (p) { T.types[p.name] = p.type; T.declared[p.name] = p.type; });
+      if (entry.className) { var prt = primReceiverType(entry, { registry: registry }); T.types.ths = prt || entry.clsId || "any"; }
+      function fail(stmt, name, declared, actual) {
+        throw CSError("Type mismatch — '" + name + "' is declared " + declared + ", but this value is " + actual + ". Expected: a " + declared + " value for '" + name + "'; found: a " + actual + " value.", stmt.line,
+          { stage: "check", token: name, fileId: entry.id, expected: declared + " for '" + name + "'", found: actual,
+            hint: "Change the value to a " + declared + ", cast it (`value as " + checkTypeBase(declared) + "`), or change the declared type of '" + name + "'." });
+      }
+      function walk(stmts) {
+        (stmts || []).forEach(function (st) {
+          if (!st) return;
+          if (st.t === "assign") {
+            var rt = inferCheckType(st.expr, T, entry, registry);
+            var decl = st.declType || T.declared[st.name] || null;
+            if (decl && !st.op && !typesFit(decl, rt)) fail(st, st.name, decl, rt);
+            if (st.declType) { T.declared[st.name] = st.declType; T.types[st.name] = st.declType; }
+            else if (!T.declared[st.name]) T.types[st.name] = rt;
+            if (rt === "bundle" && st.expr.t === "call") {
+              var ce = resolveCheckCall(st.expr, T, entry, registry);
+              if (ce) T.bundles[st.name] = st.expr.all
+                ? ce.outPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; })
+                : ce.outPorts;
+            }
+            return;
+          }
+          if (st.t === "feh") { var lt = inferCheckType(st.list, T, entry, registry); T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any"; walk(st.block); return; }
+          if (st.t === "for") { if (st.init) walk([st.init]); walk(st.block); if (st.step) walk([st.step]); return; }
+          if (st.t === "if") { st.arms.forEach(function (a) { walk(a.block); }); walk(st.elseBlock); return; }
+          if (st.t === "whl") { walk(st.block); return; }
+          if (st.t === "try") { walk(st.block); walk(st.catchBlock); walk(st.finBlock); return; }
+          if (st.t === "swi") { st.cases.forEach(function (c) { walk(c.block); }); walk(st.defBlock); return; }
+        });
+      }
+      walk(entry.body);
+    }
+
+    function invoke(entry, argVals, ctx, line, receiver) {
+      if (ctx.depth > 60) throw CSError("Calls nested too deep — a mapp is probably calling itself", line);
+      checkRunDeadline(ctx, line, entry.id);
+      if (entry.overloads && entry.overloads.length > 1) entry = selectOverload(entry.overloads, argVals, line, entry.id);
+      var bound = bindArgs(entry, argVals, ctx, line);
+      var env = {};
+      if (entry.className && receiver !== undefined && receiver !== null) {
+        /* A method body sees its instance two ways: as ths, and as
+           bare field names (the same spelling a get field uses).
+           Ports bound below win over same-named fields. */
+        env.ths = receiver;
+        /* Bare field names are bound for instance receivers only:
+           Object.keys on a primitive (Object.keys("abc") is
+           ["0","1","2"]) would bind junk names. A primitive
+           receiver is reached as ths itself. */
+        if (isInstance(receiver)) Object.keys(receiver).forEach(function (k) { if (k !== "__cls" && k !== "__v") env[k] = receiver[k]; });
+      }
+      Object.keys(bound).forEach(function (k) { env[k] = bound[k]; });
+      env.ask = ctx.ask; env.parm = ctx.parm; env["in"] = ctx.imports;
+      var sub = { registry: ctx.registry, ask: ctx.ask, parm: ctx.parm, imports: ctx.imports,
+                  depth: ctx.depth + 1, currentNs: entry.ns, trace: ctx.trace, topLevel: entry.kind === "pipp", lastValue: undefined,
+                  runDeadline: ctx.runDeadline, entryId: entry.id, warnings: ctx.warnings,
+                  /* For "did you mean…?" suggestions: the names this
+                     entry declares, including out ports env does not
+                     hold until they are assigned. */
+                  declaredNames: entry.inPorts.concat(entry.outPorts).map(function (pp) { return pp.name; }) };
+      /* Decision 10: the declared types are checked, not just
+         documentation — a value of the wrong type assigned to a
+         typed local or port is a check error, raised before the
+         body runs (once per entry; the transpiler runs the same
+         check). */
+      if (!entry._d10checked) { checkDeclaredTypes(entry, ctx.registry); entry._d10checked = true; }
+      var retVals = null;
+      try {
+        execBlock(entry.body, env, sub);
+      } catch (e) {
+        if (e instanceof RetSignal) {
+          /* Decision 11: a bare ret returns all declared outs, in
+             declared order, with their values so far — an out
+             that was never assigned is nul. */
+          retVals = entry.outPorts.map(function (p) { return Object.prototype.hasOwnProperty.call(env, p.name) ? env[p.name] : null; });
+        } else {
+          if (e && e.isCSError && !e.fileId) e.fileId = entry.id;
+          throw e;
+        }
+      }
+      if (retVals === null) {
+        /* Falling off the end is an implicit bare ret: the outs
+           as assigned so far (unassigned = nul). The one legacy
+           shape kept: a single-out body whose last expression
+           statement produced the value. */
+        retVals = entry.outPorts.map(function (p) {
+          if (Object.prototype.hasOwnProperty.call(env, p.name)) return env[p.name];
+          if (entry.outPorts.length === 1 && sub.lastValue !== undefined) return sub.lastValue;
+          return null;
+        });
+      }
+      var bundle = {};
+      entry.outPorts.forEach(function (p, i) { bundle[p.name] = retVals[i]; });
+      entry.outPorts.forEach(function (p) {
+        var v = bundle[p.name];
+        if (Array.isArray(v) && v.length > RUN_LIMITS.maxOutputRows)
+          throw CSError("Stopped in " + entry.id + " -- its output \"" + p.name + "\" has " + v.length + " rows, over the " + RUN_LIMITS.maxOutputRows + "-row output limit for one run (product plan p. 12). Nothing was saved from this step.", line);
+      });
+      return bundle;
+    }
+
+    function execBlock(stmts, env, ctx) {
+      for (var i = 0; i < stmts.length; i++) execStmt(stmts[i], env, ctx);
+    }
+
+    function execStmt(stmt, env, ctx) {
+      switch (stmt.t) {
+        case "assign": {
+          var isStep = ctx.topLevel && stmt.expr.t === "call";
+          var rec = null;
+          if (isStep) {
+            var parts = flattenCallee(stmt.expr.callee);
+            /* Decision 9: an unqualified step call is labelled
+               with the full name it resolved to (own namespace,
+               then the default), so run records and artifacts
+               name the file that actually ran. */
+            var stepTarget = parts ? parts.slice(-2).join(".") : "call";
+            if (parts && parts.length === 1) {
+              var uqStep = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
+              if (uqStep.id) stepTarget = uqStep.id;
+            }
+            rec = { step: stmt.name, target: stepTarget, status: "running", error: null, line: stmt.line };
+            ctx.trace.push(rec);
+          }
+          try {
+            var v = evalExpr(stmt.expr, env, ctx);
+            /* The += trap (sys-migration v2 §3.3/§5a.1): a bare
+               `list += value` used to fall into compoundApply's
+               string branch and silently turn the list into text
+               ("[a, b]z"). It is now an error naming the append
+               syntax — never a silent string. (Any compound op on
+               a list errors; ad gets the append guidance.) */
+            if (stmt.op && Array.isArray(env[stmt.name])) {
+              if (stmt.op === "ad")
+                throw CSError("'" + stmt.name + "' is a list — '" + stmt.name + " += …' does not append to it (it would turn the list into text). To add one item at the end write '" + stmt.name + " app …' or '" + stmt.name + "[] += …'; to add at the front write '" + stmt.name + " prp …'", stmt.line);
+              throw CSError("'" + stmt.name + "' is a list — compound assignment does not work on a list. Add with '" + stmt.name + " app …' / '" + stmt.name + " prp …', remove with '" + stmt.name + " pop' / '" + stmt.name + " pul'", stmt.line);
+            }
+            if (stmt.op) v = compoundApply(stmt.op, env[stmt.name], v, stmt.line);
+            env[stmt.name] = v;
+            if (rec) { rec.status = "done"; rec.outputs = v; }
+          } catch (e) {
+            if (rec) { rec.status = "failed"; rec.error = e; }
+            throw e;
+          }
+          return;
+        }
+        case "listop": {
+          /* Decision 6: items app x (end) / items prp x (front) —
+             the desktop spelling items[] += x parses to this same
+             node. In place; returns nothing. */
+          if (!Object.prototype.hasOwnProperty.call(env, stmt.name))
+            throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
+          var lst = env[stmt.name];
+          if (!Array.isArray(lst))
+            throw CSError("'" + stmt.name + " " + stmt.op + " …' needs '" + stmt.name + "' to be a list — it is a " + typeName(lst) + ". " + (stmt.op === "app" ? "app adds one item at the end of a list" : "prp adds one item at the front of a list"), stmt.line);
+          var lval = evalExpr(stmt.expr, env, ctx);
+          if (stmt.op === "app") lst.push(lval); else lst.unshift(lval);
+          return;
+        }
+        case "dynassign": {
+          /* Dynamic field assignment (sys-migration v2 §5a.3):
+             r[name] as val — set the field named by a string
+             expression on a row, in place; the field is created
+             if it does not exist and replaced if it does. Rows
+             only, and the name must be a string: both failures
+             are errors naming this CShort line. (List index
+             assignment never reaches here with a numeric index —
+             the parser refuses it — and a list target with any
+             other index errors here, naming the append syntax.) */
+          if (!Object.prototype.hasOwnProperty.call(env, stmt.name))
+            throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
+          var drow = env[stmt.name];
+          if (isInstance(drow))
+            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + drow.__cls + " instance, not a row. Class fields are fixed by the cls file; change one on a copy with '" + stmt.name + " wth field as …', or build a row with new d … b", stmt.line);
+          if (Array.isArray(drow))
+            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a list, and index assignment to a list is not a form. Add an item with '" + stmt.name + " app …' / '" + stmt.name + " prp …'; to set fields by name, the target must be a row (new d … b)", stmt.line);
+          if (!drow || typeof drow !== "object")
+            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + typeName(drow) + ", not a row. Build the row first, e.g. '" + stmt.name + " = new d b'", stmt.line);
+          var dname = evalExpr(stmt.idx, env, ctx);
+          if (typeof dname !== "string")
+            throw CSError("The field name in '" + stmt.name + "[…] as …' must be a string — got " + display(dname) + " (a " + typeName(dname) + "). The name says which field to set: '" + stmt.name + "[\"cost\"] as …' or a string variable holding the name", stmt.line);
+          drow[dname] = evalExpr(stmt.expr, env, ctx);
+          return;
+        }
+        case "expr": ctx.lastValue = evalExpr(stmt.expr, env, ctx); return;
+        case "ret": throw new RetSignal();
+        case "thr": throw CSError(display(evalExpr(stmt.expr, env, ctx)), stmt.line);
+        case "brk": throw new BrkSignal();
+        case "ctn": throw new CtnSignal();
+        case "if": {
+          for (var i = 0; i < stmt.arms.length; i++) {
+            if (truthy(evalExpr(stmt.arms[i].cond, env, ctx))) {
+              execBlock(stmt.arms[i].block, env, childCtx(ctx));
+              return;
+            }
+          }
+          if (stmt.elseBlock) execBlock(stmt.elseBlock, env, childCtx(ctx));
+          return;
+        }
+        case "feh": {
+          var list = evalExpr(stmt.list, env, ctx);
+          if (!Array.isArray(list)) throw CSError("feh loops over a list — got a " + typeName(list), stmt.line);
+          var had = Object.prototype.hasOwnProperty.call(env, stmt.varName), old = env[stmt.varName];
+          for (var k = 0; k < list.length; k++) {
+            if ((k & 255) === 0) checkRunDeadline(ctx, stmt.line, ctx.entryId);
+            env[stmt.varName] = list[k];
+            try { execBlock(stmt.block, env, childCtx(ctx)); }
+            catch (e) { if (e instanceof BrkSignal) break; if (e instanceof CtnSignal) continue; throw e; }
+          }
+          if (had) env[stmt.varName] = old; else delete env[stmt.varName];
+          return;
+        }
+        case "for": {
+          execStmt(stmt.init, env, ctx);
+          var guard = 0;
+          while (truthy(evalExpr(stmt.cond, env, ctx))) {
+            if (++guard > 200000) throw CSError("Loop ran 200,000 times — stopped it", stmt.line);
+            checkRunDeadline(ctx, stmt.line, ctx.entryId);
+            try { execBlock(stmt.block, env, childCtx(ctx)); }
+            catch (e) { if (e instanceof BrkSignal) break; if (e instanceof CtnSignal) { /* fall through to step */ } else throw e; }
+            execStmt(stmt.step, env, ctx);
+          }
+          return;
+        }
+        case "whl": {
+          var g2 = 0;
+          while (truthy(evalExpr(stmt.cond, env, ctx))) {
+            if (++g2 > 200000) throw CSError("Loop ran 200,000 times — stopped it", stmt.line);
+            checkRunDeadline(ctx, stmt.line, ctx.entryId);
+            try { execBlock(stmt.block, env, childCtx(ctx)); }
+            catch (e) { if (e instanceof BrkSignal) break; if (e instanceof CtnSignal) continue; throw e; }
+          }
+          return;
+        }
+        case "try": {
+          try { execBlock(stmt.block, env, childCtx(ctx)); }
+          catch (e) {
+            if (e instanceof RetSignal || e instanceof BrkSignal || e instanceof CtnSignal) throw e;
+            if (stmt.catchBlock) {
+              if (stmt.catchName) env[stmt.catchName] = e.message;
+              execBlock(stmt.catchBlock, env, childCtx(ctx));
+            } else throw e;
+          } finally {
+            if (stmt.finBlock) execBlock(stmt.finBlock, env, childCtx(ctx));
+          }
+          return;
+        }
+        case "swi": {
+          var sv = evalExpr(stmt.expr, env, ctx), matched = false;
+          for (var c = 0; c < stmt.cases.length; c++) {
+            if (compare("eq", sv, evalExpr(stmt.cases[c].value, env, ctx), stmt.line)) {
+              execBlock(stmt.cases[c].block, env, childCtx(ctx)); matched = true; break;
+            }
+          }
+          if (!matched && stmt.defBlock) execBlock(stmt.defBlock, env, childCtx(ctx));
+          return;
+        }
+      }
+      throw CSError("Internal: unknown statement", stmt.line);
+    }
+    function childCtx(ctx) {
+      var c = {};
+      Object.keys(ctx).forEach(function (k) { c[k] = ctx[k]; });
+      c.topLevel = false;
+      return c;
+    }
+    function compoundApply(op, cur, v, line) {
+      if (typeof cur === "string" || typeof v === "string") {
+        if (op === "ad") return display(cur) + display(v);
+        throw CSError("That compound assignment needs numbers", line);
+      }
+      if (typeof cur !== "number" || typeof v !== "number") throw CSError("Compound assignment needs numbers", line);
+      switch (op) {
+        case "ad": return cur + v;
+        case "sb": return cur - v;
+        case "mu": return cur * v;
+        case "dv": if (v === 0) throw CSError("Division by zero", line); return cur / v;
+        case "mod": return cur % v;
+      }
+      throw CSError("Internal: bad compound op", line);
+    }
+
+    /* ---------------- parm runner ---------------- */
+    function runParmSource(src, overrides, registry) {
+      var parm = parseFile(src);
+      if (parm.kind !== "parm") throw CSError("That file is not a parm", 1);
+      var values = {}, imports = {}, asks = {}, i;
+      for (i = 0; i < parm.imports.length; i++) {
+        var imp = parm.imports[i];
+        var content = overrides.imports && overrides.imports[imp.name] !== undefined ? overrides.imports[imp.name]
+          : (Object.prototype.hasOwnProperty.call(SAMPLE_FILES, imp.path) ? SAMPLE_FILES[imp.path] : undefined);
+        if (content === undefined)
+          throw CSError("Import \"" + imp.path + "\" isn't one of the built-in sample files — paste its contents into the import field to run this parm", imp.line);
+        if (typeof byteLength === "function" && byteLength(content) > RUN_LIMITS.maxCsvBytes)
+          throw CSError("Import \"" + imp.path + "\" is " + byteLength(content) + " bytes, over the " + RUN_LIMITS.maxCsvBytes + "-byte (5 MB) limit for one import -- split the file and run it in parts.", imp.line);
+        imports[imp.name] = content;
+      }
+      var baseEnv = function () { var e = {}; Object.keys(values).forEach(function (k) { e[k] = values[k]; }); e.ask = asks; e.parm = values; e["in"] = imports; return e; };
+      var ctx = { registry: registry, ask: asks, parm: values, imports: imports, depth: 0, currentNs: null, trace: [], topLevel: false, lastValue: undefined, runDeadline: Date.now() + RUN_LIMITS.maxRunMs, warnings: [] };
+      for (i = 0; i < parm.values.length; i++) {
+        values[parm.values[i].name] = evalExpr(parm.values[i].expr, baseEnv(), ctx);
+      }
+      for (i = 0; i < parm.asks.length; i++) {
+        var ak = parm.asks[i];
+        var av = overrides.asks ? overrides.asks[ak.name] : undefined;
+        if (av === undefined || av === null)
+          throw CSError("This run needs a value for \"" + ak.prompt + "\" — human inputs are collected at the start, in the form", ak.line);
+        asks[ak.name] = av; values[ak.name] = av;
+      }
+      var results = [];
+      for (i = 0; i < parm.runs.length; i++) {
+        var runLine = parm.runs[i];
+        var parts = flattenCallee(runLine.call.callee);
+        var target = parts ? parts.slice(-2).join(".") : "call";
+        /* Decision 9: a parm has no namespace of its own, so an
+           unqualified run line resolves in the default namespace
+           (resolveUnqualified with no caller namespace). */
+        if (parts && parts.length === 1) {
+          var uqRun = resolveUnqualified(registry, parts[0], null);
+          if (uqRun.id) target = uqRun.id;
+        }
+        var out;
+        try { out = evalExpr(runLine.call, baseEnv(), ctx); }
+        catch (e) { e.trace = ctx.trace; throw e; }
+        var entry = registry[target];
+        results.push({ target: target, outPorts: entry ? entry.outPorts : Object.keys(out).map(function (k) { return { name: k, type: "any" }; }), bundle: out });
+      }
+      return { results: results, trace: ctx.trace, savs: parm.savs, parmName: parm.name, warnings: ctx.warnings };
+    }
