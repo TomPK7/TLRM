@@ -32,6 +32,9 @@
           function dismissGuide() {
             card.hidden = true;
             storeGuide("dismissed");
+            /* The dismissed-explanations list (Docs) listens for
+               this, so the guide appears there when dismissed. */
+            try { document.dispatchEvent(new CustomEvent("tlrm:dismissed-changed")); } catch (e) { /* no listener yet */ }
           }
           function restoreGuide() {
             card.hidden = false;
@@ -39,6 +42,7 @@
             toggle.setAttribute("aria-expanded", "true");
             toggle.textContent = "Hide guide";
             storeGuide("shown");
+            try { document.dispatchEvent(new CustomEvent("tlrm:dismissed-changed")); } catch (e) { /* no listener yet */ }
             if (typeof switchView === "function") switchView("library");
             if (card.scrollIntoView) card.scrollIntoView({ block: "start" });
           }

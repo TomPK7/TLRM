@@ -2,17 +2,32 @@
 "use strict";
 /* ============================================================
    DECISION 8 — AUTOSTYLE
-   Per-name-type casing styles: namespace, mapp / pipp, class,
+   Per-name-type casing styles: namespace, mapp, pipp, class,
    variable / port / field, plus one for syntax generally. Each
    is off (as typed), lower, UPPER, camelCase, or PascalCase.
-   There is no file-name style — a file is named by the ns /
-   mapp / cls lines inside it, so styling the content styles
-   the name. Autostyle runs only on save (when the Apply select
-   is set to On save — doLibrarySave calls autostyleForSave) or
-   when the Apply autostyle button is pressed. It NEVER runs
-   while typing. Settings are a per-browser preference, stored
-   under app.autostyle.v1 like the first-run guide preference.
-   The transform is token-based: it re-reads each line with the
+   Mapps and pipps style separately (UI round, Dec 2026): a
+   saved combined "Mapps & pipps" value migrates to both until
+   the user changes one. Parm-file names keep following the
+   Mapps style, and a bare call in body text is styled as a
+   mapp — neither can be told apart from a pipp by the file
+   alone, so both stay on the Mapps style.
+   Syntax form (UI round, Dec 2026) is a second, separate
+   syntax control: "asis" (leave as is, the default), "alpha"
+   (letters only), or "symbol" (special characters). It converts
+   syntax tokens only — brackets, separators, and operators with
+   a clean counterpart in the other form — and never touches
+   names or string literals. A token with no clean counterpart
+   stays exactly as typed rather than guessed (see the maps
+   below). It composes with the syntax case style: the case
+   style applies first, then the form conversion. There is no
+   file-name style — a file is named by the ns / mapp / cls
+   lines inside it, so styling the content styles the name.
+   Autostyle runs only on save (when the Apply select is set to
+   On save — doLibrarySave calls autostyleForSave) or when the
+   Apply autostyle button is pressed. It NEVER runs while
+   typing. Settings are a per-browser preference, stored under
+   app.autostyle.v1 like the first-run guide preference. The
+   transform is token-based: it re-reads each line with the
    Layer 1 tokeniser, classifies every word (header names by
    their line, ports by position, dotted chains by shape, single
    words by the file's declared names), and rewrites only the
@@ -22,7 +37,8 @@
    ============================================================ */
 var AUTOSTYLE_KEY = "app.autostyle.v1";
 var AUTOSTYLE_STYLES = ["off", "lower", "upper", "camel", "pascal"];
-var autostyleSettings = { ns: "off", mapp: "off", cls: "off", variable: "off", syntax: "off", onSave: false };
+var AUTOSTYLE_SYNTAX_FORMS = ["asis", "alpha", "symbol"];
+var autostyleSettings = { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "asis", onSave: false };
 (function loadAutostyleSettings() {
   try {
     var raw = localStorage.getItem(AUTOSTYLE_KEY);
@@ -31,6 +47,13 @@ var autostyleSettings = { ns: "off", mapp: "off", cls: "off", variable: "off", s
     ["ns", "mapp", "cls", "variable", "syntax"].forEach(function (k) {
       if (AUTOSTYLE_STYLES.indexOf(s[k]) >= 0) autostyleSettings[k] = s[k];
     });
+    /* Split migration: a saved combined mapp / pipp value (the
+       old single "mapp" key) applies to both until the user
+       changes one — a saved "pipp" key, when present, wins for
+       pipps. The user's setting is never lost by the split. */
+    if (AUTOSTYLE_STYLES.indexOf(s.pipp) >= 0) autostyleSettings.pipp = s.pipp;
+    else if (AUTOSTYLE_STYLES.indexOf(s.mapp) >= 0) autostyleSettings.pipp = s.mapp;
+    if (AUTOSTYLE_SYNTAX_FORMS.indexOf(s.syntaxForm) >= 0) autostyleSettings.syntaxForm = s.syntaxForm;
     autostyleSettings.onSave = !!s.onSave;
   } catch (e) { /* unreadable preference: the defaults stand */ }
 })();
@@ -39,7 +62,7 @@ function saveAutostyleSettings() {
 }
 function autostyleActive() {
   var s = autostyleSettings;
-  return s.ns !== "off" || s.mapp !== "off" || s.cls !== "off" || s.variable !== "off" || s.syntax !== "off";
+  return s.ns !== "off" || s.mapp !== "off" || s.pipp !== "off" || s.cls !== "off" || s.variable !== "off" || s.syntax !== "off" || s.syntaxForm !== "asis";
 }
 /* The doLibrarySave hook: restyle committed content on save
    only when the user turned both a style and On save on. */
@@ -69,12 +92,13 @@ function asStyleWord(w, style) {
 }
 
 function applyAutostyleToSource(src, settings) {
-  var st = { ns: "off", mapp: "off", cls: "off", variable: "off", syntax: "off" };
+  var st = { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "asis" };
   settings = settings || autostyleSettings;
-  ["ns", "mapp", "cls", "variable", "syntax"].forEach(function (k) {
+  ["ns", "mapp", "pipp", "cls", "variable", "syntax"].forEach(function (k) {
     if (AUTOSTYLE_STYLES.indexOf(settings[k]) >= 0) st[k] = settings[k];
   });
-  if (st.ns === "off" && st.mapp === "off" && st.cls === "off" && st.variable === "off" && st.syntax === "off")
+  if (AUTOSTYLE_SYNTAX_FORMS.indexOf(settings.syntaxForm) >= 0) st.syntaxForm = settings.syntaxForm;
+  if (st.ns === "off" && st.mapp === "off" && st.pipp === "off" && st.cls === "off" && st.variable === "off" && st.syntax === "off" && st.syntaxForm === "asis")
     return String(src);
   var text = String(src);
   var parsed = null;
@@ -235,7 +259,7 @@ function applyAutostyleToSource(src, settings) {
       if (i === 0 || t.value === "dt") return "syntax";
       return (className && i === ctx.lastSegIdx) ? "cls" : "ns";
     }
-    if (role === "mappheader") return i === 0 ? "syntax" : (i === ctx.lastWordIdx ? "mapp" : null);
+    if (role === "mappheader") return i === 0 ? "syntax" : (i === ctx.lastWordIdx ? (ctx.headerKind === "pipp" ? "pipp" : "mapp") : null);
     if (role === "clsheader") return i === ctx.lastWordIdx ? "cls" : "syntax";
     if (role === "parmheader") return i === 0 ? "syntax" : (i === 1 ? "mapp" : null);
     if (role === "portline") return ctx.portStyles[i];
@@ -248,8 +272,9 @@ function applyAutostyleToSource(src, settings) {
   }
 
   function styleLine(raw, T, role) {
-    var ctx = { lastWordIdx: -1, lastSegIdx: -1, portStyles: null };
+    var ctx = { lastWordIdx: -1, lastSegIdx: -1, portStyles: null, headerKind: null };
     T.forEach(function (t, idx) { if (t.type === "word") { ctx.lastWordIdx = idx; if (t.value !== "dt") ctx.lastSegIdx = idx; } });
+    if (role === "mappheader") ctx.headerKind = T[0] ? T[0].value : null;
     if (role === "portline") ctx.portStyles = portLineStyles(T);
     var out = "", i = 0, ti = 0, n = raw.length;
     while (i < n) {
@@ -290,7 +315,7 @@ function applyAutostyleToSource(src, settings) {
   }
 
   var mode = "start";
-  return rawLines.map(function (raw, li) {
+  var styled = rawLines.map(function (raw, li) {
     var T = lineToks[li];
     if (!T || !T.length) return raw;
     var first = T[0].type === "word" ? T[0].value : null;
@@ -310,10 +335,157 @@ function applyAutostyleToSource(src, settings) {
     else mode = "body";
     return styleLine(raw, T, role);
   }).join("\n");
+  /* Syntax form runs after the case styling above, on the styled
+     text: case first, then form. */
+  if (st.syntaxForm !== "asis") return convertSyntaxForm(styled, st.syntaxForm, st.syntax);
+  return styled;
+}
+
+/* ---------------- Syntax form (alpha <-> symbol) ----------------
+   Token-for-token conversion between the two spellings of the
+   same syntax, applied only when the syntax-form setting asks
+   for it. Only tokens with a clean counterpart in the other
+   form are converted; everything else stays exactly as typed.
+   Deliberately NOT converted, because a blind token swap would
+   change the meaning or break the line:
+   - `as`: one word, three jobs (statement assignment, cast
+     `x as type`, row-field separator `name as value`). Its
+     symbol side splits the jobs (`=` vs `(type) x`), so there
+     is no single token to swap to. `=` DOES convert to `as` in
+     the symbol-to-alpha direction: every place `=` can appear
+     (assignment, port default, wth change, row field, typed
+     local) also accepts `as`.
+   - `(type) x` cast prefixes and `x as type` casts: a cast is a
+     structural rewrite, not a token swap.
+   - `ada`/`sba`/… compound assignment vs `+=`/`-=`/…: the
+     symbol `+=` after `[]` is the append statement
+     (`items[] += x`), not a compound assignment, so swapping
+     `+=` to `ada` there would break a valid line.
+   - `app` vs `items[] += x`, `at` vs `[ ]`: structural rewrites
+     (brackets added / removed, and `at` has no closing bracket
+     to bound its index), not token swaps.
+   - `dec`: the decimal type as well as the postfix decrement —
+     `dec` stays `dec` in the alpha-to-symbol direction, while
+     `--` still converts to `dec` (it is only ever the postfix).
+   - `and` / `or` / `nco`: their symbol spellings (`&&`, `||`,
+     `??`) are not accepted by the Layer 1 tokeniser at all — a
+     file containing them does not tokenise — so converting to
+     them would produce a file that no longer parses. This is a
+     pre-existing gap (the quick reference lists the symbol
+     spellings), flagged, not fixed here: fixing it would be a
+     language change, out of scope for the UI round. `not` /
+     `!` DOES convert: `!` tokenises and parses.
+   - `qu … qu` vs `" … "`, `cmt` vs `#`: string delimiters and
+     comments are copied through untouched, like the case pass.
+   - `?.`, `..`, `is`, `wth`, `where`, `prp` / `pop` / `pul`,
+     and all keywords: no counterpart in the other form.
+   Spacing is preserved, with two exceptions: a converted word
+   never merges with a neighbouring word character (`txt[0]`
+   becomes `txt u 0 n`, never `txtu 0 n` — a space is added
+   just where the merge would happen), and a converted member
+   dot reads without spaces (`txt dt len` becomes `txt.len`). */
+var SYNTAX_ALPHA_TO_SYMBOL = {
+  q: "(", p: ")", u: "[", n: "]", d: "{", b: "}",
+  cm: ",", dt: ".", to: ":",
+  eq: "==", neq: "!=", lt: "<", gt: ">", lte: "<=", gte: ">=",
+  ad: "+", sb: "-", mu: "*", dv: "/", mod: "%",
+  not: "!", inc: "++",
+  tru: "true", fal: "false", nul: "null"
+};
+var SYNTAX_SYMBOL_TO_ALPHA = {
+  "(": "q", ")": "p", "[": "u", "]": "n", "{": "d", "}": "b",
+  ",": "cm", ".": "dt", ":": "to",
+  "==": "eq", "!=": "neq", "<": "lt", ">": "gt", "<=": "lte", ">=": "gte",
+  "+": "ad", "-": "sb", "*": "mu", "/": "dv", "%": "mod",
+  "!": "not", "++": "inc", "--": "dec",
+  "=": "as",
+  "true": "tru", "false": "fal", "null": "nul"
+};
+function convertSyntaxFormLine(raw, T, mode, syntaxStyle) {
+  var map = mode === "alpha" ? SYNTAX_SYMBOL_TO_ALPHA : SYNTAX_ALPHA_TO_SYMBOL;
+  var out = "", i = 0, ti = 0, n = raw.length;
+  while (i < n) {
+    var c = raw[i];
+    if (c === " " || c === "\t" || c === "\r") { out += c; i++; continue; }
+    if (c === "#") { out += raw.slice(i); break; }
+    if (c === "\"") {
+      var j = i + 1;
+      while (j < n) { if (raw[j] === "\\") { j += 2; continue; } if (raw[j] === "\"") { j++; break; } j++; }
+      out += raw.slice(i, j); i = j; ti++; continue;
+    }
+    if (/[0-9]/.test(c)) {
+      var j2 = i;
+      while (j2 < n && /[0-9_]/.test(raw[j2])) j2++;
+      if (raw[j2] === "." && /[0-9]/.test(raw[j2 + 1] || "")) { j2++; while (j2 < n && /[0-9]/.test(raw[j2])) j2++; }
+      out += raw.slice(i, j2); i = j2; ti++; continue;
+    }
+    if (/[A-Za-z_]/.test(c)) {
+      var j3 = i;
+      while (j3 < n && /[A-Za-z0-9_]/.test(raw[j3])) j3++;
+      var word = raw.slice(i, j3);
+      var tok = T[ti];
+      if (tok && tok.type === "str" && word.toLowerCase() === "qu") {
+        var rest = raw.slice(j3);
+        var m = rest.match(/^([\s\S]*?)\bqu\b/i);
+        var seg = m ? raw.slice(i, j3 + m[0].length) : raw.slice(i);
+        out += seg; i += seg.length; ti++; continue;
+      }
+      if (tok && tok.type === "word") {
+        var target = map[tok.value];
+        if (target !== undefined) {
+          /* An alpha target takes the syntax case style (case
+             first, then form); a symbol target has no case. */
+          var rep = /^[A-Za-z]/.test(target) ? asStyleWord(target, syntaxStyle) : target;
+          if (rep === ".") {
+            /* Member dot reads without spaces (`txt.len`): drop
+               one space on either side when the neighbour is a
+               word character, so `txt dt len` becomes `txt.len`. */
+            if (out.length >= 2 && out[out.length - 1] === " " && /[A-Za-z0-9_]/.test(out[out.length - 2])) out = out.slice(0, -1);
+            out += ".";
+            if (j3 < n && raw[j3] === " " && j3 + 1 < n && /[A-Za-z0-9_]/.test(raw[j3 + 1])) j3++;
+          } else {
+            /* A word replacement must not merge with a
+               neighbouring word character: `txt[0]` becomes
+               `txt u 0 n`, never `txtu 0 n` — a space is added
+               only where the merge would happen. */
+            if (/^[A-Za-z]/.test(rep) && out.length && /[A-Za-z0-9_]/.test(out[out.length - 1])) out += " ";
+            out += rep;
+            if (/^[A-Za-z]/.test(rep) && j3 < n && /[A-Za-z0-9_]/.test(raw[j3])) out += " ";
+          }
+        } else out += word;
+      } else out += word;
+      i = j3; ti++; continue;
+    }
+    var tk2 = T[ti];
+    if (tk2 && tk2.type === "sym") {
+      var target2 = map[tk2.value];
+      var rawTok = raw.substr(i, tk2.value.length);
+      if (target2 === undefined) { out += rawTok; i += tk2.value.length; ti++; continue; }
+      if (/^[A-Za-z]/.test(target2)) {
+        var rep2 = asStyleWord(target2, syntaxStyle);
+        if (out.length && /[A-Za-z0-9_]/.test(out[out.length - 1])) out += " ";
+        out += rep2;
+        i += tk2.value.length; ti++;
+        if (i < n && /[A-Za-z0-9_]/.test(raw[i])) out += " ";
+        continue;
+      }
+      out += target2; i += tk2.value.length; ti++; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+function convertSyntaxForm(src, mode, syntaxStyle) {
+  return String(src).split("\n").map(function (raw) {
+    var T = null;
+    try { T = tokenizeLine(raw, 0); } catch (e) { return raw; }
+    if (!T || !T.length) return raw;
+    return convertSyntaxFormLine(raw, T, mode, syntaxStyle);
+  }).join("\n");
 }
 
 (function wireAutostyle() {
-  var map = { asNs: "ns", asMapp: "mapp", asCls: "cls", asVar: "variable", asSyntax: "syntax" };
+  var map = { asNs: "ns", asMapp: "mapp", asPipp: "pipp", asCls: "cls", asVar: "variable", asSyntax: "syntax" };
   Object.keys(map).forEach(function (id) {
     var sel = document.getElementById(id);
     if (!sel) return;
@@ -323,6 +495,14 @@ function applyAutostyleToSource(src, settings) {
       saveAutostyleSettings();
     });
   });
+  var form = document.getElementById("asSyntaxForm");
+  if (form) {
+    form.value = autostyleSettings.syntaxForm;
+    form.addEventListener("change", function () {
+      autostyleSettings.syntaxForm = form.value;
+      saveAutostyleSettings();
+    });
+  }
   var when = document.getElementById("asWhen");
   if (when) {
     when.value = autostyleSettings.onSave ? "save" : "manual";
@@ -341,7 +521,7 @@ function applyAutostyleToSource(src, settings) {
       return;
     }
     if (!autostyleActive()) {
-      if (note) note.textContent = "Every style above is set to As typed, so there is nothing to apply — pick a style for at least one kind of name, or for syntax, first.";
+      if (note) note.textContent = "Every style in Settings is set to As typed (and syntax form to Leave as is), so there is nothing to apply — pick a style in the Settings tab first.";
       return;
     }
     var before = ed.value;

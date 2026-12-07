@@ -1352,6 +1352,69 @@
       }
     },
     {
+      name: "Autostyle: mapp and pipp names style separately — a mapp takes the Mapps style, a pipp takes the Pipps style",
+      expected: "with Mapps PascalCase and Pipps lower, a mapp header becomes MyMapp while a pipp header becomes my_pipp; each styled file still parses under its own id",
+      run: function (reg) {
+        var settings = { ns: "off", mapp: "pascal", pipp: "lower", cls: "off", variable: "off", syntax: "off" };
+        var mappSrc = "ns demo\nmapp my_mapp\n  in str txt\n  out str r\n  r = txt\n  ret\n";
+        var pippSrc = "ns demo\npipp MY_PIPP\n  in str txt\n  out int n\n  n = txt.len\n  ret\n";
+        var mStyled = applyAutostyleToSource(mappSrc, settings);
+        var pStyled = applyAutostyleToSource(pippSrc, settings);
+        var fails = [];
+        if (mStyled.indexOf("\nmapp MyMapp\n") < 0) fails.push("mapp header: " + JSON.stringify(mStyled));
+        if (pStyled.indexOf("\npipp my_pipp\n") < 0) fails.push("pipp header: " + JSON.stringify(pStyled));
+        var mf = null, pf = null;
+        try { mf = parseFile(mStyled); } catch (e) { fails.push("styled mapp does not parse: " + e.message); }
+        try { pf = parseFile(pStyled); } catch (e) { fails.push("styled pipp does not parse: " + e.message); }
+        if (mf && mf.id !== "demo.MyMapp") fails.push("mapp id: " + mf.id);
+        if (pf && pf.id !== "demo.my_pipp") fails.push("pipp id: " + pf.id);
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "mapp my_mapp → MyMapp (PascalCase) · pipp MY_PIPP → my_pipp (lower) · both still parse" };
+      }
+    },
+    {
+      name: "Autostyle syntax form: alpha → symbol converts brackets, separators, and operators, and the result still parses",
+      expected: "with syntax form symbol, dt becomes . (txt.len, no spaces), gt becomes >, not becomes !, eq becomes ==, while as, and, at, and the string \"a == b\" stay exactly as typed; the converted source parses as demo.form_probe",
+      run: function (reg) {
+        var src = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt dt len gt 0 and not txt at 0 eq \"a == b\"\n  ret\n";
+        var styled = applyAutostyleToSource(src, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "symbol" });
+        var want = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt.len > 0 and ! txt at 0 == \"a == b\"\n  ret\n";
+        var fails = [];
+        if (styled !== want) fails.push("styled source: " + JSON.stringify(styled));
+        var f = null;
+        try { f = parseFile(styled); } catch (e) { fails.push("converted source does not parse: " + e.message); }
+        if (f && f.id !== "demo.form_probe") fails.push("converted id: " + (f && f.id));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "alpha → symbol: txt.len > 0 and ! txt at 0 == \"a == b\" · as, and, at, and the string untouched · parses as demo.form_probe" };
+      }
+    },
+    {
+      name: "Autostyle syntax form: symbol → alpha converts the same tokens back, and the result still parses",
+      expected: "with syntax form alpha, = becomes as, . becomes dt, > becomes gt, ! becomes not, [0] becomes u 0 n (spaced, never merged), and == becomes eq, while the string \"a == b\" stays exactly as typed; the converted source parses as demo.form_probe",
+      run: function (reg) {
+        var src = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r = txt.len > 0 and !txt[0] eq \"a == b\"\n  ret\n";
+        var styled = applyAutostyleToSource(src, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "alpha" });
+        var want = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt dt len gt 0 and not txt u 0 n eq \"a == b\"\n  ret\n";
+        var fails = [];
+        if (styled !== want) fails.push("styled source: " + JSON.stringify(styled));
+        var f = null;
+        try { f = parseFile(styled); } catch (e) { fails.push("converted source does not parse: " + e.message); }
+        if (f && f.id !== "demo.form_probe") fails.push("converted id: " + (f && f.id));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "symbol → alpha: r as txt dt len gt 0 and not txt u 0 n eq \"a == b\" · string untouched · parses as demo.form_probe" };
+      }
+    },
+    {
+      name: "Autostyle syntax form: leave-as-is is the default and changes nothing",
+      expected: "with syntax form asis (and every case style off) the source comes back byte-for-byte, and a settings object with no syntaxForm key at all behaves the same way",
+      run: function (reg) {
+        var src = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r = txt.len > 0 && txt[0] == \"a == b\"\n  ret\n";
+        var fails = [];
+        var asis = applyAutostyleToSource(src, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "asis" });
+        if (asis !== src) fails.push("asis changed the source: " + JSON.stringify(asis));
+        var legacy = applyAutostyleToSource(src, { ns: "off", mapp: "off", cls: "off", variable: "off", syntax: "off" });
+        if (legacy !== src) fails.push("settings without syntaxForm changed the source: " + JSON.stringify(legacy));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "asis and legacy settings both return the source unchanged" };
+      }
+    },
+    {
       name: "Decision 9: a file with no ns line is created in the default namespace 'user' — mapp, pipp, and cls — and explicit namespaces are unchanged",
       expected: "parseFile gives user.count_words, user.tally, and user.Card with nsImplicit set; an explicit ns demo file keeps demo.* with nsImplicit unset; displayNameFor shows the short name + user badge info for user.* and the full name for anything else",
       run: function (reg) {

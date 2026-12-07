@@ -398,9 +398,17 @@
       /* Collapsible explanation headers (collapsed by default). */
       .expl { margin: 0 0 10px; }
       .expl-toggle { width: auto; }
+      .expl-dismiss { margin-left: 6px; }
       .expl-body[hidden] { display: none; }
       .expl-body { margin-top: 8px; }
       .expl-body p { margin: 0; }
+      /* Dismissed explanations, as listed in Docs. */
+      .dismissed-item { border-top: 1px solid var(--line); padding: 12px 0; }
+      .dismissed-item:first-child { border-top: none; padding-top: 0; }
+      .dismissed-item h3 { margin: 0 0 6px; font-size: 13.5px; }
+      .dismissed-item .dismissed-body { font-size: 13.5px; margin-bottom: 8px; }
+      .dismissed-item .dismissed-body p { margin: 0 0 8px; }
+      .dismissed-item .dismissed-body ol { margin: 0 0 8px; padding-left: 20px; }
 
       /* UI cleanup: workspace & storage collapsible, Workbench section toggles */
       .ws-cache-bar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin: 0 0 10px; line-height: 1.4; min-height: 2.8em; box-sizing: border-box; }

@@ -47,7 +47,9 @@ js/                   Plain classic scripts, loaded in numbered order.
                           archive per workspace, manifest at the root).
   07-library-refinement.js    Library subtabs + library export/import.
   08-branding-views.js        Branding fill + view navigation.
-  09-autostyle.js         Decision 8 — per-name-type casing styles.
+  09-autostyle.js         Decision 8 — per-name-type casing styles,
+                          with Mapps / Pipps split and the syntax
+                          form (alpha / symbol / leave as is).
   10-golden-tests.js      Golden tests (the frozen spec examples, run
                           against the same functions Run uses).
   11-executed-transpiler-tests.js  Executed transpiler tests.
@@ -58,6 +60,15 @@ js/                   Plain classic scripts, loaded in numbered order.
                           shares; no public sharing).
   15-large-csv-import.js  Large CSV import card.
   16-expl-toggles.js     Collapsible explanation headers.
+  17-dismissed-explanations.js  Dismissed explanations (Docs):
+                          persistent dismissal under
+                          app.dismissedExplanations.v1, with
+                          Restore back to the original place.
+docs/                 Specs and decisions: the frozen v0.5 spec PDFs
+                      (Mapps, CShort syntax, full product plan) with
+                      their readable HTML sources, plus the
+                      spec-amendments record (Decisions 1–7). See
+                      docs/README.md.
 ```
 
 Script load order matters: the files are plain classic scripts that share
@@ -73,8 +84,17 @@ or load them with `defer`/`async`/`type="module"`.
 - **Workbench**: edit a file, run it with a form, see the step trace and
   the artifacts it produces, and transpile it to C#, Python, Java, or JS.
 - **Artifacts**: everything a run produced, and the manifest behind it.
+- **Docs**: the CShort quick reference, plus any explanations you
+  dismissed elsewhere in the app — readable there, and restorable to
+  where they were.
+- **Settings**: Autostyle — per-name-type casing (Mapps and Pipps style
+  separately), the syntax form (letters only / special characters /
+  leave as is), and when it applies.
 - **Tests**: golden tests and executed transpiler tests run in the app,
   against the same code the Run button uses.
+- **docs/**: the specs and decisions behind the app — the frozen v0.5
+  spec PDFs with their readable sources, plus the spec-amendments
+  record (Decisions 1–7). See `docs/README.md`.
 
 Data stays in the browser (local storage keys such as
 `app.workspace.autosave.v1`, `app.library.v1`, `app.workspaces.v1`,
@@ -84,7 +104,7 @@ anywhere by the app itself.
 
 ## Status
 
-Current build state: golden tests 57/57, executed transpiler tests 28/28
+Current build state: golden tests 61/61, executed transpiler tests 28/28
 (JS). Language decisions 1–11 are in force, including the `sys` base
 namespace, the `cls` class model, access modifiers, list operations,
 casting, case rules, type-first declarations, and bare `ret`.

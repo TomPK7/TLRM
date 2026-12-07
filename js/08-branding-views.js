@@ -10,8 +10,11 @@
         if (BRAND[key]) el.textContent = BRAND[key];
       });
     }
-    /* View navigation: Library (default) / Workbench / Artifacts.
-       One view at a time; the crumb bar keeps the current file visible. */
+    /* View navigation: Library (default) / Workbench / Artifacts /
+       Docs / Settings. One view at a time; the crumb bar keeps the
+       current file visible. switchView is generic over the tab
+       buttons' data-view values, so a new view needs only a button
+       and a #view-<name> panel. */
     var currentView = "library";
     function switchView(name) {
       currentView = name;
