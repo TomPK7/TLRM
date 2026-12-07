@@ -1,0 +1,897 @@
+S P E C I F I C AT I O N • V 0 . 5 • D R A F T F O R D I S C U S S I O N
+
+
+
+Mapps:
+A workbench for
+chainable functions
+A personal system where individual functions - called mapps - hang like tools on a wall,
+materials sit in a workbench, and you work inputs through reusable wiring - called pipps
+- into outputs. In v0.5 passing values into a call gets its own small syntax: the source is
+read off the value itself, and values pass by name or by order.
+
+
+    The model in one sentence: A mapp is a pure, multi-input / multi-output, batchable function saved
+    as its own text file. A pipp is a reusable pipeline, also a text file. A workbench is a container - and a
+    tabbed editor - holding parms and artifacts.
+
+
+
+What this spec covers
+
+    The mapp contract: ports, purity, dependencies, and multi-call behaviour
+    The bench: immutable artifacts, replaced only by their maker
+    Connections: pipelines by default, with filter, branch, and fan-out / fan-in
+
+    Input binding: a mapp declares ports only; the caller states each value's source in the value itself -
+     ask. , parm. , in. , a step name, or a literal
+
+    Failure: one-line summary first, drill-down on demand, transpiled export for going deeper
+
+    Terms: workbench, mapp, pipp, parm, namespaces, manifest
+    Named steps and owner-only artifact replacement
+
+    The calling rule: pipps call pipps and mapps; mapps never call pipps
+    Getting started: a starter set in the library, and Run Now on every entry
+
+    Artifacts as files: temporary on the bench, saved to keep
+
+    The workbench UI, viewed from the output end - library left, artifacts right
+    A worked example (the card generator) and a smallest useful first build (MVP)
+
+
+What it deliberately does not settle yet
+Performance and memory: keeping artifacts is the right default; optimising that away is deferred (Section
+10), on purpose.
+
+
+Prepared for Tom • 25 November 2026 • Revised to v0.5, 25 November 2026
+Based on the design conversation of 24-25 November 2026 and Tom's reviews of v0.1, v0.2, v0.3, and v0.4
+Status: agreed model, UI open to improvement
+
+Mapps Spec v0.5                                                                                                 1
+What's new in v0.5 - and what things are called now
+
+v0.4 organised the library with namespaces, renamed parameter files parms, and added transpiled export
+for debugging. v0.5 settles how values actually get into a call - the last piece of the model that was still
+described loosely. Input sources move out of the mapp entirely: a mapp declares ports and nothing
+else, and the caller states where each value comes from, in the value itself, with a short cshort-style
+prefix. Calls can be written by name or by order - and wherever the system writes a call for you, it always
+uses names.
+
+
+  Term (v0.5)             What it is                                    Replaces / clarifies
+
+  Library                 Your shared collection of mapps and           Two sections: mapps and pipps, each
+                          pipps. Independent of any one                 grouped by namespace.
+                          workbench. It references the central
+                          files and manages metadata about them
+                          - it does not hold copies.
+
+  Workbench               A container for a project: its parms, its     One workbench per game or project is the
+                          artifacts, and references to the pipps        normal case.
+                          and mapps it uses. Also the tabbed text
+                          editor you work in (Section 7).
+
+  Mapp                    One pure function with declared inputs        Carries a namespace, e.g.
+                          and outputs, saved as its own text file in    cards.validate_cards . Its ports
+                          the central location. All implementation      declare name, type, and default only -
+                          code lives here. Edit it once and it          never a source (Section 1).
+                          updates everywhere.
+
+  Pipp                    A reusable pipeline, saved as its own         From v0.3. Now namespaced like mapps,
+                          text file in its own library section, just    e.g. cards.make_deck .
+                          like a mapp. It wires mapps and other
+                          pipps together and contains no
+                          implementation code. A workbench can
+                          use several pipps. Note: pipp is the file
+                          form of a pipeline - not Python's pip.
+
+  Parm (parameter         A text file in the workbench defining         Renamed in v0.4: pipp, mapp, parm.
+  file)                   imports and values, and mapping them          Where human inputs live.
+                          to the initial calls of a pipp or mapp. The
+                          durable record of what a run starts with.
+                          Edited in a tab in the same workbench
+                          area as pipps and mapps.
+
+
+
+
+Mapps Spec v0.5                                                                                                    2
+Terminology, continued
+
+  Term (v0.5)                 What it is                                        Replaces / clarifies
+
+  Manifest                    The workbench's system-maintained                 From v0.3. See Section 9.
+                              index: artifact records, run records, and
+                              references to pipp files, mapp files, and
+                              parms. Mostly generated, not hand-
+                              edited.
+
+
+  Step                        One named call inside a pipp, e.g.                Unchanged.
+                               checked = validate_cards(...) .
+                              The step name is how its artifacts are
+                              told apart.
+
+  Artifact                    A file produced by a step, or an input            Now explicitly a file (Section 2).
+                              placed in the workbench. Temporary by
+                              default; save it to keep it. Named as
+                               step_name.output_name .
+
+
+  Connector                   The wiring between steps - pipe, filter,          Unchanged.
+                              branch, fan-out / fan-in - and, where
+                              needed, a prompt that collects human
+                              input and feeds it on as a normal input.
+
+  Binding                     How a caller passes a value into a call:          New in v0.5. See Sections 1 and 3.
+                              by port name, or positionally by the
+                              ports' declared order. The value's
+                              written form states its source - ask. ,
+                               parm. , in. , a step name, or a literal.
+
+
+  Namespace                   A prefix on a mapp or pipp name - the             New in v0.4. See Section 6.
+                               cards in cards.validate_cards -
+                              grouping entries by project or purpose.
+                              The full namespaced name is the
+                              unique name; the short name alone
+                              need not be.
+
+
+
+
+    Why files? If mapps, pipps, and parms are all plain text files, you can edit them anywhere, diff
+    them in git, ask an assistant to edit one, and let the UI be a thin helper over the files rather than the
+    only place anything exists. The manifest is the one file you do not write by hand - it records what
+    happened.
+
+
+Naming: pipeline stays as the concept - wiring that runs - and pipp is the saved, reusable file form of it, parallel to mapp for
+a function. If a better set emerges, change the terms, not the model. The trio is now pipp, mapp, parm - wiring, function,
+inputs.
+
+
+
+
+Mapps Spec v0.5                                                                                                                    3
+1 The mapp: a tool, not a script
+
+A mapp is one function treated as a small, self-describing app. It can be run alone, chained, or called by
+another mapp. To be chainable safely, it must declare what it is.
+
+
+One mapp, one file, one central place
+
+Each mapp is saved as its own text file in a single central location. The library does not copy mapps into
+workbenches: it references those files and manages metadata about them. Edit a mapp file and the
+improvement applies everywhere. Each run record notes which version was used; runs are not pinned
+by default.
+
+
+Every mapp declares
+
+  Field                           What it means
+
+  name / id                       Human name and stable identifier, with namespace, e.g.
+                                   cards.validate_cards (short name inside its own namespace)
+
+
+  inputs                          Named, typed ports in a declared order: name, type, required or optional, and a
+                                  default where there is one. No source - the caller chooses (below).
+
+  outputs                         Named, typed ports. Multiple outputs are normal - data, errors, and a report can
+                                  all come out.
+
+  dependencies                    Libraries, runtimes, files, or other mapps it needs.
+
+  description                     One line, readable on a phone without opening the code.
+
+
+
+Sources live at the call site - not in the mapp
+v0.1 gave every mapp a separate parameters field, and v0.2 replaced it by having each input declare a
+source. v0.5 corrects that: a source is not part of the mapp at all. It is how a caller differentiates values
+when passing them in. The caller - a step in a pipp, or a parm - decides where each value comes from,
+and writes that into the value itself (Section 3):
+
+    ask. - a human value, prompted for once at run start.
+
+    parm. - a named value in the run's parm file.
+
+    in. - something imported into the workbench.
+
+   a step name - an artifact from a previous step ( checked.validated_cards ).
+
+   a literal - a quoted string or a bare number.
+
+That keeps a mapp reusable - fed from a step, an import, or a parm, it neither changes nor knows. And a
+mapp never prompts mid-run: every ask. value is collected up front.
+
+The exception: where a decision cannot be known up front, a connector may prompt (Section 4) and feed
+the answer on as a normal input - mapps stay pure.
+
+
+Mapps Spec v0.5                                                                                                      4
+Pure by default
+   No shared state. A mapp receives everything it needs through its inputs, and returns everything it
+   produces through its outputs.
+   No hidden reads or writes. If it needs a template or a data file, that is an input or a declared
+   dependency - not a surprise file on disk.
+
+   Same inputs, same outputs. That is what makes a single mapp safe to re-run, test in isolation, or run
+   on phone, desktop, or by an assistant.
+
+Multi-call: pour data through
+
+A mapp must work the same with one input set as with many. Give it 1 card or 100 cards - the contract
+does not change.
+
+
+
+                    Single                                 Batch                              Streaming (later)
+                   1 input set                         List of input sets                    Items flow as ready
+                  1 output set                   List of output sets, in order                Outputs start early
+
+
+   The runner handles the fan-out. A failure in item 37 does not discard items 1-36: that item is marked failed, the rest
+   keep pouring.
+
+
+
+
+Dependencies are checked before a run
+A mapp that declares its dependencies can be checked without running it. The runner - and the library
+status icon in Section 7 - use the same declaration: if a runtime, library, file, or other mapp is missing or
+broken, the mapp is marked not-ready and the reason is shown, rather than the failure surfacing halfway
+through a pipeline.
+
+   Declared dependencies are part of portability: the same check works on phone, desktop, or wherever
+   the mapp runs.
+   An adapter for a third-party function declares that function's requirements in the same way, so native
+   and wrapped mapps are checked identically.
+
+
+
+
+Mapps Spec v0.5                                                                                                             5
+2 Artifacts: created new, replaced only by their maker
+
+Picture a workbench. Materials start at one end, tools hang on the wall, and finished outputs collect at the
+other end. Between tool uses, every piece made so far is still on the bench, within reach of any later step.
+
+
+   Revised rule (v0.2): A mapp only creates new artifacts. It never modifies an artifact produced by a
+   different step. Inside a mapp, a copy may be modified freely - that working copy is private until the
+   mapp returns it as a new artifact. The one exception: the step that produced an artifact may
+   replace it when that step is re-run. Fix a mapp, re-run its step, and its artifacts update - no other
+   step's artifacts change.
+
+
+
+Why immutability is the default
+   You can always go back, and reach any earlier piece. Re-run export with a different template
+   without re-running parse and validate - and a later step can use both the validated cards and the
+   original CSV row.
+   Failures are inspectable. The exact input that failed is still there, unchanged.
+   Provenance is free. Each artifact records which step, which mapp, and which inputs produced it.
+
+   Re-running is safe and local. Only the producing step can replace its own artifacts, so re-running
+   cannot corrupt another step's work. The old version is kept in run history.
+
+
+What counts as an artifact
+Anything that sits in the workbench: an added input, an intermediate result, a failed-items list, a log or
+report, and a final output. Artifacts are named by the step that made them - checked.validated_cards ,
+images.card_images - and typed, so a later step asks for one by its full name. Two steps calling the
+same mapp never collide: their artifacts live under different step names.
+
+
+   Deferred - performance: Keeping everything costs memory and storage. If that bites, add a per-
+   output save_to_bench flag or a spill-to-disk policy. Premature for v1; set aside until a real
+   workload proves the need.
+
+
+
+Artifacts are files: temporary, but savable
+An artifact is a file in the workbench, so viewing one is just opening it - an image, a CSV, a report - in the
+tabbed editor or a normal viewer. Artifacts are temporary by default, and the manifest tracks whether
+each is temporary or saved. Exporting is not a separate feature - it is saving the file somewhere
+permanent. Nothing silently vanishes: discarding is explicit, and saved artifacts are ordinary files.
+
+
+Import and export at any point
+Any artifact, at any step, can be saved out or supplemented by an imported one. Importing creates a new
+input artifact - it never overwrites a step's artifact, because only that step may replace its own.
+
+
+Mapps Spec v0.5                                                                                                  6
+3 Connections: straight first, branching when needed
+
+The default connection is a simple pipe: a named output of one mapp feeds a named input of the next.
+The straight line should be the easiest thing to build.
+
+
+A pipp is a text file of named steps
+
+Each line (or block) calls one mapp or pipp and gives that call a step name. The step name, not the
+position in the file, is the identity of the call:
+
+
+   cards_in = cards.parse_cards(csv: in.cards_csv)
+   checked    = cards.validate_cards(cards: cards_in.cards,
+                                     limits: parm.limits)
+   images     = cards.composite_card(cards: checked.validated_cards,
+                                     template: ask.template)
+   deck       = cards.export_deck(images: images.card_images,
+                                      layout: ask.layout)
+
+
+
+   Same mapp, different steps, different artifacts. Calling validate_cards twice, as checked and
+   rechecked , produces two distinct artifact sets.
+
+   Reordering is safe. Steps can be moved or inserted without changing calls elsewhere, because every
+   reference uses a step name ( checked.validated_cards ), never a position. The runner derives
+   execution order from the references.
+   Wiring and running only. The pipp file defines which mapps and pipps run, in what arrangement, fed
+   by what. It contains no implementation code - if logic grows in a pipp, it belongs in a mapp.
+
+
+  Connector               Behaviour                                           Example
+
+  Pipe (default)          Output goes directly to the next input.             validated cards -> composite
+
+
+  Filter                  Only items matching a condition pass through.       Only cards with cost > 2 use the
+                                                                              deluxe layout
+
+  Branch                  Items go down path A or B by value; paths may       Spells vs. creatures use different
+                          merge again.                                        templates
+
+  Fan-out / fan-in        One stream splits to parallel mapps; results join   Generate front and back images
+                          for the next step.                                  in parallel, then combine
+
+  Reach-back              A step pulls any earlier artifact from the bench,   Export uses the original filename
+                          not only the previous step's output.                list as well as the images
+
+
+
+
+Mapps Spec v0.5                                                                                                    7
+Passing values: where a value comes from
+Differentiation is a necessity - a reader, and the runner, must tell where every value in a call came from.
+But it should not add a source: tag, or any other ceremony, to every input. Following the cshort idea -
+short keywords instead of ceremony - the source is read off the value itself:
+
+
+  Written as                       Source                  Meaning
+
+  ask.game_title                   Human                   Prompted for once, when the run starts. No file
+                                                           involved.
+
+  parm.limits                      Parm                    A named value already in the run's parm file - a
+                                                           saved, reusable set of inputs.
+
+  in.cards_csv                     Import                  Something imported into the workbench: a file or
+                                                           pasted data.
+
+  checked.validated_cards          Previous step           An artifact returned by an earlier step. No prefix
+                                                           needed - the step name is the address.
+
+  "strict" or 300                  Literal                 A fixed value written in the call: a quoted string, or a
+                                                           bare number.
+
+
+    ask vs. parm : both are collected before the run starts. ask. is the quick prompt, asked fresh each
+   run; parm. is the saved answer, kept in the parm file and reused.
+   Three reserved prefixes. ask , parm , and in are reserved in call text, so they can never be used
+   as - or collide with - a step name.
+   No silent guessing. A bare name that matches no step output, import, or prefix is an error, reported
+   before the run - never resolved by guessing.
+
+
+   Generated calls always use names. Positional form is a hand-typing shortcut, and only that.
+   Wherever the system writes a call for you - the template pasted by Add to bench, a parm generated
+   by Run Now, the starter examples - it uses the named form in full: readability there helps the user
+   and costs nothing, because nobody had to type it. The same applies in any other context where the
+   system generates a call.
+
+
+
+
+Mapps Spec v0.5                                                                                                       8
+Pipps: reusable wiring, saved like mapps
+A pipeline worth reusing is saved as a pipp: its own text file, in its own section of the shared library, with
+declared inputs and outputs just like a mapp. A workbench can use several pipps, and a pipp can be a
+step inside a larger pipp. Small, tested wiring grows into larger wiring without a separate "app" concept.
+
+
+The calling rule: bricks build walls, never the reverse
+Think of mapps as bricks and pipps as walls. Large pieces are built of small ones. The rule keeps that
+direction one-way:
+
+
+  Caller                                May call                             May not call
+
+
+  Pipp                                  Pipps and mapps                      -
+
+  Mapp                                  Mapps                                Pipps - never
+
+
+   Debugging stays tractable. Dependencies form a one-way, acyclic graph. When something fails you
+   know whether you are looking at logic (a mapp) or wiring (a pipp), and you never chase a loop where a
+   mapp calls a pipp that calls the mapp back.
+   Dynamic orchestration moves up a level. If a mapp seems to want to run a sub-pipeline
+   conditionally, it instead returns a value or flag, and the pipp branches on it. Slightly more explicit, much
+   easier to see and test.
+   The escape hatch is "make it a pipp". If a mapp grows big enough to want to call a pipeline, it was
+   probably wiring all along.
+
+This rule does not limit composition in practice: mapps calling mapps covers shared logic, and pipps
+calling pipps covers shared wiring. The only direction cut off is the one that creates the rabbit hole.
+
+
+By name, or by order
+
+A call may pass values by name - each labelled with its port - or by order (positionally), trading a little
+readability for less typing. The mapp cannot tell the difference.
+
+
+   checked = cards.validate_cards(cards_in.cards, parm.limits, true)
+   checked = cards.validate_cards(cards: cards_in.cards,
+                                        limits: parm.limits, strict: true)
+
+
+
+   Positional values fill the ports in their declared order - the order in the mapp's header.
+
+   Named values may follow positionals and can fill any port by name - but no positional value may
+   come after a named one.
+
+   Skipping an optional port is done by name, or by its declared default - never by a gap in the
+   positional list.
+   Declared order is part of the contract. Reordering a mapp's ports is a breaking change to that mapp,
+   and is recorded as one in its version history.
+
+
+Mapps Spec v0.5                                                                                                  9
+4 Runs and human decisions
+
+Decide up front. Human inputs (Section 1) are collected when a run starts. The system scans the pipp
+and its parm for every ask. value it will need - which template, what output size, which layout - and
+presents them in one short form. The run then proceeds unattended, and no mapp prompts for anything.
+
+
+Parms: the inputs, as their own file
+Initial inputs for a pipp or mapp live in a parm (a parameter file) in the workbench - a text file that defines
+imports (files and artifacts brought in) and values (literals and human answers), and maps them to the
+initial calls. Running with different inputs means editing or swapping the parm, not touching the pipp. The
+start-of-run form and the parm are two views of the same thing: the form is the friendly way to fill values in,
+and the parm it writes is the durable, editable, reusable record of what was run.
+
+Prompted input is a connector feature. For the rare decision that cannot be known up front, the pipeline
+may place a prompt connector between steps. When the run reaches it, it pauses, shows a UI field, and
+feeds the answer to the next step as an ordinary mapp input. The mapp downstream cannot tell whether
+its input came from an artifact, a literal, the start-of-run form, or a prompt connector - and it does not need
+to.
+
+Exceptions pause, they do not crash. If something genuinely needs a person mid-run, that item or step
+pauses and asks, with a small set of choices:
+
+      Retry • Skip this item • Use a default / substitute • Stop the run
+
+Everything else in the batch keeps its state, so resuming does not mean starting over.
+
+
+A prompt connector in the pipeline text
+
+A prompt is written in the wiring, between steps, so it is visible when you read the file - never hidden inside
+a mapp:
+
+
+      checked = cards.validate_cards(cards: cards_in.cards, limits: parm.limits)
+      layout_pick = prompt_choice(question: "Layout for this deck?",
+                                  options: ["print", "screen"])   # connector, not a mapp
+      deck = cards.export_deck(images: images.card_images, layout: layout_pick.value)
+
+
+
+Because the answer arrives as a named value, later steps reference it like any other input, and the run
+record stores the answer alongside the start-of-run human inputs.
+
+
+
+
+Mapps Spec v0.5                                                                                               10
+5 Failure: one line first, detail on demand
+
+Phone use drives this design: small screen, tired eyes, short moments. A failure must be understandable
+at a glance, with depth available only if wanted.
+
+
+
+     Level 1 - Always shown
+     Step 3 • composite_card • Failed on card 12 of 84 - missing art file: fire-drake.png
+     71 succeeded • 1 failed • 12 not yet run
+
+
+                                                    ↓ tap to drill in
+     Level 2 - On demand
+     Full input for that item, the exact error and stack / log, the mapp version, and the choices: fix input, substitute,
+     skip, or re-run just this item.
+
+
+
+
+   Re-running a single step or item uses artifacts already in the workbench - no full re-run required.
+
+   Every run keeps a short history: what ran, with what, and what came out. A failed item does not fail the
+   whole batch unless the mapp is marked all-or-nothing.
+
+
+Level 3 - Export the transpiled mapp
+Sometimes the mapp source and the error are not enough: the fault sits in how the mapp syntax itself was
+lowered to the host language. For that, any mapp can be exported in transpiled form - the generated
+host-language code (for example C# or Python) that the runner actually executes.
+
+   Where you ask for it: an Export transpiled action on the mapp - in its library entry, in its editor tab, and
+   from a failed step's Level 2 view, where it exports exactly the version that ran.
+
+   What you get: a generated text file holding the transpiled code, a header naming the mapp (with
+   namespace), its file version, and the target language, and a line map back to the mapp source, so a
+   line in the export can be traced to the line that produced it.
+
+   Read-only by design: the export is a debugging view, never a source. Fixes are made in the mapp
+   file and the export is regenerated - editing the export would fork the mapp.
+   Kept with the run: an export made from a failure is attached to that run record, so the exact code that
+   failed stays inspectable after the mapp moves on.
+
+
+
+
+Mapps Spec v0.5                                                                                                             11
+6 Library, starter set, and Run Now
+
+The personal library - shared, central, in two sections
+The library is independent of any workbench and shared across all of them. It has two sections -
+mapps and pipps - and for each entry it holds a reference to the central text file plus metadata
+(description, status, tags, namespace).
+
+   Library entries are searchable by name, description, input / output type - and by namespace.
+
+   A workbench only references library files by namespaced name; it never contains their code or wiring.
+   Keep it usable as it grows. Tools should be generally useful, or easy to keep out of the way: search
+   and archive / hide are required. Namespaces (below) are step one; folders remain a later step
+   (Section 10).
+
+
+Namespaces: same short name, different home
+Every mapp and pipp may carry a namespace - a short prefix for its project or purpose, written
+namespace.name : cards.validate_cards and photos.validate_cards are different mapps.
+
+   No naming conflicts. Only the full namespaced name must be unique, so similar tools for different
+   projects keep the natural short name in each.
+
+   Another way to sort and search. The library groups, sorts, filters, and searches by namespace.
+
+
+Third-party functions as mapps
+
+An outside function becomes usable through an adapter: a thin wrapper giving it named ports,
+dependencies, and batch behaviour - no declared sources, since sources are chosen by its callers,
+exactly as for a native mapp - after which it is indistinguishable from a native mapp.
+
+
+Workbenches
+
+A workbench is a saved container: its parms, its artifacts, and references to the pipps and mapps it uses -
+one per game or project, all drawing on the one shared library.
+
+
+Minimal barrier to entry: starter set and Run Now
+The first run should need almost no setup. The library ships with a starter set: a few small example
+mapps and one example pipp that already work, so the first experience is changing one input and seeing
+it run - not a blank page.
+
+Every library entry - mapp or pipp - has a Run action that runs it as immediately as possible:
+
+   If it needs no inputs, it just runs.
+   If it needs inputs, the system either generates and opens a parm, pre-filled with ports and defaults,
+   ready to edit and run - or generates a form; you type the values and hit Run. The form writes the
+   parm, so both paths leave the same record.
+
+   Results appear as artifact files you can open straight away, then save to keep (Section 2).
+
+
+Mapps Spec v0.5                                                                                            12
+7 The workbench UI: a tabbed text editor, viewed from the
+output end
+
+The workbench is a specialized tabbed text editor. You are standing at the output end, looking back up
+the bench. Work flows away from the top of the screen toward you, at the bottom. The two things you
+need while building - tools and materials - live in pull-outs at the sides, so the files themselves stay
+uncluttered and readable in short phone sessions.
+
+Library on the left, artifacts on the right. Most people read a process left to right - tools on the left, work
+in the middle, results on the right.
+
+
+
+                                                         INPUTS
+                            Added inputs - drop or pick files, paste data, supply human inputs
+
+
+                                                            ↓
+               Tools ☰                            PIPP - text file (tab)                          ☰ Artifacts
+        Pull-out, left - Library               cards_in = parse_cards(...)                      Pull-out, right
+      Shared library: search, Add             checked = validate_cards(...)                  Every artifact in the
+      new, and a card per mapp                images = composite_card(...)               workbench, by step. Tap to
+             (see below).                        deck = export_deck(...)                 preview, export, or insert its
+                                         Tabs above: this pipp, its parm, and any          reference at the cursor.
+                                           mapp files you open - all in the one
+                                           workbench area. Status and in / out
+                                          counts shown beside each step when
+                                                           run.
+
+
+                                                            ↓
+                                                       OUTPUTS
+                            Finished artifacts - preview, save out, share, or keep on the bench
+
+
+
+
+Each library entry shows
+   Name + one-line description - readable without opening it
+
+   Status icon - ready, or a clear warning if a dependency is missing or broken, with the reason on tap
+
+   Add to bench button - pastes a call template for that mapp or pipp at the cursor in the open pipp text,
+   with a suggested step name and every port written by name, left to wire: the template is generated, so
+   the readability of the named form costs no typing (Section 3)
+
+   Run button - runs the entry as immediately as possible, via a generated parm or form (Section 6)
+
+   Edit button - opens the entry's file in a tab: ports, dependencies, and code (mapps) or wiring (pipps)
+   Search + Add at the top of the library pull-out: search filters as you type; Add creates a new mapp or
+   pipp, or imports / wraps a third-party function
+
+
+
+
+Mapps Spec v0.5                                                                                                           13
+The centre is a tabbed editor, and the buttons serve it
+   Three file kinds, one tab strip. Pipp, mapp, and parm tabs all open in the same workbench area on
+   screen - the centre column - side by side: the open pipp, its parm, mapp files you opened to edit, and
+   artifact files you are viewing. Switching between wiring, code, and inputs is switching tabs, never
+   switching screens. Long code editing lives in the mapp tabs - or in a normal editor on the same files -
+   never crammed into the pipp.
+   Add buttons paste at the cursor. Add to bench on a mapp or pipp pastes its call template where the
+   cursor is - always in the named form, e.g. checked = cards.validate_cards(cards: , limits: ,
+   strict: ) , ready to fill in. Tapping an artifact pastes its reference ( checked.validated_cards )
+   where the cursor is. No drag-and-drop is required, which keeps authoring workable on a phone.
+   Generated text uses names, everywhere. The same named-form rule covers every call the system
+   writes: inserted templates, parms generated by Run Now, and the starter examples. Positional calls
+   appear only where a person typed them by hand (Section 3).
+
+   Status sits beside the text. When a pipp runs, each step line shows its status and counts in the
+   margin - the file you edited is also the view you monitor.
+   Transpiled exports open as tabs too. An Export transpiled result (Section 5) opens in the same tab
+   strip as a read-only tab, marked generated, next to the mapp it came from - so source and transpiled
+   code can be read side by side.
+
+
+
+
+Mapps Spec v0.5                                                                                              14
+Design notes and alternatives worth testing
+   Keep the centre column narrow and vertical. Top-to-bottom suits a phone portrait screen and
+   makes "how far did it get?" a single glance down the page.
+
+   Pull-outs, not permanent panels. On desktop both pull-outs can stay pinned open; on a phone they
+   slide over the pipeline and close when you pick something.
+   Status belongs on the step, not in a log. Each step shows its status and counts. Logs are Level 2,
+   behind a tap.
+
+   Big tap targets, short labels. Authoring on a phone should mostly be picking, wiring, and approving -
+   not typing long code. Implementation code lives in mapp files and is edited in their tabs or a normal
+   editor; pipp text is short by design, and the paste-at-cursor buttons mean most wiring needs no typing
+   at all. The happy path is: choose a mapp or pipp, paste its template, connect an artifact, run.
+   Alternative to consider: a "bench strip" - a horizontal filmstrip of artifacts under the current step,
+   showing everything that step can reach back to. This makes reach-back visible instead of hidden in a
+   menu. Worth prototyping alongside the right-hand artifacts pull-out and keeping whichever is clearer in
+   use.
+
+
+
+
+Mapps Spec v0.5                                                                                             15
+8 Worked example: the card generator
+
+A real workflow from tabletop design work: design data lives in a CSV, and a program composites it into
+card images. As mapps, it splits into four testable tools in the cards namespace. Saved as a reusable
+pipp in the library, the whole pipeline is this text file - wiring only, no implementation:
+
+
+   cards_in = cards.parse_cards(csv: in.cards_csv)
+   checked = cards.validate_cards(cards: cards_in.cards, limits: parm.limits)
+   images   = cards.composite_card(cards: checked.validated_cards, template: ask.template,
+   art: in.art_folder)
+   deck       = cards.export_deck(images: images.card_images, layout: ask.layout)
+
+
+
+Its parm in the workbench supplies parm.limits ; the CSV and art folder arrive as imports ( in. ), and
+the human answers for ask.template and ask.layout are collected in one form when the run starts.
+The pipp is written in the named form, as a generated template would be - typed by hand, the checked
+step could equally be written positionally (Section 3). Swap the parm and the same pipp validates a
+different game's cards.
+
+  Step / mapp             Inputs                                Outputs
+
+  parse_cards             card CSV                               cards (list), parse_errors
+
+
+  validate_cards          cards , rules / limits                 validated_cards , failed_cards with
+                                                                reasons
+
+  composite_card          validated_cards , template, art        card_images , missing_art list
+                          folder
+
+  export_deck             card_images , layout choice           Print PDF / image set
+
+
+Why this split pays off: you can run only the checked step on a new CSV from your phone, read a one-
+line-per-failure list, and fix just those rows - without compositing a single image. Pour 100 rows in, get the
+valid set and the failures out, as easily as with one row. Later, re-run only the deck step with a different
+layout: it replaces deck.* (its own artifacts) and re-uses the images already in the workbench,
+untouched.
+
+
+
+
+Mapps Spec v0.5                                                                                                16
+9 Minimal data model for a first build
+
+Nothing here requires a database to start. Plain files - versioned in git - are enough for v1. You edit the
+text files; the manifest is the one system-maintained file that ties them together.
+
+
+   mapp: validate_cards
+   namespace: cards
+   version: 1
+   description: Check card rows against cost, text length, and art rules.
+   inputs:            # ports only: name, type, default - never a source
+     cards:       { type: list<Card> }
+     limits: { type: Limits }
+     strict: { type: boolean, default: false }
+   outputs:
+     validated_cards: list<Card>
+     failed_cards: list<Failure>
+   dependencies:
+     runtime: python >= 3.11
+   batch: auto            # single contract, runner fans out lists
+   pure: true
+
+
+
+   Mapp file: one text file per mapp in the central location (header as above, plus code). The library
+   references it and holds only metadata, including its namespace. Pipp files declare a namespace the
+   same way.
+
+   Pipp file: one text file per reusable pipeline in the library's pipp section - declared inputs / outputs, then
+   named steps as calls and references. No implementation code. Pipps may call pipps and mapps; the
+   files they call are referenced, never copied in.
+   Parm file: one text file per run setup in the workbench - imports, literal values, and human answers,
+   mapped to the initial pipp / mapp calls.
+
+   Binding: not stored in any file header - it lives in call text. A value's form states its source ( ask. /
+    parm. / in. / step name / literal), and a call passes values by name or by declared port order.
+   System-generated calls - templates, generated parms, starter examples - are always written by name.
+
+   Artifact record: id, full name ( step.output ), type, produced-by (step + mapp / pipp + run id), source
+   artifact ids, human inputs used, created time, file location, saved-or-temporary state, and version - re-
+   running the producing step increments the version and replaces the current one.
+   Run record: pipp snapshot, the parm used, the mapp / pipp file versions used, per-step and per-item
+   status, failures at Level 1 and Level 2, any transpiled export made from a failure, and any prompt-
+   connector answers.
+
+   Transpiled export: a generated, read-only file per export - target language, the mapp's namespaced
+   name and file version, the transpiled code, and a line map back to the mapp source. Recorded in the
+   manifest; regenerated, never edited.
+
+   Manifest: the workbench's index - artifact records, run records, and references to the pipp files, mapp
+   files, and parms in use - enough to reopen the workbench exactly as left. Mostly generated; not hand-
+   edited.
+
+
+
+Mapps Spec v0.5                                                                                                17
+10 Deferred decisions
+
+  Question                             Position for now
+
+  Memory / storage growth from         Artifacts are temporary files by default and saved only when you choose.
+  artifacts                            Revisit with a save-to-bench flag or spill-to-disk only when a real
+                                       workload hurts.
+
+  Streaming vs. batch-only             Batch in v1. Streaming is a runner change, not a mapp change, so it can
+                                       come later.
+
+  Language of mapps                    Start with one host language. The port contract is language-neutral, so
+                                       adapters can add others.
+
+  Sharing mapps and pipps with         Personal library first. Export / import of a single mapp or pipp file is in
+  others                               scope; a public registry is not.
+
+  Library organisation at scale        Namespaces are in, in v0.4: group, sort, and filter by namespace, plus
+                                       search and archive / hide. Folders (and possibly tags, or nested
+                                       namespaces) come only if namespaces prove too flat as the library
+                                       grows.
+
+  Prompt connectors vs. start-of-run   Start-of-run collection via parms is the rule. Prompt connectors are
+  only                                 specified as the exception path; build them only when a real pipp needs
+                                       a mid-run decision.
+
+  Steps suggesting the next mapp       Out of scope. Not a current concern - the library search and paste-at-
+                                       cursor flow cover finding the next step.
+
+
+
+
+Mapps Spec v0.5                                                                                                      18
+11 MVP: the smallest bench worth building
+
+Build the least that proves the model on the card generator, in short sessions, with almost no per-project
+setup.
+
+1. Mapp header + runner - run one mapp alone, single or batch, report Level 1 / Level 2 failures, and
+   export a mapp transpiled for deeper debugging. The runner records the file version used.
+2. The workbench - a container on disk holding parms and artifact files, with provenance, owner-only
+   replacement on re-run, and save-to-keep at any step.
+3. Straight pipps + filter - pipe and filter only, honouring the calling rule (pipps call pipps and mapps;
+   mapps call mapps only). Branch and fan-out come later.
+
+4. The four card mapps and their pipp - parse, validate, composite, export, wired as the reusable card
+   pipp - as the proving workload.
+5. Pipps and parms as text - named steps in plain text files, wiring only, runnable without the UI.
+   Reordering steps, re-using one mapp under two step names, and re-using one pipp from two
+   workbenches must all work. Values bind by the prefix forms ( ask. / parm. / in. / step / literal), by
+   name or by order; templates use names.
+6. A tabbed workbench view - inputs at top, pipp / mapp / parm tabs in the one centre area, outputs at
+   bottom, library pull-out left and artifacts pull-out right, with paste-at-cursor Add buttons, exactly as in
+   Section 7.
+7. A shared library in two sections - mapps and pipps, referencing central files, with search,
+   namespace grouping / filtering, and archive / hide.
+
+8. Starter set + Run Now - example mapps and one example pipp pre-loaded, and a Run action on
+   every entry that generates a parm or a form and runs. Up-front human inputs; pause-on-exception with
+   retry / skip / stop.
+
+
+    Done when: from a phone, you can open the starter pipp and run it immediately, then drop in a
+    new card CSV, run only validation, read the failures in one line each, fix a row, re-run, then run the
+    full card pipp and receive the finished card images as files you can save - without re-running steps
+    that already succeeded.
+
+
+
+Resolved since v0.2
+   Mapp updates: update everywhere, via the one central file; run records note the version used.
+
+   Long code editing: lives in mapp files - opened as tabs in the workbench, or in a normal editor. Pipps
+   stay wiring-only.
+   Step suggestions: dropped, by decision - not needed.
+
+   Input sources: call-site, not mapp - a mapp declares ports only, and the caller states each value's
+   source in the value itself. Generated calls always use the named form.
+
+End of spec v0.5. The changes from v0.4 are summarised on page 2: sources moved to the call site, values by name or by
+order, generated calls always by name.
+
+
+Mapps Spec v0.5                                                                                                      19
+

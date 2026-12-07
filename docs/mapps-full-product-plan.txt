@@ -1,0 +1,580 @@
+MAPPS       |   FULL PRODUCT PLAN         |   DRAFT - NOVEMBER 26, 2026
+
+
+
+From working prototype to a
+product you can trust with real
+work
+The prototype proved the hard part: CShort mapps run in the app, transpile to real code,
+and chain into pipelines on a workbench you already understand. What it does not do yet
+is remember anything. This plan turns that prototype into a durable product - starting with
+a saved library and saveable, loadable workspaces - without redesigning what already
+works.
+
+    The one-sentence plan: Keep files as the truth, add persistence in layers - local autosave first,
+    portable export second, sync third - and gate every phase on a check you can run in your own card-
+    generation workflow, not on a feature list.
+
+
+What you are being asked to decide
+Only five decisions unlock the first product phase (page 15). Everything else is a recommendation you can
+revise once a saved version is in daily use. Nothing here commits you to accounts, a public launch, or
+monetisation yet.
+
+
+   1                                                     2
+   Start here: persistence                               Then: trust
+   Library, workspaces, artifacts, and open tabs         Version history, backups, executed tests for
+   survive reloads and device switches. This is          transpiled code, and clear saved-state cues -
+   the request that prompted the plan, and it is         so a failure never costs you work.
+   Phase 1.
+
+
+
+
+   3                                                     4
+   Then: reach                                           Later: ecosystem
+   Sync and private sharing, so a workspace              Third-party adapters, a richer example library,
+   started on your phone is simply there on your         and - only if you want it - other users.
+   desktop, and selected work can be shared              Deliberately last.
+   without going public.
+
+
+
+Mapps Full Product Plan - Draft                                                    Page 1 - Executive summary
+How to read this plan
+
+This is a decision document, not a specification. The language and workbench behaviour are already
+specified - Mapps spec v0.5 and the CShort syntax spec, now 21 pages with the interpreter and
+transpilation mapping in Section 13. This plan does not reopen those decisions. It covers what a product
+needs around them: persistence, sync, safety, quality, and the order to build in.
+
+Contents
+3. Prototype status | 4. Vision and principles | 5. Users and jobs | 6. Core model | 7. Persistence and
+sync | 8. Save and load | 9. Scope | 10. Experience plan | 11. Technical architecture | 12. Safety and
+quality | 13. Roadmap | 14. Risks, costs, measures | 15. Decisions and next steps
+
+Terms, kept short
+
+ Term                         Meaning in this plan
+
+ Mapp                         One pure micro-app: named inputs in, named outputs out, no shared state. Saved as its
+                              own text file.
+
+ Pipp                         A reusable pipeline of mapp and pipp calls, also its own text file. Pipps call pipps and
+                              mapps; mapps never call pipps.
+
+ Parm                         A parameter file: imports and values mapped to initial calls, including human input
+                              collected at run start ( ask. ).
+
+ Library                      The shared, central collection of mapp, pipp, and parm files, referenced - not copied - by
+                              workspaces. Updates apply everywhere.
+
+ Workspace                    A named, saveable container: one manifest, its artifacts, its run records, and its open
+                              editor tabs.
+
+ Artifact                     An output produced by a step. Replaceable only by the step or mapp that produced it.
+
+ Manifest                     The workspace index: artifact records, run records, and references to library files and
+                              parms.
+
+
+Reading tip: If you only have ten minutes, read pages 1, 7, 8, and 15 - the recommendation, the save/load behaviour, and
+the decisions needed from you.
+
+
+Mapps Full Product Plan - Draft                                                                 Page 2 - How to read this plan
+The prototype proved the language - not yet the product
+
+The current build is further along than most prototypes, and it is worth being precise about what that does
+and does not establish, because the product work is everything in the second column.
+
+ Proved - keep and build on                                 Not yet proved - this is the product work
+
+ Interpreter. CShort mapps run in the app from the          Durability. All state is in-memory for the session. A
+ shared tokeniser, parser, and abstract syntax tree         reload loses the library, artifacts, and open tabs.
+ (AST). Errors point back to the CShort source line.
+
+ Starter workflows. demo.count_words ,                      Your real data at scale. Sample CSVs pass. Large
+  demo.greet , cards.parse_cards ,                          Drive sheets, messy real-world CSVs, and long
+  cards.validate_cards , and                                pipelines are untested.
+  cards.deck_report ; pipps cards.check_deck
+ and demo.batch_counts ; parm deck_check .
+
+ Core semantics. Symbol and letters-only forms run          Sync and collaboration. No device-to-device
+ identically; all multi-calls, named and positional         continuity, no sharing model beyond exporting a file, no
+ arguments, and ask. / parm. / in. sources all              conflict handling.
+ work. Checked results include count_words at 6
+ words, validate_cards at 3 valid / 2 bad, and batch
+ counts of [4, 3, 1].
+
+ Transpiler. Export to C#, Python, Java, and JavaScript     Transpiler completeness. One known limit: for an
+ from the exact version that ran, with a line map back to    all call in Java, the bundle uses single-call port types
+ source. Generated JavaScript and Python for                rather than collected list types, so a strict Java compile
+  validate_cards were executed and matched the              of a multi-file export set may need that record widened.
+ interpreter.
+
+ Workbench. Three top-level views - Workbench               Trust and recovery. No autosave, no version history,
+ (default), Artifacts, Library - with Run, editor tabs,     no undo of a bad overwrite, no backup or restore.
+ Transpile, and a collapsible CShort quick reference in
+ workflow order.
+
+
+
+    Implication: Do not add language features next. The fastest way to learn what Mapps still needs is
+    to use the current language daily on real tasks - and that is only possible once work survives a
+    reload.
+
+
+Mapps Full Product Plan - Draft                                                                  Page 3 - Prototype status
+Vision: a workbench, not another IDE
+
+Mapps is a bench with materials at one end, tools on the wall, and finished pieces at the
+other - small, pure tools chained in mostly straight pipelines, authored in a shorthand
+language designed to be typed on a phone.
+
+Principles that should survive every product decision
+ 1. Files are the truth. Every mapp, pipp, and parm is a readable text file. The library manages and
+    references files; it does not hide them in a database nobody can inspect, back up, or diff.
+ 2. Minimal barrier to first run. A new user - including future you, returning after a month - can open an
+    example, press Run, change one value, and run again. No project scaffolding first.
+ 3. Pure mapps, visible data. A mapp receives what it needs and returns named outputs. Any step can
+    see artifacts from any previous step. When a step fails, you see which step, a short summary, and a
+    drill-in - not a stack trace first.
+ 4. Human decisions up front. Input is collected at run start through ask. and parms, so pipelines run
+    straight through without stopping mid-run, except for deliberate prompt connectors.
+ 5. Phone-sized authoring is a design constraint, not a port. Alpha-only CShort forms, short keywords,
+    and low-scroll screens exist because long typing and long reading on a phone are genuinely costly.
+    Product features must respect that budget.
+ 6. One core, many exits. The interpreter runs mapps in the app; the transpiler exports the same AST to
+    C#, Python, Java, and JavaScript for use outside it. Neither is a translation of the other.
+ 7. Show less at once. The reorganised three-view workbench is the product's shape. New capability goes
+    into the view where it belongs, not onto an ever-longer single page.
+
+What success looks like in one paragraph
+You notice a card-data fix on your phone, open the workspace, edit one mapp in CShort, run the deck
+check, and close the app. That evening on your desktop - your main build environment - the same
+workspace, library, and open tabs are waiting, the run and its artifacts are in the manifest, and you transpile
+the fixed mapp to C# for the compositor program that generates card images. Nothing was exported,
+emailed to yourself, or re-created.
+
+
+Mapps Full Product Plan - Draft                                                       Page 4 - Vision and principles
+Built first for one workflow - designed not to be trapped by it
+
+Primary user: you, in two modes
+
+ Mode                             What it needs from the product
+
+ Phone, in-between                Open fast, resume exactly where you left off, edit a single mapp or parm value, run,
+ moments                          and leave. Large tap targets, minimal scrolling, no setup per project, forgiving of
+                                  interruption.
+
+ Desktop, build                   Full editing, transpiled export into real projects, larger artifacts and data files, keyboard
+ sessions                         flow, and easy movement of files in and out (Drive, local disk, Git).
+
+
+The proving workflow: tabletop card generation
+Your design work lives in Google Drive as design documents and CSV files, which desktop programs
+composite into card images. Mapps already mirrors that shape - parse, validate, report - in the cards.*
+examples. The product should make that workflow the first fully saved, real-data workspace, because if
+Mapps handles messy real card data end to end, it has earned general use. It should not, however, hard-
+code card concepts into the core; cards stay a library, not a platform feature.
+
+Other jobs the same product should serve
+    Small dev utilities: text cleanup, CSV reshaping, file inventories, and one-off conversions you currently
+    write throwaway scripts for.
+    Repeatable checks: saved pipps that validate data before a build or a playtest print run, with run
+    records as evidence.
+    Learning and sharing examples: a browsable starter library where each example runs immediately
+    from a generated form or parm.
+
+Future users - planned for, not built for yet
+Other hobbyist developers and designers are a plausible second audience, and nothing in Phase 1 should
+block them. But multi-user accounts, public galleries, and social features are explicitly deferred (page 9).
+Designing for a hypothetical audience now would tax the one real workflow that can validate the product.
+
+
+Mapps Full Product Plan - Draft                                                                           Page 5 - Users and jobs
+Six objects, six lifetimes - keep them separate
+
+Most persistence bugs, and the earlier confusion between “Add to Bench” and what the button actually did,
+come from blurring these objects. The product keeps them distinct in the data model, the file layout, and
+the interface language. That button is now Insert - it inserts a call template at the cursor - and the bench is
+not a place things are added to; it is the workspace itself.
+
+                                                                                                Shared across
+ Object                 Lifetime                 Stored as
+                                                                                                workspaces?
+
+ Library file           Permanent until you      One text file per item, central location,      Yes - the library is
+ (mapp / pipp /         delete it                namespaced name                                shared by design
+ parm)                                           ( cards.validate_cards )
+
+ Workspace              Named and long-lived     A folder or bundle containing a manifest,      No - it references
+                                                 workspace-local files, and state               the library
+
+ Manifest               Updated on every         Structured index file inside the workspace     Travels with the
+                        save and run                                                            workspace
+
+ Artifact               Kept until replaced by   A file in the workspace, viewable and          No
+                        its owner step or        downloadable (rows exportable as CSV)
+                        cleared by you
+
+ Run record             Append-only history      Manifest entries: inputs, step trace,          Travels with the
+                                                 outcome, timestamps                            workspace
+
+ Editor session         Per workspace            Open tabs, active tab, cursor and scroll per   No
+                                                 tab, unsaved drafts
+
+
+Rules the product must never break
+    Update-everywhere: editing a library mapp edits the single central file. Workspaces see the new
+    version on next load, and the manifest records which version each run used.
+    Owner-only replacement: re-running a step replaces only that step’s own artifacts. No other step can
+    silently overwrite them.
+    References, not copies: a workspace that copies library files forks them. Forking must be an explicit
+    “copy into workspace” action, clearly labelled, never the default.
+    Generated files are read-only: transpiled output opened as a tab is generated and marked as such;
+    editing it does not flow back into CShort.
+
+
+Mapps Full Product Plan - Draft                                                                      Page 6 - Core model
+Recommendation: file-first persistence, in three layers
+
+Four backends were considered. The deciding factors are yours: phone and desktop use, minimal setup
+per project, a home desktop as the build environment, an already nearly-full Google Drive, and specs that
+already define mapps as text files.
+
+ Option                       Strengths                        Costs                               Verdict
+
+ A. Browser-local             Zero setup, works offline,       Tied to one browser; clearing       Layer 1 only - as the
+ only (IndexedDB)             fastest to build                 data can destroy work; no real      working cache, never
+                                                               device switch                       the sole copy
+
+ B. Portable files            Inspectable, back-up-able,       Manual movement between             Yes - Layer 2, ships
+ (export / import             works with any storage;          devices if used alone               with Layer 1
+ bundles)                     matches the file-first spec
+
+ C. Folder sync (Git,         Real files on desktop, version   Conflict handling needed;           Yes - Layer 3,
+ Drive, or a synced           history with Git, phone access   Drive space pressure; Git on        Phase 2
+ folder)                      via the sync app                 phone is clunky
+
+ D. Account cloud             Smoothest sync and sharing;      Largest build and ongoing           Later, only if sharing
+ (hosted backend +            works anywhere                   cost; accounts, privacy,            or other users
+ database)                                                     hosting, and support                demand it
+                                                               obligations
+
+
+
+    Recommended path: Build a single storage-adapter interface with three implementations in order -
+    (1) local autosave, (2) workspace bundle export/import, (3) a synced-folder / Git adapter. The
+    language core and workbench never call a backend directly, so adding the cloud later is an adapter,
+    not a rewrite.
+
+
+Why not cloud first? It is the biggest build, it delays daily use by weeks, and it spends effort on accounts
+before the core question - will you reach for Mapps daily? - is answered. Local-first with portable files
+answers that question fastest and keeps every later option open.
+
+
+Mapps Full Product Plan - Draft                                                                Page 7 - Persistence and sync
+Save and load, specified tightly enough to build
+
+Library persistence
+    Every create, edit, rename, and delete in the Library view writes through immediately. There is no library
+    “Save” button to forget.
+    Each file carries a version counter and last-modified time. A workspace manifest records the version
+    used by each run, so an old result stays explainable after an edit.
+    Deletes are soft: a file goes to a library trash, restorable for at least 30 days in product terms, because
+    update-everywhere makes a mistaken delete unusually expensive.
+    Status stays visible: parse status and missing or broken dependencies, as in the prototype, now
+    persisted per file.
+
+Workspace save and load
+    Autosave the active workspace continuously - editor drafts, open tabs, and layout - with a visible
+    “Saved” / “Saving…” state and a dirty indicator per tab. Named saves create restorable snapshots.
+    A workspace bundle is a single downloadable archive containing the manifest, workspace-local files,
+    artifacts, run history, and editor session, plus a list of library references with versions. Importing it on
+    another device restores the workspace and flags any library files that are missing or at a different
+    version, offering to import those files too.
+    Open tabs restore exactly: same files, same active tab, generated transpilation tabs marked read-
+    only, cursor where you left it where the platform allows.
+    Artifacts persist with the workspace, viewable as files, with CSV export for row data, and a per-
+    workspace storage readout so large artifacts never grow silently - a real concern given existing Drive
+    pressure.
+    Recent workspaces and search on the Library view, so returning after weeks away starts with “pick up
+    where I left off,” not file hunting.
+
+Failure behaviour
+
+
+    Never lose the edit in front of the user. If a save, sync, or import fails, the in-memory work stays,
+    the failure is stated plainly with what is safe and what is not, and a local recovery copy is offered for
+    download. Silent overwrites on conflict are prohibited: conflicts produce two clearly named copies
+    and let the user choose.
+
+
+Mapps Full Product Plan - Draft                                                               Page 8 - Save and load
+Scope: persistence first, language second
+
+MVP - the smallest product you can use daily (Phase 1)
+    Saved library with soft delete, versions, and persisted status.
+    Named workspaces: create, save, load, duplicate, delete, and recent list.
+    Autosave of drafts, open tabs, artifacts, and run records via the manifest.
+    Workspace bundle export and import, including library-reference checks.
+    Everything the prototype already does, unchanged in behaviour: interpreter, four-target transpiler with
+    line map, three-view workbench, quick reference, Insert, step trace with drill-in.
+
+V1 - trustworthy and shareable (Phases 2-3)
+    Synced-folder / Git adapter with conflict copies, plus snapshot history and restore.
+    Private sharing of a workspace or a single file without making it public: share by bundle or by link with
+    access you can revoke where the backend supports it.
+    Transpiler hardening, including the Java all -call record fix, and executed test coverage for all four
+    targets.
+    Real-data imports at scale: larger CSVs, Drive and local file pickers, and saved import parms.
+    Onboarding: guided first run, expandable starter library, and per-example “run it now” forms.
+
+Later - only with evidence of need
+    Hosted accounts and cloud sync; multi-user collaboration; public library or gallery; third-party framework
+    adapters beyond the host mapping table; folders and richer library organisation; step suggestions
+    (already decided out of scope for now).
+
+Non-goals
+    Not a general-purpose IDE, debugger, or Git client. Export to real tools is the bridge.
+    Not a no-code app builder for non-programmers; CShort literacy is the point.
+    No mid-run human prompts as a core pattern, and no mapp-calls-pipp inversion - both settled in the
+    specs.
+    No silent conversion of workspaces into a proprietary database format.
+
+
+Mapps Full Product Plan - Draft                                                                   Page 9 - Scope
+Keep the workbench - add trust, not clutter
+
+The reorganised interface is a product asset. The plan protects it: Workbench remains the default view
+(Run, then editor tabs, then Transpile, then the collapsible CShort quick reference), with Artifacts and
+Library one tap away, count badges on both, and the current file always visible in the breadcrumb.
+
+Experience work that persistence actually requires
+
+ Need                             Treatment
+
+ Knowing work is safe             Persistent saved-state line in the breadcrumb area: workspace name, saved
+                                  time, and storage layer in use. Dirty dots on tabs. No modal save prompts.
+
+ Switching workspaces             Workspace switcher in the Library view and in the breadcrumb; switching
+                                  autosaves the current workspace first and restores the target’s open tabs.
+
+ Returning after time away        Opening screen resumes the last workspace and active tab. A short “last run”
+                                  summary sits under Run, so context returns before code does.
+
+ Phone authoring                  Run stays reachable without scrolling; quick reference stays collapsible and
+                                  filterable; forms generated from ports remain the primary input path, minimising
+                                  free typing.
+
+ Finding library items            Search stays primary; namespaces remain the organisation mechanism in
+                                  MVP. Folders are a later decision, not a launch feature.
+
+ Understanding failure            Step trace and CShort line errors stay directly under Run. Sync and storage
+                                  failures use the same pattern: which item, short summary, drill-in.
+
+
+Accessibility and platform basics for V1
+    Full keyboard operation on desktop, visible focus, and labels that match actions - the Insert rename is
+    the standard: a control says what it does.
+    Readable type at phone sizes without pinch-zooming, and no information carried by colour alone (status
+    dots get text equivalents).
+    Works offline for local workspaces; sync is an enhancement, never a gate on opening your own work.
+
+
+Mapps Full Product Plan - Draft                                                              Page 10 - Experience plan
+One AST, two back ends, one storage interface
+
+Architecture in four layers
+
+ Layer                            Responsibility and product rule
+
+ Language core                    Tokeniser, parser, and AST, shared by everything. Pure and storage-free, so it can be
+                                  tested against the specs in isolation and reused by a future desktop or command-line
+                                  runner.
+
+ Execution                        Interpreter (tree-walking, in-app Run) and transpiler (C#, Python, Java, JavaScript
+                                  emitters with line maps) as sibling back ends off the same AST. Host member calls
+                                  ( txt.split , rows.len , and similar) resolve through one host mapping table per
+                                  context.
+
+ Workbench app                    The three-view interface, editor, run forms, step trace, artifact viewer, and manifest
+                                  handling. It talks to storage only through the adapter interface below.
+
+ Storage adapters                 Local, bundle, synced-folder / Git, and later cloud implementations of one interface:
+                                  read/write file, list library, save/load workspace, snapshot, and restore. Adding a
+                                  backend never touches the core.
+
+
+Format decisions to lock in Phase 1
+    File extensions and headers: one extension per kind (mapp, pipp, parm) with the namespaced name
+    in the header, so files are recognisable outside the app and sortable in any file manager.
+    Manifest schema, versioned: a documented, version-numbered structure covering library references
+    with versions, artifact records, run records, and editor session. Migrations are written with the schema,
+    not improvised later.
+    Artifact storage: artifacts as files with manifest metadata (producer step, run, type, size), not blobs
+    buried in a database - viewable and exportable by design.
+    Hosting for the app itself: a static web app is sufficient through Phase 2, which keeps running costs
+    near zero and the phone/desktop story simple. A backend arrives only with the cloud adapter.
+
+
+    Build-order rule, unchanged from the prototype: core before shell, one piece proven before the
+    next is started. It worked for interpreter, then transpiler, then workbench - persistence follows the
+    same order: local, then bundle, then sync.
+
+
+Mapps Full Product Plan - Draft                                                                 Page 11 - Technical architecture
+Running user code is the product’s core risk - engineer for it
+
+Safety
+    Sandboxed execution: the interpreter runs with no ambient access to files, network, or the host page
+    beyond the declared host mapping table. A mapp can only touch what its inputs and that table provide.
+    Resource limits: step, time, and output-size limits per run, with a plain-language stop message naming
+    the step that hit the limit - essential for accidental infinite loops in whl and runaway all batches.
+    Imported code is untrusted: a workspace bundle from someone else is data until its mapps are
+    inspected; imports never auto-run, and the first run of imported code is explicitly confirmed.
+    No credentials in files: parms and mapps must not become a place secrets live. The product provides
+    no secret storage in MVP and warns if a parm value looks like a key or password.
+
+Correctness
+    Golden spec tests: every worked example in the Mapps and CShort specs becomes an automated
+    test with its expected result - the checks already done by hand ( count_words , validate_cards ,
+     check_deck , batch counts) are the seed set.
+
+    Executed transpiler tests: generated code is not “supported” until it compiles or runs and matches the
+    interpreter on the same inputs, for each target - the standard already set for JavaScript and Python,
+    extended to C# and Java, including the Java all -call fix.
+    Interpreter-transpiler parity: a shared case set runs through both paths; a divergence is a release-
+    blocking bug, because export is only trustworthy if it means “the same mapp.”
+    Versioned runs: because run records capture library versions, a changed result after an edit is
+    explainable rather than mysterious.
+
+Quality gates before each phase ships
+Automated tests pass; a fresh browser profile can complete the guided first run unaided; and the phase’s
+exit gate (next section) passes in your real card workflow, on both phone and desktop, before the phase is
+called done.
+
+
+Mapps Full Product Plan - Draft                                                       Page 12 - Safety and quality
+Five phases, each ending in a check you can run
+
+ Phase                   Delivers                                                       Exit gate - done when
+
+   Phase 0               Specs treated as frozen baselines; prototype code              All hand-checked prototype
+ Freeze and              organised into core / execution / app layers; golden           results reproduce automatically in
+ protect                 tests seeded from spec examples; manifest schema v1            the test suite.
+ Small                   drafted.
+
+
+   Phase 1               Local autosave, saved library with versions and soft           You build a real card workspace,
+ Persistence             delete, named workspaces, bundle export/import,                close everything, reopen a week
+ (MVP)                   restored open tabs and artifacts.                              later on the same device, and lose
+ Medium                                                                                 nothing - then restore the bundle
+                                                                                        in a fresh browser and lose
+                                                                                        nothing again.
+
+   Phase 2               Synced-folder / Git adapter, snapshots and restore,            A workspace edited on your
+ Sync and                conflict copies, storage readouts, private sharing by          phone appears on your desktop
+ history                 bundle or link.                                                without manual export, and a
+ Medium                                                                                 deliberately created conflict
+                                                                                        resolves without data loss.
+
+   Phase 3               Java transpiler fix and four-target executed tests, large-     A new user you share it with
+ Hardening and           data imports, onboarding and expanded starter library,         privately completes a first run and
+ reach                   accessibility pass.                                            a workspace save without your
+ Medium-Large                                                                           help.
+
+
+   Phase 4               Only if Phases 1-3 create demand: hosted accounts              Decided by a separate plan,
+ Platform                and cloud sync, collaboration, third-party adapters,           written with real usage evidence in
+ (optional)              public sharing.                                                hand.
+ Large
+
+
+Sizes are relative effort, not calendar promises. Your available time comes in short stretches, so each phase is deliberately
+shippable and useful on its own - stopping after any phase still leaves you with a better tool than you have today.
+
+
+Mapps Full Product Plan - Draft                                                                             Page 13 - Roadmap
+Name the risks now, while they are cheap
+
+ Risk                             Mitigation built into this plan
+
+ Sync conflicts corrupt or        File-first formats, version counters, conflict copies instead of overwrites,
+ silently overwrite work          snapshots before sync merges, and a Phase 2 gate that forces a deliberate
+                                  conflict.
+
+ Scope creeps into a general      Explicit non-goals, persistence-before-features ordering, and a rule that new
+ IDE                              language ideas wait for daily-use evidence.
+
+ Phone authoring stays            Generated run forms, Insert templates, and quick reference keep typing minimal;
+ frustrating despite CShort       Phase 1 gate is run on a phone, not only a desktop.
+
+ Storage growth - artifacts and   Per-workspace storage readout, artifact clearing per step, snapshot retention
+ history fill limited space       limits, and bundle export for archiving off-device.
+
+ Transpiled code diverges         Parity test set as a release blocker; export labelled with the source version it was
+ from interpreted behaviour       generated from.
+
+ Single-developer time - the      Phases sized to ship independently; specs and this plan kept current so work can
+ project stalls mid-phase         resume after a gap without archaeology.
+
+
+Costs, honestly framed
+Through Phase 2 the product can run as a static web app with local and synced-folder storage: no server
+bill, no account system to maintain, and costs limited to your time. Phase 4 is where real running costs,
+support, and privacy obligations begin - which is why it is gated on evidence, not enthusiasm. If this ever
+becomes a paid product, pricing is a Phase 4 decision; nothing in Phases 0-3 depends on it.
+
+How you will know it is working
+    Daily-use test: Mapps is where you reach first for small data and text tasks, instead of a throwaway
+    script.
+    Continuity test: phone-to-desktop handoffs happen without exports, messages to yourself, or re-
+    creation.
+    Trust test: you keep the only copy of a real workspace in the product - willingly.
+    Recovery test: a mistaken edit or delete is undone from trash, snapshot, or bundle without drama.
+
+
+Mapps Full Product Plan - Draft                                                            Page 14 - Risks, costs, measures
+Five decisions from you unlock Phase 1
+
+ 1. D1 - First sync target. Recommendation: synced folder you already control, with Git as the desktop-
+    side adapter. Alternative: GitHub repository as the canonical store. This decides the Phase 2 adapter
+    order; Phase 1 is unaffected.
+ 2. D2 - Where the library lives on desktop. Recommendation: a single plain folder of text files you
+    choose, visible to your existing tools and compositor programs. Confirm the location convention, not just
+    the idea.
+ 3. D3 - Bundle format. Recommendation: a single archive file per workspace with a human-readable
+    manifest at its root. Confirm you are happy opening and inspecting bundles outside the app.
+ 4. D4 - Sharing ambition for V1. Recommendation: private sharing only (bundle or revocable link), no
+    public links. This matches the earlier sharing question and keeps Phase 4 optional.
+ 5. D5 - Name and home. “Mapps” is the working name and the current prototype home is the working
+    home. Confirm both are good enough for product use, or flag a rename before persistence bakes
+    names into file formats.
+
+Immediate next steps, in order
+ 1. You mark up this plan - accept, cut, or argue - and answer D1-D5, in chat, in any order.
+ 2. Phase 0 begins: freeze the spec baselines, draft manifest schema v1, and seed the golden test set from
+    the spec examples.
+ 3. Phase 1 is built piece by piece in the established order - local autosave, saved library, named
+    workspaces, bundle export/import - each piece shared for your check before the next starts.
+ 4. The first saved workspace is your real card workflow, not a demo, so the Phase 1 gate tests the product
+    where it matters.
+
+
+    The commitment this plan makes: no phase adds surface area faster than it adds trust. If a choice
+    ever forces a trade between a new feature and never losing your work, this plan chooses your work -
+    and says so here, in advance.
+
+
+Prepared November 26, 2026. Based on Mapps spec v0.5, the CShort syntax spec (21 pages, Section 13), and the working
+interpreter / transpiler / workbench prototype as confirmed on November 25-26, 2026.
+
+
+Mapps Full Product Plan - Draft                                                       Page 15 - Decisions and next steps
+
