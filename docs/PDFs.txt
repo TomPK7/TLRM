@@ -1,24 +1,24 @@
 Spec PDFs — list and text versions
 ==================================
 
-The three spec PDFs are not yet in this repo. They are pending a proper
-upload (the GitHub connector used for pushes cannot push binary files, and
-the upload is being arranged separately). The .txt files in this folder are
-extracted-text versions of each PDF, made with pdftotext -layout, so the
-content is readable in the repo in the meantime.
+The three spec PDFs are not in this repo. Uploading them is parked
+long-term, so the .txt files in this folder are the primary readable
+copies of the specs — extracted-text versions of each PDF, made with
+pdftotext -layout. The .html sources in this folder are the formatted
+versions; use those when formatting matters.
 
 - mapps-spec-v0.5.pdf — Mapps Spec v0.5: the mapp/pipp/workbench model,
   the mapp contract, input binding, and the bench rules.
-  Text version: mapps-spec-v0.5.txt
+  Text version (primary): mapps-spec-v0.5.txt
+  Formatted version: mapps-spec-v0.5.html
 
 - cshort-syntax-spec.pdf — CShort Syntax Specification: the shorthand
   language for mapps, pipps, and parms (decisions-settled edition), with
   the full transpilation mapping and interpreter-first build order.
-  Text version: cshort-syntax-spec.txt
+  Text version (primary): cshort-syntax-spec.txt
+  Formatted version: cshort-syntax-spec.html
 
 - mapps-full-product-plan.pdf — Mapps Full Product Plan: from the working
   prototype to a product, in phases (persistence, sync/history, hardening).
-  Text version: mapps-full-product-plan.txt
-
-When the PDFs themselves land in this folder, they sit alongside these
-.txt files and the HTML sources already here.
+  Text version (primary): mapps-full-product-plan.txt
+  Formatted version: mapps-full-product-plan.html

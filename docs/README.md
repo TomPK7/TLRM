@@ -2,18 +2,20 @@
 
 The specs and decision records behind the TLRM app in this repo.
 Added 2026-12-06 from the workspace copies (the repo had no `docs/`
-before — nothing here overwrote a repo copy). The PDFs were copied as
-is; none was rebuilt.
+before — nothing here overwrote a repo copy). The spec PDFs
+themselves are not in this repo: uploading them is parked long-term,
+so the `.txt` extractions below are the primary readable copies and
+the `.html` sources are the formatted versions.
 
 ## The specs (frozen v0.5 baselines)
 
-| File | What it is | Pages | Dated |
-|---|---|---|---|
-| `mapps-spec-v0.5.pdf` | Mapps Spec v0.5 — Workbench, Mapps, Pipps, and Parms | 19 | 2026-11-25 |
-| `cshort-syntax-spec.pdf` | CShort Syntax Specification — for Mapps, Pipps, and Parms | 21 | 2026-11-26 |
-| `mapps-full-product-plan.pdf` | Mapps — Full Product Plan | 15 | 2026-11-26 |
+| File (primary) | Formatted | What it is | Pages | Dated |
+|---|---|---|---|---|
+| `mapps-spec-v0.5.txt` | `mapps-spec-v0.5.html` | Mapps Spec v0.5 — Workbench, Mapps, Pipps, and Parms | 19 | 2026-11-25 |
+| `cshort-syntax-spec.txt` | `cshort-syntax-spec.html` | CShort Syntax Specification — for Mapps, Pipps, and Parms | 21 | 2026-11-26 |
+| `mapps-full-product-plan.txt` | `mapps-full-product-plan.html` | Mapps — Full Product Plan | 15 | 2026-11-26 |
 
-Each PDF has its readable source alongside it, so the text can be
+Each spec has its formatted HTML source alongside it, so the text can be
 maintained without rebuilding a PDF from scratch:
 
 - `mapps-spec-v0.5.html` + `mapps-spec-v0.5-outline.md` — the source
