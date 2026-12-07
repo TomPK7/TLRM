@@ -1,0 +1,51 @@
+# docs/ — specs and decisions
+
+The specs and decision records behind the TLRM app in this repo.
+Added 2026-12-06 from the workspace copies (the repo had no `docs/`
+before — nothing here overwrote a repo copy). The PDFs were copied as
+is; none was rebuilt.
+
+## The specs (frozen v0.5 baselines)
+
+| File | What it is | Pages | Dated |
+|---|---|---|---|
+| `mapps-spec-v0.5.pdf` | Mapps Spec v0.5 — Workbench, Mapps, Pipps, and Parms | 19 | 2026-11-25 |
+| `cshort-syntax-spec.pdf` | CShort Syntax Specification — for Mapps, Pipps, and Parms | 21 | 2026-11-26 |
+| `mapps-full-product-plan.pdf` | Mapps — Full Product Plan | 15 | 2026-11-26 |
+
+Each PDF has its readable source alongside it, so the text can be
+maintained without rebuilding a PDF from scratch:
+
+- `mapps-spec-v0.5.html` + `mapps-spec-v0.5-outline.md` — the source
+  HTML the spec PDF was rendered from, plus its section/claim outline.
+- `cshort-syntax-spec.html` + `cshort-syntax-spec-outline.md` — same
+  for the CShort syntax spec.
+- `mapps-full-product-plan.html` + `mapps-full-product-plan-outline.md`
+  — same for the product plan.
+
+The `.html` sources are self-contained (no external references, no
+media files). The build scaffolding that produced the PDFs (patch
+scripts, render reports, page-validation screenshots) was deliberately
+left out — it is build history, not the document.
+
+The v0.5 baselines are frozen: the workspace also holds byte-identical
+copies under `phase-0-baseline/`, so those were not duplicated here.
+
+## Decisions since v0.5
+
+`spec-amendments/sys-namespace-and-emitter-rule-2026-11-30.md` is the
+versioned record of the decisions made after v0.5 froze, to be folded
+into spec v0.6 (the v0.5 baselines above are not edited). It records
+**Decisions 1–7**: the `sys` base-framework namespace (Decision 1),
+the emitter non-leak rule (Decision 2), the `cls` class model
+(Decision 3), class/method file syntax (Decision 4), access modifiers
+(Decision 5, Dec 2), list operations (Decision 6, Dec 2), and casting
+plus string encoding (Decision 7, Dec 2).
+
+Note: Decisions 8–11 (case rules, default namespace, type-first
+declarations, bare `ret` — all decided Dec 2–3) are **not** in that
+file and were not in any workspace file at the time this folder was
+assembled; they live in the app's code and golden tests
+(`js/09-autostyle.js`, `js/10-golden-tests.js`) instead. If a
+Decisions 8–11 record is written, it belongs in `spec-amendments/`
+next to this one.

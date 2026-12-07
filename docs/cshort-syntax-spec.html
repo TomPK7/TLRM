@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CShort Syntax Specification - for Mapps, Pipps, and Parms</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+body{margin:0;font-family:'Liberation Sans','Noto Sans',sans-serif;color:#1c2536;font-size:10.5pt;line-height:1.45;background:#fff}
+.page{min-height:297mm;padding:16mm 18mm 14mm;position:relative}
+.page+.page{page-break-before:always}
+.page.compact{line-height:1.36}
+h1{font-size:30pt;line-height:1.05;margin:0 0 6mm;letter-spacing:-.02em}
+h2{font-size:16pt;line-height:1.2;margin:0 0 4mm;padding-bottom:2mm;border-bottom:2px solid #0f766e}
+h3{font-size:11.5pt;margin:4mm 0 1.5mm;color:#0f766e}
+p{margin:0 0 3mm}
+ul,ol{margin:0 0 4mm;padding-left:5.5mm}
+li{margin-bottom:1.1mm}
+.lede{font-size:12.5pt;line-height:1.5;color:#334155}
+.kicker{font-size:9pt;letter-spacing:.14em;text-transform:uppercase;color:#0f766e;font-weight:700;margin-bottom:4mm}
+.meta{font-size:9.5pt;color:#64748b;margin-top:8mm;line-height:1.7}
+.callout{background:#f0fdfa;border:1px solid #99f6e4;border-left:4px solid #0f766e;padding:4mm 5mm;margin:4mm 0}
+.callout.warn{background:#fffbeb;border-color:#fde68a;border-left-color:#d97706}
+.callout p:last-child{margin:0}
+code{font-family:'Liberation Mono','Noto Sans Mono',monospace;font-size:9pt;background:#f1f5f9;padding:.4mm 1.2mm;border-radius:1mm}
+pre{font-family:'Liberation Mono',monospace;font-size:8.6pt;line-height:1.38;background:#0f172a;color:#e2e8f0;padding:4mm 5mm;border-radius:2mm;white-space:pre-wrap;margin:0 0 4mm}
+table{width:100%;border-collapse:collapse;font-size:9.5pt;margin:0 0 5mm}
+th{text-align:left;background:#f1f5f9;padding:1.25mm 2.2mm;border:1px solid #cbd5e1}
+td{padding:1.25mm 2.2mm;border:1px solid #cbd5e1;vertical-align:top}
+.footer{position:absolute;bottom:10mm;left:18mm;right:18mm;font-size:8.5pt;color:#94a3b8;border-top:1px solid #e2e8f0;padding-top:2mm;display:flex;justify-content:space-between}
+.small{font-size:9pt;color:#475569}
+table.dense td,table.dense th{padding:1.1mm 2mm;font-size:9pt}
+table.dense{margin-bottom:3mm}
+pre.tight{padding:3mm 4mm;margin-bottom:3mm}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:5mm}
+.tag{display:inline-block;font-size:8pt;font-weight:700;letter-spacing:.06em;text-transform:uppercase;background:#e0f2fe;color:#075985;padding:.6mm 2mm;border-radius:10mm;margin-bottom:2mm}
+.tag.y{background:#dcfce7;color:#166534}.tag.c{background:#fef9c3;color:#854d0e}.tag.n{background:#e0e7ff;color:#3730a3}
+td.y{color:#166534;font-weight:700}td.c{color:#854d0e;font-weight:700}td.n{color:#3730a3;font-weight:700}
+</style></head><body>
+
+<div class="page compact">
+<div class="kicker">Syntax Specification &bull; Decisions-settled edition</div>
+<h1>CShort:<br>A shorthand syntax<br>for mapps, pipps,<br>and parms</h1>
+<p class="lede">CShort reduces keywords and operators to one-to-three-letter alpha forms, and gives every symbol - every bracket, operator, and punctuation mark - a letters-only alternative. This revised specification takes the shorthand as settled in the CShort Language Specification &amp; Guide v1.0 - now the primary source - completes what the Guide leaves open against a full C# inventory, and fixes the exact syntax for writing a <strong>mapp</strong> (implementation code), a <strong>pipp</strong> (pipeline wiring), and a <strong>parm</strong> (run inputs).</p>
+<div class="callout"><p><strong>The promise, in one sentence:</strong> any mapp, pipp, or parm can be typed start to finish on a phone keyboard without leaving the letters - and the same file can also be written with ordinary symbols. That equivalence is the Guide's dual-syntax architecture: Mobile and Desktop Mode are two spellings of one language.</p></div>
+<h3>Where this spec comes from</h3>
+<p>Three sources, in a stated order. <strong>First, the CShort Language Specification &amp; Guide v1.0</strong> - the author's own worked guide: dual-syntax rules, core types and modifiers, operator forms, five worked examples. Where the Guide gives a form, it stands. <strong>Second, the mapping matrix</strong> (C#, Java, JavaScript, CShort) with 43 defined forms. <strong>Third, a C# specifications listing of 209 rows</strong> used as the completeness reference. Where Guide and matrix differ, the Guide wins; the older form is recorded as superseded in Section 14. Two author decisions override the sources: Python as a fourth target (Section 13), and <code>ns</code> for the Guide's <code>nsp</code> (Sections 14, 17).</p>
+<h3>Every form carries a status</h3>
+<table>
+<tr><th style="width:22%">Status</th><th>Meaning</th></tr>
+<tr><td class="y">Yours</td><td>Defined in the Guide v1.0 or the mapping matrix, reproduced unchanged. The Guide outranks the matrix where they differ.</td></tr>
+<tr><td class="c">Completed</td><td>Proposed in this spec to fill a row the Guide and the matrix both leave blank. Derived by the shortening rules in Section 1 and collision-checked. Where an earlier draft proposed a form the Guide has since given, the Guide form stands (superseded list, Section 14).</td></tr>
+<tr><td class="n">New</td><td>Needed only by the mapps system - port types, input sources, step syntax - and not present in either source file.</td></tr>
+</table>
+<p class="meta" style="margin-top:4mm">Companion document: Mapps Spec v0.5 (the system this syntax serves).<br>Primary source: CShort Language Specification &amp; Guide v1.0.<br>Targets: C#, Java, and JavaScript (ES6+) per the Guide, plus Python - from one AST, C# first for mapps.<br>Decisions D1-D7: all settled (Section 17). Namespace keyword: <code>ns</code>.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>1</span></div>
+</div>
+
+<div class="page">
+<h2>1 &nbsp;Design principles</h2>
+<p><strong>1. An alpha option for everything.</strong> Every keyword, operator, bracket, and punctuation mark has a letters-only form. Symbols are never required. They are also never banned: on a desktop keyboard <code>( )</code> may be faster than <code>q p</code>, and a file may mix the two forms freely, because the transpiler reads them as the same tokens.</p>
+<p><strong>2. Short, but recognisable.</strong> Forms run one to three letters for common items, four at most for rare ones. A form should still point at its long word: <code>abs</code> for abstract, <code>feh</code> for foreach, <code>ret</code> for return. Pure brevity that cannot be read a month later fails the purpose.</p>
+<p><strong>3. One form, one meaning.</strong> No CShort token means two things in the same position. Where the sources create a collision, Section 14 registers it and states the resolution instead of letting it pass silently.</p>
+<p><strong>4. Structure without symbols.</strong> Newlines end statements - there is no semicolon to replace. Indentation opens a block in mapps files; the explicit block pair <code>d ... b</code> is available when a block must be written on one line or pasted into running text.</p>
+<p><strong>5. The mapps layer stays smaller than the language.</strong> CShort can express the full C# inventory, but a mapp uses a small, deliberate subset (Section 8). The full tables exist so nothing is undefined when a mapp reaches for it - not as a reading list.</p>
+<p><strong>6. Dual syntax is the architecture, not a variant.</strong> The Guide defines two modes over one AST: <em>Mobile Mode</em>, pure-alphabetic delimiters and no secondary keyboard menus, and <em>Desktop Mode</em>, the same 2-3 letter keywords with classic C-style symbols. Section 2 gives the full delimiter mapping; neither mode is a translation of the other.</p>
+<h3>The shortening rules used to complete the tables</h3>
+<ol>
+<li>The Guide wins. Where the Guide gives a form it stands - over a tidier invention, and over the matrix. The matrix is next in authority; only then is a form derived.</li>
+<li>Otherwise take the first syllable or the consonant skeleton of the long word: abstract &rarr; <code>abs</code>, break &rarr; <code>brk</code>, continue &rarr; <code>ctn</code>.</li>
+<li>Numeric types follow the source pattern of a letter for signedness plus two letters for the kind: <code>sbt, sht, int, lng</code> and <code>byt, ush, uin, ulg</code>.</li>
+<li>Compound assignment is the operator form plus <code>a</code>: <code>ad</code> is +, so <code>ada</code> is += (Section 6).</li>
+<li>Paired delimiters are two single letters, opener then closer: <code>q p</code>, <code>d b</code>, <code>u n</code>.</li>
+<li>If a derived form collides with an existing token, change the newcomer, never the established form, and record the change in Section 14.</li>
+</ol>
+<div class="callout"><p><strong>Reading the examples:</strong> most worked examples in this spec are shown twice - in <em>symbol form</em> (familiar punctuation, CShort keywords) and in <em>alpha form</em> (letters only). They are the same program. If the two ever disagree, that is a bug in this spec, not a choice.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>2</span></div>
+</div>
+
+<div class="page compact">
+<h2>2 &nbsp;Dual syntax and lexical rules</h2>
+<p>The Guide's core design: every construct has two spellings. <strong>Mobile Mode</strong> is pure-alphabetic, so nothing needs a secondary keyboard menu. <strong>Desktop Mode</strong> keeps the same keywords with classic C-style symbols. Both modes are the same tokens over one AST, so a file may mix them freely - even inside one statement (Decision D6, settled).</p>
+<table class="dense">
+<tr><th style="width:30%">Construct</th><th style="width:35%">Mobile Mode</th><th>Desktop Mode</th></tr>
+<tr><td>Scope blocks</td><td><code>d</code> open, <code>b</code> close</td><td><code>{</code> and <code>}</code></td></tr>
+<tr><td>Method arguments / math grouping</td><td><code>q</code> open, <code>p</code> close</td><td><code>(</code> and <code>)</code></td></tr>
+<tr><td>Array declarations</td><td><code>u</code> and <code>n</code> (or <code>v</code> and <code>^</code>)</td><td><code>[</code> and <code>]</code></td></tr>
+<tr><td>Strings / terminators</td><td colspan="2">Double quotes <code>"..."</code> in both modes; newlines end statements, no semicolons</td></tr>
+<tr><td>Conditionals</td><td colspan="2">No parentheses after <code>if</code>, <code>whl</code>, or <code>for</code>; the expression ends at the scope opener (<code>d</code> / <code>{</code>)</td></tr>
+</table>
+<h3>Identifiers and namespaces</h3>
+<ul>
+<li>An identifier is letters, digits, and underscore, starting with a letter: <code>valid_cards</code>, <code>cost2</code>. Lowercase with underscores is the house style.</li>
+<li>A qualified name joins a namespace and a name with the member token: <code>cards.validate_cards</code> in symbol form, <code>cards dt validate_cards</code> in alpha form. Namespaces are a single flat prefix, as settled in Mapps Spec v0.4.</li>
+<li>Reserved words (Sections 7-8) and the three input-source prefixes <code>ask</code>, <code>parm</code>, and <code>in</code> cannot be used as identifiers or step names.</li>
+</ul>
+<h3>Numbers</h3>
+<ul>
+<li>Integers are bare digits: <code>300</code>. Decimals keep their point: <code>3.14</code> - in strict alpha typing, <code>3pt14</code> <span class="small">(Completed)</span>.</li>
+<li>Underscores may group digits and are ignored: <code>1_000</code>.</li>
+</ul>
+<h3>Text literals</h3>
+<ul>
+<li>Text is written in double quotes: <code>"strict"</code>. For strict letters-only typing the paired delimiter <code>qu ... qu</code> is also defined: <code>qu strict qu</code> <span class="small">(Completed; settled, Decision D3)</span>.</li>
+<li>Inside text, <code>dt</code>, <code>q</code>, and every other token are just characters. Tokens are only recognised outside literals.</li>
+</ul>
+<h3>Comments, whitespace, line ends</h3>
+<table>
+<tr><th style="width:34%">Item</th><th style="width:33%">Symbol form</th><th>Alpha form</th></tr>
+<tr><td>Line comment</td><td><code># note</code></td><td><code>cmt note</code> <span class="small">(Completed)</span></td></tr>
+<tr><td>Statement end</td><td colspan="2">Newline. There is no semicolon in either form.</td></tr>
+<tr><td>Block</td><td>Indentation, or <code>{ }</code></td><td>Indentation, or <code>d ... b</code> <span class="small">(Yours)</span></td></tr>
+<tr><td>List separator</td><td><code>,</code></td><td><code>cm</code> or a newline <span class="small">(Completed)</span></td></tr>
+</table>
+<p>Indentation is two spaces per level, and it must be consistent within a file. A tab counts as one level but must not be mixed with spaces in the same block.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>3</span></div>
+</div>
+
+<div class="page compact">
+<h2>3 &nbsp;Types</h2>
+<p>The type set below is the Guide's, unchanged; the modifiers follow it with one exception, noted inline (<code>ns</code>). The last table adds the port types mapps pass around: text, numbers, lists, rows, and files.</p>
+<h3>Defined types</h3>
+<table>
+<tr><th>C#</th><th>CShort</th><th>C#</th><th>CShort</th><th>C#</th><th>CShort</th></tr>
+<tr><td>void</td><td><code>voi</code></td><td>bool</td><td><code>bln</code></td><td>object</td><td><code>obj</code></td></tr>
+<tr><td>byte</td><td><code>byt</code></td><td>char</td><td><code>chr</code></td><td>var</td><td><code>var</code></td></tr>
+<tr><td>sbyte</td><td><code>sbt</code></td><td>string</td><td><code>str</code></td><td>dynamic</td><td><code>dyn</code> <span class="small">C</span></td></tr>
+<tr><td>short</td><td><code>sht</code></td><td>float</td><td><code>flt</code></td><td>nint</td><td><code>nin</code> <span class="small">C</span></td></tr>
+<tr><td>ushort</td><td><code>ush</code></td><td>double</td><td><code>dbl</code></td><td>nuint</td><td><code>nun</code> <span class="small">C</span></td></tr>
+<tr><td>int</td><td><code>int</code></td><td>decimal</td><td><code>dec</code></td><td></td><td></td></tr>
+<tr><td>uint</td><td><code>uin</code></td><td>long</td><td><code>lng</code></td><td></td><td></td></tr>
+<tr><td>ulong</td><td><code>ulg</code></td><td></td><td></td><td></td><td></td></tr>
+</table>
+<h3>Access and structural modifiers (from the Guide, except <code>ns</code>)</h3>
+<p><code>ns</code> namespace <span class="small">(author's form; the Guide's <code>nsp</code> is superseded - Section 14)</span> &nbsp;<code>cls</code> class &nbsp;<code>itf</code> interface &nbsp;<code>stt</code> struct &nbsp;<code>enm</code> enum &nbsp;<code>rcd</code> record &nbsp;<code>pub</code> public &nbsp;<code>pri</code> private &nbsp;<code>pro</code> protected &nbsp;<code>itl</code> internal<br><code>stc</code> static &nbsp;<code>abs</code> abstract &nbsp;<code>vrt</code> virtual &nbsp;<code>ovr</code> override &nbsp;<code>rdo</code> readonly &nbsp;<code>cns</code> const &nbsp;<code>asy</code> async &nbsp;<code>awt</code> await</p>
+<h3>Mapps port types</h3>
+<table class="dense">
+<tr><th style="width:20%">Port type</th><th style="width:38%">Means</th><th>Transpiles to</th></tr>
+<tr><td><code>str</code></td><td>Text: file contents, a title, a mode word.</td><td>C# <code>string</code>; the text type in every target</td></tr>
+<tr><td><code>num</code> <span class="small">N</span></td><td>Any number; narrows to <code>int</code>/<code>lng</code>/<code>flt</code>/<code>dbl</code>/<code>dec</code> when needed.</td><td>C# <code>double</code> by default</td></tr>
+<tr><td><code>bln</code></td><td>True or false: <code>tru</code> and <code>fal</code>.</td><td>C# <code>bool</code>; the boolean type in every target</td></tr>
+<tr><td><code>lst</code> <span class="small">N</span></td><td>An ordered list of one item type: <code>lst str</code>.</td><td>C# <code>List&lt;T&gt;</code>; the list type in every target</td></tr>
+<tr><td><code>dct</code> <span class="small">N</span></td><td>Key-value pairs: <code>dct str num</code>.</td><td>C# <code>Dictionary&lt;K,V&gt;</code>; the map type in every target</td></tr>
+<tr><td><code>row</code> <span class="small">N</span></td><td>One record with named fields (<code>r.name</code>). A parsed CSV is a <code>lst row</code>.</td><td>C# record; a fielded record in every target</td></tr>
+<tr><td><code>fil</code> <span class="small">N</span></td><td>An artifact file, not loaded until a mapp reads it.</td><td>Artifact reference in the manifest</td></tr>
+<tr><td><code>any</code> <span class="small">N</span></td><td>Any value. For starter mapps and adapters.</td><td>C# <code>object</code>; any value in every target</td></tr>
+<tr><td><code>non</code> <span class="small">N</span></td><td>No value - the port-type spelling of <code>voi</code> for an output that carries nothing.</td><td>C# <code>void</code></td></tr>
+</table>
+<p>A port type may be marked optional with a trailing <code>opt</code> <span class="small">(New)</span> - <code>mode str opt</code> - or given a default (Section 8); with no value supplied it reads as <code>nul</code>.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>4</span></div>
+</div>
+
+<div class="page">
+<h2>4 &nbsp;Operators I: punctuation, access, arithmetic</h2>
+<p>These are the forms defined in the Guide and the source matrix, with completions added in the same style. The punctuation pairs are the heart of alpha-only typing: three pairs of letters replace the three pairs of brackets.</p>
+<table>
+<tr><th style="width:30%">Meaning</th><th style="width:22%">Symbol</th><th style="width:22%">Alpha</th><th>Status</th></tr>
+<tr><td>Parentheses (group, call)</td><td><code>( )</code></td><td><code>q &nbsp;p</code></td><td class="y">Yours</td></tr>
+<tr><td>Block braces</td><td><code>{ }</code></td><td><code>d &nbsp;b</code></td><td class="y">Yours</td></tr>
+<tr><td>Type / allocation brackets</td><td><code>[ ]</code></td><td><code>u &nbsp;n</code></td><td class="y">Yours</td></tr>
+<tr><td>Index by literal</td><td><code>a[0]</code></td><td><code>a.0</code></td><td class="y">Yours</td></tr>
+<tr><td>Index by variable</td><td><code>a[i]</code></td><td><code>a at i</code></td><td class="y">Yours</td></tr>
+<tr><td>Member access</td><td><code>.</code></td><td><code>dt</code></td><td class="y">Yours</td></tr>
+<tr><td>Safe member access</td><td><code>?.</code></td><td><code>ndt</code></td><td class="c">Completed</td></tr>
+<tr><td>Range</td><td><code>..</code></td><td><code>rng</code></td><td class="c">Completed</td></tr>
+<tr><td>Assignment</td><td><code>=</code></td><td><code>as</code></td><td class="y">Yours</td></tr>
+<tr><td>Cast</td><td><code>(T) x</code></td><td><code>as</code>, in an expression</td><td class="y">Yours</td></tr>
+<tr><td>Lambda</td><td><code>=&gt;</code></td><td><code>lam</code></td><td class="c">Completed</td></tr>
+</table>
+<table>
+<tr><th style="width:30%">Operator</th><th style="width:22%">Symbol</th><th style="width:22%">Alpha</th><th>Status</th></tr>
+<tr><td>Add</td><td><code>+</code></td><td><code>ad</code></td><td class="y">Yours</td></tr>
+<tr><td>Subtract / negate</td><td><code>-</code></td><td><code>sb</code></td><td class="y">Yours</td></tr>
+<tr><td>Multiply</td><td><code>*</code></td><td><code>mu</code></td><td class="y">Yours</td></tr>
+<tr><td>Divide</td><td><code>/</code></td><td><code>dv</code></td><td class="y">Yours</td></tr>
+<tr><td>Remainder</td><td><code>%</code></td><td><code>mod</code></td><td class="y">Yours</td></tr>
+<tr><td>Increment</td><td><code>++</code></td><td><code>inc</code></td><td class="y">Yours</td></tr>
+<tr><td>Decrement</td><td><code>--</code></td><td><code>dec</code>*</td><td class="y">Yours</td></tr>
+<tr><td>Bitwise not</td><td><code>~</code></td><td><code>inv</code></td><td class="c">Completed</td></tr>
+<tr><td>Shift left / right</td><td><code>&lt;&lt; &gt;&gt;</code></td><td><code>shl shr</code></td><td class="c">Completed</td></tr>
+<tr><td>Unsigned shift right</td><td><code>&gt;&gt;&gt;</code></td><td><code>sru</code></td><td class="c">Completed</td></tr>
+</table>
+<p class="small">* The Guide itself uses <code>dec</code> for both the decimal type and the decrement operator - a deliberate, context-sensitive double use, stated here explicitly rather than left quiet: the type sits before a name (<code>dec price</code>), the operator after a value (<code>count dec</code>), so the two never occupy the same position. Section 14 records it, and Decision D4 - settled - keeps the unambiguous fallback <code>dcr</code> reserved in case real code shows confusion.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>5</span></div>
+</div>
+
+<div class="page">
+<h2>5 &nbsp;Operators II: comparison, logic, assignment</h2>
+<table>
+<tr><th style="width:30%">Operator</th><th style="width:22%">Symbol</th><th style="width:22%">Alpha</th><th>Status</th></tr>
+<tr><td>Equal</td><td><code>==</code></td><td><code>eq</code></td><td class="y">Yours</td></tr>
+<tr><td>Not equal</td><td><code>!=</code></td><td><code>neq</code></td><td class="y">Yours</td></tr>
+<tr><td>Less than</td><td><code>&lt;</code></td><td><code>lt</code></td><td class="y">Yours</td></tr>
+<tr><td>Greater than</td><td><code>&gt;</code></td><td><code>gt</code></td><td class="y">Yours</td></tr>
+<tr><td>Greater or equal</td><td><code>&gt;=</code></td><td><code>gte</code></td><td class="y">Yours</td></tr>
+<tr><td>Less or equal</td><td><code>&lt;=</code></td><td><code>lte</code></td><td class="y">Yours</td></tr>
+<tr><td>Not</td><td><code>!</code></td><td><code>not</code></td><td class="y">Yours</td></tr>
+<tr><td>And (conditional)</td><td><code>&amp;&amp;</code></td><td><code>and</code></td><td class="y">Yours</td></tr>
+<tr><td>Or (conditional)</td><td><code>||</code></td><td><code>or</code></td><td class="y">Yours</td></tr>
+<tr><td>Bitwise and / or / xor</td><td><code>&amp; | ^</code></td><td><code>bnd bor bxr</code></td><td class="c">Completed</td></tr>
+<tr><td>Null-coalescing</td><td><code>??</code></td><td><code>nco</code></td><td class="c">Completed</td></tr>
+<tr><td>Type test / cast</td><td><code>is / as</code></td><td><code>is / as</code></td><td class="y">Yours</td></tr>
+</table>
+<div class="callout"><p><strong>Resolved by the Guide:</strong> the matrix paired <code>&gt;=</code> with <code>le</code> and <code>&lt;=</code> with <code>ge</code>, which read swapped, and paired <code>!=</code> with <code>ne</code>. The Guide gives <code>gte</code>, <code>lte</code>, and <code>neq</code> - the forms the abbreviations suggest - so those stand, and the matrix forms are superseded (Section 14). The old Decision D1 is closed.</p></div>
+<h3>Compound assignment: operator + a</h3>
+<table>
+<tr><th>Symbol</th><th>Alpha</th><th>Symbol</th><th>Alpha</th><th>Symbol</th><th>Alpha</th></tr>
+<tr><td><code>+=</code></td><td><code>ada</code></td><td><code>*=</code></td><td><code>mua</code></td><td><code>&lt;&lt;=</code></td><td><code>sla</code></td></tr>
+<tr><td><code>-=</code></td><td><code>sba</code></td><td><code>/=</code></td><td><code>dva</code></td><td><code>&gt;&gt;=</code></td><td><code>sra</code></td></tr>
+<tr><td><code>%=</code></td><td><code>mda</code></td><td><code>??=</code></td><td><code>nca</code></td><td><code>&amp;= |= ^=</code></td><td><code>bna bra bxa</code></td></tr>
+</table>
+<h3>Precedence, tightest first</h3>
+<p>1. Primary: <code>dt</code>, <code>at</code> / <code>.n</code>, <code>q p</code>, <code>inc</code> / <code>dec</code> &nbsp; 2. Unary: <code>not sb inv</code> &nbsp; 3. Multiplicative: <code>mu dv mod</code> &nbsp; 4. Additive: <code>ad sb</code> &nbsp; 5. Shift: <code>shl shr sru</code>; Range: <code>rng</code> &nbsp; 6. Relational and type test: <code>lt gt lte gte is as</code> &nbsp; 7. Equality: <code>eq neq</code> &nbsp; 8. Bitwise: <code>bnd</code>, then <code>bxr</code>, then <code>bor</code> &nbsp; 9. Logic: <code>and</code>, then <code>or</code> &nbsp; 10. <code>nco</code>; conditional <code>if ... els</code> &nbsp; 11. Assignment: <code>as</code> and compounds - loosest.</p>
+<p class="small">This order follows the operator categories in the C# specifications listing, so a CShort expression and its transpiled C# mean the same thing. When in doubt, group with <code>q p</code> - grouping never changes meaning.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>6</span></div>
+</div>
+
+<div class="page">
+<h2>6 &nbsp;Keywords I: reserved words, completed</h2>
+<p>Every reserved keyword in the C# inventory, with its CShort form. Unmarked forms are Yours - most now confirmed by the Guide - <code>stt</code>, <code>itl</code>, <code>cth</code>, <code>nul</code>, and the Section 3 modifiers. Forms marked C are still Completed here, for rows the Guide does not reach.</p>
+<table>
+<tr><th>Keyword</th><th>CShort</th><th>Keyword</th><th>CShort</th><th>Keyword</th><th>CShort</th></tr>
+<tr><td>abstract</td><td><code>abs</code></td><td>float</td><td><code>flt</code></td><td>return</td><td><code>ret</code></td></tr>
+<tr><td>base</td><td><code>bas</code> <span class="small">C</span></td><td>for</td><td><code>for</code></td><td>sbyte</td><td><code>sbt</code></td></tr>
+<tr><td>bool</td><td><code>bln</code></td><td>foreach</td><td><code>feh</code></td><td>sealed</td><td><code>sea</code> <span class="small">C</span></td></tr>
+<tr><td>break</td><td><code>brk</code> <span class="small">C</span></td><td>goto</td><td><code>got</code> <span class="small">C</span></td><td>short</td><td><code>sht</code></td></tr>
+<tr><td>byte</td><td><code>byt</code></td><td>if</td><td><code>if</code></td><td>sizeof</td><td><code>szo</code> <span class="small">C</span></td></tr>
+<tr><td>case</td><td><code>cas</code> <span class="small">C</span></td><td>implicit</td><td><code>imp</code> <span class="small">C</span></td><td>stackalloc</td><td><code>stk</code> <span class="small">C</span></td></tr>
+<tr><td>catch</td><td><code>cth</code></td><td>in</td><td><code>in</code></td><td>static</td><td><code>stc</code></td></tr>
+<tr><td>char</td><td><code>chr</code></td><td>int</td><td><code>int</code></td><td>string</td><td><code>str</code></td></tr>
+<tr><td>checked</td><td><code>chk</code> <span class="small">C</span></td><td>interface</td><td><code>itf</code></td><td>struct</td><td><code>stt</code></td></tr>
+<tr><td>class</td><td><code>cls</code></td><td>internal</td><td><code>itl</code></td><td>switch</td><td><code>swi</code></td></tr>
+<tr><td>const</td><td><code>cns</code></td><td>is</td><td><code>is</code></td><td>this</td><td><code>ths</code> <span class="small">C</span></td></tr>
+<tr><td>continue</td><td><code>ctn</code> <span class="small">C</span></td><td>lock</td><td><code>lok</code> <span class="small">C</span></td><td>throw</td><td><code>thr</code> <span class="small">C</span></td></tr>
+<tr><td>decimal</td><td><code>dec</code></td><td>long</td><td><code>lng</code></td><td>true</td><td><code>tru</code> <span class="small">C</span></td></tr>
+<tr><td>default</td><td><code>def</code> <span class="small">C</span></td><td>namespace</td><td><code>ns</code></td><td>try</td><td><code>try</code></td></tr>
+<tr><td>delegate</td><td><code>del</code> <span class="small">C</span></td><td>new</td><td><code>new</code></td><td>typeof</td><td><code>tof</code> <span class="small">C</span></td></tr>
+<tr><td>do</td><td><code>do</code></td><td>null</td><td><code>nul</code></td><td>uint</td><td><code>uin</code></td></tr>
+<tr><td>double</td><td><code>dbl</code></td><td>object</td><td><code>obj</code></td><td>ulong</td><td><code>ulg</code></td></tr>
+<tr><td>else</td><td><code>els</code></td><td>operator</td><td><code>opr</code> <span class="small">C</span></td><td>unchecked</td><td><code>unc</code> <span class="small">C</span></td></tr>
+<tr><td>enum</td><td><code>enm</code></td><td>out</td><td><code>out</code></td><td>unsafe</td><td><code>uns</code> <span class="small">C</span></td></tr>
+<tr><td>event</td><td><code>evt</code> <span class="small">C</span></td><td>override</td><td><code>ovr</code></td><td>ushort</td><td><code>ush</code></td></tr>
+<tr><td>explicit</td><td><code>exp</code> <span class="small">C</span></td><td>params</td><td><code>par</code> <span class="small">C</span></td><td>using</td><td><code>usg</code> <span class="small">C</span></td></tr>
+<tr><td>extern</td><td><code>ext</code> <span class="small">C</span></td><td>private</td><td><code>pri</code></td><td>virtual</td><td><code>vrt</code></td></tr>
+<tr><td>false</td><td><code>fal</code> <span class="small">C</span></td><td>protected</td><td><code>pro</code></td><td>void</td><td><code>voi</code></td></tr>
+<tr><td>finally</td><td><code>fin</code> <span class="small">C</span></td><td>public</td><td><code>pub</code></td><td>volatile</td><td><code>vol</code> <span class="small">C</span></td></tr>
+<tr><td>fixed</td><td><code>fix</code> <span class="small">C</span></td><td>readonly</td><td><code>rdo</code></td><td>while</td><td><code>whl</code></td></tr>
+<tr><td></td><td></td><td>ref</td><td><code>ref</code></td><td></td><td></td></tr>
+</table>
+<p class="small">Access modifiers (<code>pub pro pri</code>) and declaration keywords (<code>cls</code>, <code>itf</code>) belong to full CShort. A mapp does not use them - it is one function, not a class - but they are defined so transpiled files and adapters can be written in CShort too.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>7</span></div>
+</div>
+
+<div class="page compact">
+<h2>7 &nbsp;Keywords II: contextual words, completed</h2>
+<p>Contextual keywords act as keywords only where C# expects them; elsewhere they remain usable as ordinary names. Most forms here are Completed - except the ones the Guide settles: <code>rcd</code>, <code>asy</code>, <code>awt</code>, and the query words below.</p>
+<table class="dense">
+<tr><th>Keyword</th><th>CShort</th><th>Keyword</th><th>CShort</th><th>Keyword</th><th>CShort</th></tr>
+<tr><td>add</td><td><code>add</code></td><td>from</td><td><code>frm</code></td><td>partial</td><td><code>prt</code></td></tr>
+<tr><td>allows</td><td><code>alw</code></td><td>get</td><td><code>get</code></td><td>record</td><td><code>rcd</code></td></tr>
+<tr><td>alias</td><td><code>als</code></td><td>global</td><td><code>glo</code></td><td>remove</td><td><code>rem</code></td></tr>
+<tr><td>and</td><td><code>and</code></td><td>group</td><td><code>grp</code></td><td>required</td><td><code>req</code></td></tr>
+<tr><td>ascending</td><td><code>asc</code></td><td>init</td><td><code>ini</code></td><td>scoped</td><td><code>sco</code></td></tr>
+<tr><td>args</td><td><code>arg</code></td><td>into</td><td><code>ito</code></td><td>select</td><td><code>sel</code></td></tr>
+<tr><td>async</td><td><code>asy</code></td><td>join</td><td><code>joi</code></td><td>set</td><td><code>set</code></td></tr>
+<tr><td>await</td><td><code>awt</code></td><td>let</td><td><code>let</code></td><td>unmanaged</td><td><code>umg</code></td></tr>
+<tr><td>by</td><td><code>by</code></td><td>managed</td><td><code>man</code></td><td>value</td><td><code>val</code></td></tr>
+<tr><td>closed</td><td><code>clo</code></td><td>nameof</td><td><code>nmo</code></td><td>var</td><td><code>var</code></td></tr>
+<tr><td>descending</td><td><code>des</code></td><td>not</td><td><code>not</code></td><td>when</td><td><code>whn</code></td></tr>
+<tr><td>dynamic</td><td><code>dyn</code></td><td>notnull</td><td><code>nnn</code></td><td>where</td><td><code>whr</code></td></tr>
+<tr><td>equals</td><td><code>eql</code></td><td>on</td><td><code>on</code></td><td>with</td><td><code>wth</code></td></tr>
+<tr><td>extension</td><td><code>etn</code></td><td>or</td><td><code>or</code></td><td>yield</td><td><code>yld</code></td></tr>
+<tr><td>field</td><td><code>fld</code></td><td>orderby</td><td><code>ord</code></td><td></td><td></td></tr>
+<tr><td>file</td><td><code>fil</code></td><td></td><td></td><td></td><td></td></tr>
+</table>
+<h3>Query expressions (from the Guide)</h3>
+<p>The Guide's fifth example introduces abbreviated LINQ-style queries: <code>frm</code> from, <code>inn</code> in, <code>whr</code> where, <code>ord</code> orderby, <code>sel</code> select, <code>asc</code> ascending (<code>des</code> for descending). Note <code>inn</code>: plain <code>in</code> already belongs to loops, so the query doubles the letter.</p>
+<pre class="tight">ret frm u inn users
+  whr u.isadmin and u.isactive
+  ord u.username asc  sel u.email</pre>
+<h3>Reserved by the mapps system, not by C#</h3>
+<p><code>ns</code> - the namespace keyword itself, in file headers and full CShort declarations alike (the Guide's <code>nsp</code> is superseded - Sections 14, 17); <code>mapp pipp parm</code> - the file-kind headers; <code>ask parm in</code> - input sources at a call site (Section 10), never step or port names; <code>imp run sav</code> - parm directives (New): import a file, name the entry call set, mark an output to keep.</p>
+<div class="callout"><p><strong>Collision discipline:</strong> every Completed form was checked against the Yours forms, the reserved list, and each other. The near-misses that remain - <code>sea</code> vs <code>sel</code>, <code>dec</code> type vs operator, <code>in</code> vs <code>in.</code> - are resolved in Section 14.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>8</span></div>
+</div>
+
+<div class="page">
+<h2>8 &nbsp;The mapp file: anatomy and grammar</h2>
+<p>A mapp file is a header, then a body. The header is the contract the rest of the system reads - ports, order, types, defaults - and the body is ordinary CShort statements. Nothing else lives in the file.</p>
+<pre>ns cards
+mapp validate_cards
+  in csv str, mode str = "strict"
+  out valid lst row, bad lst row
+  ... body ...</pre>
+<table>
+<tr><th style="width:24%">Line</th><th>Rule</th></tr>
+<tr><td><code>ns &lt;name&gt;</code></td><td>First line. One flat namespace prefix. The library identity of the mapp is <code>namespace.name</code>.</td></tr>
+<tr><td><code>mapp &lt;name&gt;</code></td><td>Second line. The name other mapps and pipps call.</td></tr>
+<tr><td><code>in ...</code></td><td>Input ports in declared order: <code>name type</code>, then optionally <code>opt</code> or <code>= default</code>. Order is the positional-call order; reordering ports is a breaking change.</td></tr>
+<tr><td><code>out ...</code></td><td>Output ports in declared order. A step reads them as <code>step.port</code>.</td></tr>
+<tr><td>Body</td><td>Indented statements, ending in <code>ret</code> naming the outputs in <code>out</code> order. A one-output mapp may end with a bare expression.</td></tr>
+</table>
+<h3>The statement set a mapp body uses</h3>
+<table>
+<tr><th style="width:30%">Statement</th><th>Form</th></tr>
+<tr><td>Assign</td><td><code>name as expression</code> - first assignment declares the local.</td></tr>
+<tr><td>Branch</td><td><code>if cond</code> / <code>els if cond</code> / <code>els</code>, each with an indented block.</td></tr>
+<tr><td>Loop over a list</td><td><code>feh item in list</code> with an indented block. Preferred over a counted <code>for</code>.</td></tr>
+<tr><td>Counted loop</td><td><code>for i as 0, i lt n, i inc</code> with an indented block.</td></tr>
+<tr><td>While loop</td><td><code>whl cond</code> with an indented block.</td></tr>
+<tr><td>Choose</td><td><code>swi value</code>, then <code>cas literal</code> blocks, then <code>def</code>.</td></tr>
+<tr><td>Guard</td><td><code>try</code> block, then <code>cth err</code>, then optionally <code>fin</code>. For recovering inside the mapp; a failed mapp normally just fails the step.</td></tr>
+<tr><td>Exit early</td><td><code>ret ...</code> anywhere; <code>brk</code> leaves a loop; <code>ctn</code> skips to its next pass.</td></tr>
+<tr><td>Fail deliberately</td><td><code>thr "message"</code> - the step fails with that one-line summary.</td></tr>
+<tr><td>Async work</td><td>Waiting on the outside world uses <code>awt</code>, the Guide's pattern: <code>var record as awt db.finduser q userid p</code>.</td></tr>
+<tr><td>Call</td><td>A mapp call or a member call, as an expression: <code>name(args)</code>. Mapps may call mapps; a mapp never calls a pipp.</td></tr>
+</table>
+<p>Member calls use the value's own operations - <code>txt.split</code>, <code>rows.len</code>, <code>valid.add r</code> - and transpile to the target's equivalents. There is no separate standard-library syntax.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>9</span></div>
+</div>
+
+<div class="page">
+<h2>9 &nbsp;A first mapp, in both forms</h2>
+<p>The smallest useful mapp, written the two equivalent ways:</p>
+<pre>ns demo
+mapp count_words
+  in txt str
+  out count int, words lst str
+  words = txt.split(" ")
+  count = words.len
+  ret count, words</pre>
+<p>The same file, letters only - assignment <code>as</code>, member access <code>dt</code>, call brackets <code>q p</code>, separator <code>cm</code>:</p>
+<pre>ns demo
+mapp count_words
+  in txt str
+  out count int cm words lst str
+  words as txt dt split q " " p
+  count as words dt len
+  ret count cm words</pre>
+<div class="callout"><p><strong>What to notice:</strong> the header lines do not change - headers were already words. Only the body needs alpha tokens, and most short bodies need just three: <code>as</code>, <code>dt</code>, and <code>q p</code>.</p></div>
+<h3>Branching and building a list</h3>
+<pre>rows = csv.parse
+valid = []
+bad = []
+feh r in rows
+  if r.name and r.cost &gt;= 0
+    valid.add(r)
+  els
+    bad.add(r)
+ret valid, bad</pre>
+<p>Letters only:</p>
+<pre>rows as csv dt parse
+valid as u n
+bad as u n
+feh r in rows
+  if r dt name and r dt cost gte 0
+    valid dt add q r p
+  els
+    bad dt add q r p
+ret valid cm bad</pre>
+<p class="small">The alpha form is longer on the page but shorter on the keyboard: no token needs a shift key, a symbol page, or a long press.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>10</span></div>
+</div>
+
+<div class="page">
+<h2>10 &nbsp;Calls and input binding</h2>
+<p>A mapp declares ports only. Where a value comes from is stated at the call site, in the value itself - the rule settled in Mapps Spec v0.5, written here in CShort.</p>
+<table>
+<tr><th style="width:26%">Written as</th><th>Source</th></tr>
+<tr><td><code>ask.title</code></td><td>Human input, collected once at run start. Alpha form: <code>ask dt title</code>.</td></tr>
+<tr><td><code>parm.dpi</code></td><td>A named value in the run's parm file.</td></tr>
+<tr><td><code>in.cards_csv</code></td><td>Something imported into the workbench.</td></tr>
+<tr><td><code>checked.valid</code></td><td>An output of an earlier step, named by its step.</td></tr>
+<tr><td><code>"strict"</code>, <code>300</code></td><td>A literal, written in place.</td></tr>
+</table>
+<h3>By name, or by order</h3>
+<p>Named arguments use a colon in symbol form. The alpha form of the named-argument marker is <code>to</code> <span class="small">(New; settled, Decision D5)</span> - <code>csv to in.cards_csv</code> reads as "the csv port, to be filled from the imported cards_csv", and it keeps named calls fully letters-only.</p>
+<pre>checked = cards.validate_cards(csv: in.cards_csv, mode: "strict")
+checked = cards.validate_cards(in.cards_csv, "strict")</pre>
+<pre>checked as cards dt validate_cards q csv to in dt cards_csv cm mode to qu strict qu p</pre>
+<ul>
+<li>Positional values fill ports in declared order, and all positionals come before any named argument.</li>
+<li>A skipped optional port is filled by name, or left to its default.</li>
+<li><strong>System-generated calls always use the named form</strong> - Add to bench templates, parms generated by Run Now, and the starter examples - because readability costs the user nothing when the system does the typing.</li>
+<li>An unmatched bare name at a call site is an error, never a guess: it is either a step name, or the call is wrong.</li>
+</ul>
+<h3>Multiple outputs and multiple input sets</h3>
+<p>A step name binds all of a call's outputs at once; each is read as <code>step.port</code>. To pour many input sets through one call - the multi-call behaviour from the Mapps spec - pass a list-valued source for one port and mark the call with <code>all</code> <span class="small">(New)</span>: the mapp runs once per set, and each output port collects a list of results, in input order.</p>
+<pre>checked = all cards.validate_cards(csv: in.all_csvs)</pre>
+<div class="footer"><span>CShort Syntax Specification</span><span>11</span></div>
+</div>
+
+<div class="page">
+<h2>11 &nbsp;The pipp file: wiring only</h2>
+<p>A pipp contains no implementation code. It names steps, calls mapps and other pipps, and wires outputs to inputs. If a step needs a calculation, that calculation is a mapp.</p>
+<pre>ns cards
+pipp make_cards
+  in deck str, title str
+  out sheets lst fil, report str
+  checked = cards.validate_cards(csv: deck)
+  images  = cards.composite(cards: checked.valid, title: title, dpi: 300)
+  sheets  = cards.lay_out(pages: images.pages)
+  ret sheets, checked.bad</pre>
+<table>
+<tr><th style="width:26%">Element</th><th>Rule</th></tr>
+<tr><td>Header</td><td><code>ns</code>, then <code>pipp &lt;name&gt;</code>, then <code>in</code> / <code>out</code> ports - the same header shape as a mapp, so a pipp can be called exactly like a mapp.</td></tr>
+<tr><td>Step</td><td><code>stepname = namespace.name(args)</code>. The step name is required, is unique in the pipp, and is how later steps refer to its outputs - so steps can be reordered without rewriting calls, as long as each step still comes after the steps it reads.</td></tr>
+<tr><td>Branch</td><td><code>if cond</code> around steps. The condition reads step outputs; the decision lives in the wiring, not inside a mapp.</td></tr>
+<tr><td>Filter</td><td><code>step.port where field op value</code> keeps the matching items: <code>checked.valid where cost lt 5</code>.</td></tr>
+<tr><td>Fan-out / fan-in</td><td>The <code>all</code> multi-call form (Section 10) fans out; a mapp that takes a <code>lst</code> port fans back in.</td></tr>
+<tr><td>Calling rule</td><td>A pipp may call pipps and mapps. A mapp may call mapps. A mapp never calls a pipp - bricks do not contain walls - and the transpiler rejects it rather than running it.</td></tr>
+<tr><td>Return</td><td><code>ret</code> names the pipp's outputs, in <code>out</code> order, read from step outputs or pipp inputs.</td></tr>
+</table>
+<p>Letters only, the first two steps of the same pipp:</p>
+<pre>checked as cards dt validate_cards q csv to deck p
+images as cards dt composite q cards to checked dt valid cm title to title cm dpi to 300 p</pre>
+<p class="small">A pipp's own inputs are written bare (<code>deck</code>, <code>title</code>) because inside the pipp they are simply values in scope. The source prefixes <code>ask.</code>, <code>parm.</code>, and <code>in.</code> appear where the pipp is <em>called</em> - in a parm or in another pipp - not inside it.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>12</span></div>
+</div>
+
+<div class="page">
+<h2>12 &nbsp;The parm file: inputs for one run</h2>
+<p>A parm file is the third kind of text file. It holds what a run needs - imports, values, and human prompts - and maps them to the initial calls. It contains no logic beyond naming values.</p>
+<pre>parm card_run
+  imp cards_csv = "cards.csv"
+  imp art_folder = "art/"
+  title = ask "Game title"
+  dpi = 300
+  run cards.make_cards(deck: in.cards_csv, title: title)</pre>
+<table>
+<tr><th style="width:26%">Line</th><th>Rule</th></tr>
+<tr><td><code>parm &lt;name&gt;</code></td><td>Header. A parm has no namespace of its own; it belongs to a workbench.</td></tr>
+<tr><td><code>imp name = "path"</code></td><td>Imports a file or folder into the workbench. Inside calls it is read as <code>in.name</code>.</td></tr>
+<tr><td><code>name = value</code></td><td>A saved run value, read in calls as <code>parm.name</code> when the parm is used from elsewhere, and bare inside its own <code>run</code> line.</td></tr>
+<tr><td><code>name = ask "prompt"</code></td><td>Declares a human input. All <code>ask</code> values in a run are collected once, at the start, before any step runs - never mid-run.</td></tr>
+<tr><td><code>run ...</code></td><td>The initial call set: one or more calls to pipps or mapps, in named form. This is the line Run Now generates.</td></tr>
+<tr><td><code>sav step.port</code></td><td>Optional. Marks an output to save as a permanent artifact instead of leaving it temporary on the bench.</td></tr>
+</table>
+<div class="callout"><p><strong>The form and the file are the same thing:</strong> when Run Now opens a form for a mapp or pipp, the values typed into it are written into a parm file in exactly this syntax, and the run executes that file. Editing the parm by hand afterwards changes the next run in exactly the way the form would.</p></div>
+<p>Letters only, the same parm:</p>
+<pre>parm card_run
+  imp cards_csv as qu cards.csv qu
+  imp art_folder as qu art/ qu
+  title as ask qu Game title qu
+  dpi as 300
+  run cards dt make_cards q deck to in dt cards_csv cm title to title p</pre>
+<div class="footer"><span>CShort Syntax Specification</span><span>13</span></div>
+</div>
+
+<div class="page compact" style="padding-top:13mm;padding-bottom:11mm">
+<h2>13 &nbsp;Transpilation and the debugging export</h2>
+<p>CShort is written for thumbs and read by a transpiler. Per the Guide, it is a multi-target language: one unified AST transpiles to C#, Java, and modern JavaScript (ES6+). <strong>Python is added as a fourth target</strong> - not in the Guide, added at the author's request. C# remains the first target for mapps. The same AST is also run directly by the in-app interpreter (page 16) - the first runnable path.</p>
+<p>The same reference example - one CShort method, four outputs:</p>
+<pre class="tight">Input (CShort):
+  pub str greet str name d
+    ret string.format q "Hello, {0}", name p
+  b
+Output (C#):         public string greet(string name) { return string.Format("Hello, {0}", name); }
+Output (Java):       public String greet(String name) { return String.format("Hello, %s", name); }
+Output (JavaScript): greet(name) { return `Hello, ${name}`; }
+Output (Python):     def greet(name): return "Hello, {0}".format(name)</pre>
+<table class="dense" style="margin-bottom:2mm">
+<tr><th style="width:30%">CShort</th><th>Transpiles to</th></tr>
+<tr><td><code>ns cards</code> + <code>mapp</code></td><td>A class per namespace (C#) / a module per namespace (other targets)</td></tr>
+<tr><td><code>in / out</code> ports</td><td>Parameters / one returned bundle with named fields - tuple, record, or destructured value, per target (below)</td></tr>
+<tr><td><code>as, dt, q p</code></td><td><code>= &nbsp;. &nbsp;( )</code> in every target</td></tr>
+<tr><td><code>feh x in lst</code></td><td><code>foreach</code> (C#) / a for loop or iterator in the other targets</td></tr>
+<tr><td><code>lst row</code>, <code>r.name</code></td><td>A list of records, with field access spelled per target</td></tr>
+<tr><td><code>all</code> multi-call</td><td>A generated loop: one call per input set, each output port collected into a list, in input order (next page)</td></tr>
+<tr><td><code>ask. / parm. / in.</code></td><td>Resolved before the run; never appear in transpiled output.</td></tr>
+</table>
+<h3 style="margin-top:1mm">Multiple return values: a bundle, not a language feature</h3>
+<p>Mapps declare several <code>out</code> ports and end with <code>ret valid, bad</code>, yet no target needs native multiple returns. <strong><code>ret</code> with several values always means: return one bundle whose fields are the named out ports, in declared order.</strong> Each emitter spells that bundle the idiomatic way for its target, and callers unpack it - the wrapper is generated code, never code the author writes.</p>
+<table class="dense" style="margin-bottom:2mm">
+<tr><th style="width:16%">Target</th><th style="width:38%">The bundle for <code>validate_cards</code></th><th>Caller unpacks as</th></tr>
+<tr><td>C#</td><td>A value tuple: <code>(List&lt;Row&gt; valid, List&lt;Row&gt; bad)</code></td><td><code>var (valid, bad) = ValidateCards(...)</code></td></tr>
+<tr><td>Python</td><td>A tuple: <code>return valid, bad</code></td><td><code>valid, bad = validate_cards(...)</code></td></tr>
+<tr><td>JavaScript</td><td>An array (or object): <code>return [valid, bad]</code></td><td><code>const [valid, bad] = validateCards(...)</code></td></tr>
+<tr><td>Java</td><td>A generated record, one per mapp: <code>record ValidateCardsResult(List&lt;Row&gt; valid, List&lt;Row&gt; bad)</code></td><td><code>var r = validateCards(...); r.valid()</code></td></tr>
+</table>
+<p class="small">Java is the only clunky case - a small generated record instead of a one-line tuple - but it is routine boilerplate written once per mapp. One out port returns that value directly; none returns nothing. Step access (<code>checked.valid</code>, Section 10) reads a named field of the bundle, whichever spelling the target used.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>14</span></div>
+</div>
+
+<div class="page compact" style="padding-top:13mm;padding-bottom:11mm">
+<h3 style="margin-top:0">Batch running: the <code>all</code> multi-call, generated as a loop</h3>
+<p>Batch running needs no target feature either. The <code>all</code> form (Section 10) is not a call with special semantics in the target language - it is a loop the transpiler generates around an ordinary call:</p>
+<pre class="tight">CShort:   checked = all cards.validate_cards(csv: in.all_csvs)
+Generated, in every target, in substance:
+  results = []
+  for each csv in all_csvs, in order:
+      results.append(validate_cards(csv: csv))
+  checked.valid = [r.valid for each r in results]
+  checked.bad   = [r.bad   for each r in results]</pre>
+<ul>
+<li><strong>One call per input set,</strong> in input order; each output port collects into its own list, also in input order, so <code>checked.valid</code> and <code>checked.bad</code> stay aligned set by set.</li>
+<li><strong>Type rule the transpiler must track:</strong> batching adds one list level per port. If a single call's <code>valid</code> is <code>lst row</code>, then after an <code>all</code> call <code>checked.valid</code> is a list of those lists - <code>lst lst row</code> - and <code>checked.bad</code> likewise. That is bookkeeping in the transpiler's type checker, not a limit in any target.</li>
+<li><strong>Same for pipps:</strong> an <code>all</code> call to a pipp generates the same loop around the pipp's generated function.</li>
+</ul>
+<div class="callout"><p><strong>Verdict:</strong> neither multiple returns nor batch running blocks runnable, compilable output in any of the four targets. Both are handled by generated wrapper code - a bundle type for returns, a collecting loop for batch - and Java's generated record is the largest cost either feature imposes.</p></div>
+<h3 style="margin-top:1mm">Python: why it is not the hard case</h3>
+<p><strong>Verdict: include it.</strong> The front end still produces the one AST, so Python is one more emitter - not a second transpiler, and no new parser. Its shape matches CShort: newlines and indentation, no semicolons or braces; <code>feh</code> becomes <code>for</code>, <code>cth</code> becomes <code>except</code>, and <code>asy</code> / <code>awt</code> and <code>and</code> / <code>or</code> / <code>not</code> keep their names.</p>
+<ul>
+<li><strong>Types become annotations:</strong> <code>lst</code> to <code>list</code>, <code>dct</code> to <code>dict</code>, <code>row</code> to a dict or dataclass, <code>nul</code> to <code>None</code>; queries become comprehensions. Member operations need the same per-target mapping the other targets already need.</li>
+<li><strong>The gaps do not block mapps:</strong> pointers, <code>ref</code> / <code>out</code>, unsigned types, and <code>chk</code> / <code>unc</code> have no Python equivalent - and are already out of scope for mapps v1 (Section 15), so the Python emitter rejects them plainly. <code>dec</code> maps to <code>Decimal</code>.</li>
+</ul>
+<h3 style="margin-top:1mm">The transpiled export</h3>
+<ul>
+<li>Per mapp, from the exact version that ran, and read-only: fix the mapp, regenerate the export.</li>
+<li>The export header names the mapp, its version, and the target language.</li>
+<li>A line map ties each output line back to its CShort line, for breakpoints and errors.</li>
+<li>Same for pipps (their call sequence) and parms (their resolved values).</li>
+</ul>
+<div class="callout"><p><strong>Round-trip rule:</strong> symbol and alpha form transpile identically in every target - the transpiler normalises tokens first (<code>as</code> and <code>=</code> are one token), so form is purely a typing choice.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>15</span></div>
+</div>
+
+<div class="page compact" style="padding-top:9mm;padding-bottom:11mm">
+<h2 style="font-size:14.5pt">13 (continued) &nbsp;Running in the app: the interpreter</h2>
+<p>Transpilation is not how a mapp first runs. <strong>The first runnable path is a CShort interpreter inside the app: it executes mapps directly, with no C#, Python, Java, or JavaScript generated first.</strong> That is what Run Now does.</p>
+<h3>One front end, two back ends</h3>
+<p>The interpreter and the transpiler share everything up to the point of execution: the same tokeniser, parser, and AST. They differ only in what they do with that tree - the transpiler walks it to <em>emit</em> code in a target language; the interpreter walks it to <em>do</em> what it says, node by node (a tree-walking interpreter). A mapp that runs in the interpreter is the same file, parsed the same way, that later transpiles.</p>
+<h3>What the walk covers: the mapps subset</h3>
+<ul>
+<li><strong>Core statements:</strong> variables and assignment (<code>as</code>), expressions, <code>if</code> / <code>els</code>, <code>feh</code> / <code>whl</code> / <code>for</code>, <code>ret</code>, <code>brk</code>, <code>ctn</code> - the Section 8 subset.</li>
+<li><strong>Calls to other mapps:</strong> a call walks the callee's AST with the passed values bound to its in ports, and returns its out ports as one bundle of host values - the same bundle rule as Section 13, held in memory instead of spelled as a tuple or record.</li>
+<li><strong>The <code>all</code> multi-call:</strong> the interpreter simply runs its loop - call once per input set, collect each out port into a list, in input order - the same shape the transpiler generates as code.</li>
+<li><strong>Pipps and parms:</strong> a run walks the parm's resolved values into the pipp's steps, each step an interpreted call, so the bench and run records behave as the Mapps spec describes.</li>
+</ul>
+<h3>Member calls: mapped to the host, once</h3>
+<p>A mapp's real work often sits in member calls - <code>csv.parse</code>, <code>valid.add(r)</code>, <code>r.name</code>. The interpreter does not transpile these; it looks each one up in a <strong>host mapping table</strong> pairing a member operation with the host equivalent that performs it in the app (CSV parsing, list append, field read). Each operation is mapped <strong>once</strong> and every mapp reuses it - the counterpart to the per-target member mapping each emitter needs. An unmapped member call is a plain error naming the operation, never a silent no-op.</p>
+<h3>Async, and errors that point at CShort</h3>
+<ul>
+<li><strong><code>asy</code> / <code>awt</code>:</strong> at an <code>awt</code> node the walk suspends; the host performs the actual asynchronous operation and resumes the walk with its result. An <code>asy</code> mapp therefore runs in the interpreter without any target-language async machinery.</li>
+<li><strong>Errors point back at the CShort source line.</strong> Every AST node carries the line it came from, so a runtime failure is reported as the mapp (or pipp step) and the CShort line that failed - the live counterpart to the export's line map, and the line the workbench shows when a step fails.</li>
+</ul>
+<div class="callout warn"><p><strong>The interpreter's limits are the transpiler's reason to exist.</strong> A tree walk is slower than compiled output - every node is visited and dispatched at run time, with none of a target compiler's optimisation - and an interpreted mapp is <strong>not a standalone program</strong>: it runs only inside the app, on the host's mapping table and bench. Producing a file that runs outside the app is what the transpiler is for.</p></div>
+<div class="callout"><p><strong>Build order, settled:</strong> interpreter first - it gets mapps running in the app with the least machinery (one parser, one AST, one walk) and proves the bundle and <code>all</code> rules in running code. Transpiler second, reusing the same AST and rules, for export, deeper debugging, and running outside the app.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>16</span></div>
+</div>
+
+<div class="page compact">
+<h2>14 &nbsp;Collision and ambiguity register</h2>
+<p>Every known clash in the combined tables, with the resolution this spec adopts. Nothing here is left as "the parser will figure it out" without saying how.</p>
+<table>
+<tr><th style="width:26%">Clash</th><th>Resolution</th></tr>
+<tr><td><code>&gt;= le</code> / <code>&lt;= ge</code> in the matrix; <code>!= ne</code>; <code>! nt</code></td><td>Resolved by the Guide, which outranks the matrix: <code>gte</code>, <code>lte</code>, <code>neq</code>, and <code>not</code> stand. The matrix forms are superseded, and examples now use the Guide forms freely.</td></tr>
+<tr><td><code>as</code>: assignment vs C#'s <code>as</code> cast operator</td><td>The Guide settles this by making <code>as</code> context-sensitive: assignment in statements, type-casting in expressions. One token, two positions, no ambiguity in practice. The <code>cst</code> form proposed in the earlier draft of this spec is dropped - it is not needed, and inventing it would have contradicted the Guide.</td></tr>
+<tr><td><code>in</code>: loop keyword vs <code>in.</code> import source</td><td>The source is always written with its member token (<code>in.cards_csv</code> / <code>in dt cards_csv</code>); the keyword is always followed by a value, never a member access on the word <code>in</code> itself. The two positions never overlap.</td></tr>
+<tr><td><code>ns</code> vs the Guide's <code>nsp</code></td><td><strong>No clash, so the split is removed.</strong> Checked against every table: no other token is <code>ns</code>, and <code>cns</code> (const) and <code>uns</code> (unsafe) are different whole tokens - the tokeniser matches whole words, never prefixes. <code>ns</code> is now the only namespace keyword, in headers and full CShort alike; <code>nsp</code> is retired, not reserved.</td></tr>
+<tr><td><code>dec</code>: decimal type vs decrement</td><td>The Guide uses <code>dec</code> for both, context-sensitive - the same pattern as <code>as</code>. Position decides: type before a name, operator after a value. This double use is called out explicitly in Section 4 rather than left quiet. Fallback spelling <code>dcr</code> stays reserved (Decision D4, settled).</td></tr>
+<tr><td><code>ush</code>: ushort type vs unsigned shift</td><td>The shift takes <code>sru</code>, not a form built on <code>ush</code>. The type keeps <code>ush</code>.</td></tr>
+<tr><td><code>sea</code> (sealed) vs <code>sel</code> (select)</td><td>Deliberately given different skeletons instead of the natural collision on <code>sel</code>. Sealed is rare in mapps; <code>sel</code> is the Guide's query word and appears in queries.</td></tr>
+<tr><td>Earlier Completed proposals vs the Guide</td><td>Superseded, and replaced everywhere in this spec: <code>cat</code> &rarr; <code>cth</code> (catch), <code>itr</code> &rarr; <code>itl</code> (internal), <code>rec</code> &rarr; <code>rcd</code> (record). A Completed form survives only where the Guide is silent.</td></tr>
+<tr><td><code>dt</code> in decimals: <code>3.14</code></td><td>A point between two digits is part of the number token, never member access. Member access requires a name on its left.</td></tr>
+<tr><td><code>imp</code>: implicit (Completed) vs parm import (New)</td><td>Parm imports are the only <code>imp</code> a mapps file contains - implicit conversions are not written in mapps. In full CShort outside mapps, the import directive does not exist, so <code>imp</code> means implicit there.</td></tr>
+<tr><td><code>.x</code> literal index vs member access</td><td>A digit immediately after the point makes it an index (<code>a.0</code>); a letter makes it a member (<code>a.len</code>). Stated in the source matrix and kept.</td></tr>
+</table>
+<div class="callout"><p><strong>Buildability verdict: no entry in this register blocks a working first build.</strong> Every clash resolves by a rule a lexer or parser applies mechanically, with no guessing and no asking the user: a superseded form is not recognised at all (<code>le</code>/<code>ge</code>, <code>nsp</code>); the token's shape decides (<code>dt</code> in decimals, digit vs letter after the point); grammar position decides (<code>as</code>, <code>dec</code>, <code>in</code> - the two uses never occur in the same position); or the file kind decides (<code>imp</code> in a parm vs full CShort). What remains is implementation work, not ambiguity: write parser tests for <code>as</code> and <code>dec</code> first; <code>dcr</code> stays reserved if <code>dec</code> ever confuses in practice.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>17</span></div>
+</div>
+
+<div class="page">
+<h2>15 &nbsp;Completeness audit: the 209-row inventory</h2>
+<p>The C# specifications listing was used as a checklist. Each of its groups is accounted for below - specified, or named out of scope for mapps v1 with a form still assigned, so that "out of scope" never means "undefined".</p>
+<table>
+<tr><th style="width:34%">Inventory group</th><th style="width:14%">Rows</th><th>Where it lands</th></tr>
+<tr><td>Reserved keywords</td><td>~79</td><td>All assigned a form (Section 6). The mapps subset is Section 8.</td></tr>
+<tr><td>Contextual keywords</td><td>~40</td><td>All assigned a form (Section 7). Most appear only in transpiled or adapter code.</td></tr>
+<tr><td>Primary expressions (member, call, index, null-conditional)</td><td>~20</td><td>Section 4: <code>dt</code>, <code>q p</code>, <code>at</code>, <code>.n</code>, <code>ndt</code>, <code>inc</code>, <code>dec</code>.</td></tr>
+<tr><td>Unary operators</td><td>~16</td><td>Section 4-5: <code>not</code>, <code>inv</code>, <code>sb</code>, and the cast written <code>as</code>. Pointer forms (<code>&amp;x</code>, <code>*x</code>, <code>-&gt;</code>) get forms - <code>adr</code>, <code>dref</code>, <code>arf</code> - but are out of scope for mapps v1.</td></tr>
+<tr><td>Multiplicative / additive / shift</td><td>~11</td><td>Sections 4-5, with precedence in Section 5.</td></tr>
+<tr><td>Relational, equality, boolean, conditional</td><td>~22</td><td>Section 5, with <code>lte</code> / <code>gte</code> / <code>neq</code> / <code>not</code> as the Guide gives them.</td></tr>
+<tr><td>Assignment and lambda</td><td>~16</td><td><code>as</code>, the compound rule (operator + <code>a</code>), and <code>lam</code>.</td></tr>
+<tr><td>Range</td><td>1</td><td><code>rng</code> (Section 4).</td></tr>
+<tr><td>Switch and with expressions</td><td>2</td><td><code>swi</code>/<code>cas</code>/<code>def</code> statements (Section 8); <code>wth</code> for with-expressions in full CShort.</td></tr>
+</table>
+<h3>Defined but out of scope for mapps v1</h3>
+<p>These have CShort forms, so nothing is missing, but a mapp may not use them in the first build - the transpiler rejects them with a plain message rather than failing obscurely: pointers and address operators (<code>adr dref arf</code>), <code>uns</code> (unsafe), <code>fix</code> (fixed), <code>stk</code> (stackalloc), <code>got</code> (goto), <code>lok</code> (lock), and declaration-level constructs (<code>cls itf enm stt evt del</code>) that belong in adapters and transpiled code, not in a single-function mapp.</p>
+<div class="callout"><p><strong>What "more complete" means here:</strong> the Guide defines the core language - dual syntax, types, modifiers, operators, queries, async - and the matrix adds its 43 forms where the Guide is silent (four of them, <code>le ge ne nt</code>, superseded by the Guide). This spec completes the keyword and operator tables against the full inventory, and adds only the small New set the mapps system itself needs - port types, <code>to</code>, <code>all</code>, <code>imp</code>, <code>run</code>, <code>sav</code>, and the reserved source prefixes.</p></div>
+<div class="footer"><span>CShort Syntax Specification</span><span>18</span></div>
+</div>
+
+<div class="page">
+<h2>16 &nbsp;Worked example: validate_cards, end to end</h2>
+<p>The card pipeline's first mapp, complete:</p>
+<pre>ns cards
+mapp validate_cards
+  in csv str, mode str = "strict"
+  out valid lst row, bad lst row
+  rows = csv.parse
+  valid = []
+  bad = []
+  feh r in rows
+    if r.name and r.cost &gt;= 0
+      valid.add(r)
+    els
+      bad.add(r)
+  ret valid, bad</pre>
+<p>Letters only:</p>
+<pre>ns cards
+mapp validate_cards
+  in csv str cm mode str as qu strict qu
+  out valid lst row cm bad lst row
+  rows as csv dt parse
+  valid as u n
+  bad as u n
+  feh r in rows
+    if r dt name and r dt cost gte 0
+      valid dt add q r p
+    els
+      bad dt add q r p
+  ret valid cm bad</pre>
+<p class="small">Two details: the default uses <code>as</code> in alpha form (a default assigns a value to a port), and the comparison uses <code>gte</code>, the Guide's form for <code>&gt;=</code>. An earlier draft of this example avoided the comparison operators while the matrix's <code>le</code>/<code>ge</code> pairing was unsettled; the Guide settles it, so the example now says what it means directly.</p>
+<h3>Transpiled to C# (export excerpt)</h3>
+<pre>public static (List&lt;Row&gt; valid, List&lt;Row&gt; bad) ValidateCards(string csv, string mode = "strict")
+{
+    var rows = csv.Parse();
+    var valid = new List&lt;Row&gt;();
+    var bad = new List&lt;Row&gt;();
+    foreach (var r in rows)
+    {
+        if (r.Name != null &amp;&amp; r.Cost &gt;= 0)
+            valid.Add(r);
+        else
+            bad.Add(r);
+    }
+    return (valid, bad);
+}</pre>
+<div class="footer"><span>CShort Syntax Specification</span><span>19</span></div>
+</div>
+
+<div class="page compact">
+<h2>17 &nbsp;Decisions - all settled</h2>
+<p>The Guide closed the biggest open point - the comparison forms - and several smaller ones. The author has now accepted every recommendation this spec made on the rest, and added one decision of his own (D7). Nothing here remains open: this table is the settled record a builder works from.</p>
+<table class="dense">
+<tr><th style="width:8%">#</th><th style="width:40%">Decision</th><th>Settled as</th></tr>
+<tr><td>D1</td><td><strong>Resolved by the Guide.</strong> The matrix paired <code>&gt;=</code> with <code>le</code> and <code>&lt;=</code> with <code>ge</code>, which read swapped.</td><td>The Guide gives <code>gte</code> and <code>lte</code> - and <code>neq</code> for <code>!=</code>, <code>not</code> for <code>!</code>. Those forms stand throughout this spec; the matrix entries are superseded. No action left. Worth one tidy-up in the matrix itself, so the two files agree.</td></tr>
+<tr><td>D2</td><td>Accept the remaining Completed keyword and operator forms wholesale, or review them in batches?</td><td><strong>Accepted wholesale.</strong> All remaining Completed keyword and operator forms are accepted as specified, in full - no batch review and no staged sign-off. The full tables stand as the settled forms. The mapps subset (Section 8) remains what a mapp normally uses and what the first build implements first, but that is an implementation order, not a condition on acceptance. No form is left undefined or pending review.</td></tr>
+<tr><td>D3</td><td>Text delimiter in strict alpha typing: <code>qu ... qu</code>, or keep quotes with no alpha form?</td><td><strong>Accepted: <code>qu ... qu</code> stays defined but optional.</strong> Quotes remain the normal spelling; the alpha pair keeps the "alpha option for everything" promise literally true.</td></tr>
+<tr><td>D4</td><td>Decrement: the Guide's context-sensitive <code>dec</code> - the same token as the decimal type - or the unambiguous <code>dcr</code>?</td><td><strong>Accepted: the Guide's <code>dec</code> stands.</strong> Position separates type from operator, as it does for <code>as</code>. <code>dcr</code> stays reserved as an escape hatch; switching later breaks nothing that has not been written yet.</td></tr>
+<tr><td>D5</td><td>Named-argument alpha marker: <code>to</code>, as proposed, or another word?</td><td><strong>Accepted: <code>to</code> stands.</strong> It reads naturally in a call, is two letters, and collides with nothing in the tables.</td></tr>
+<tr><td>D6</td><td>Should symbol form and alpha form be allowed to mix inside one statement, or only inside one file?</td><td><strong>Accepted: mixing is allowed inside a statement</strong> (Sections 1-2 already state it). Forbidding mixes would punish exactly the half-remembered, mid-thought typing the system is built for.</td></tr>
+<tr><td>D7</td><td>Namespace keyword: the author's own addition - <code>ns</code>, to match the mapp/pipp headers and be shorter, in place of the Guide's <code>nsp</code> - if it causes no clash.</td><td><strong>Settled: <code>ns</code>, everywhere.</strong> The clash check was run against every table (Section 14): no other token is <code>ns</code>, and the near neighbours <code>cns</code> and <code>uns</code> are distinct whole tokens. <code>ns</code> is now the keyword in file headers and full CShort declarations alike; <code>nsp</code> is superseded and retired.</td></tr>
+</table>
+<h3>Also settled, from earlier versions</h3>
+<ul>
+<li>Input sources live at the call site, read off the value - Mapps Spec v0.5, Section 10. Generated calls use the named form - v0.5.</li>
+<li>Mapps never call pipps - v0.3, enforced in Section 11. Human input is collected at run start only - v0.2.</li>
+<li><code>lte</code> / <code>gte</code>, <code>neq</code>, <code>not</code>, <code>cth</code>, <code>itl</code>, <code>rcd</code>, and the context-sensitive <code>as</code> are the Guide's forms - settled by Guide v1.0.</li>
+<li>Dual syntax - Mobile and Desktop Mode over one AST - is the core architecture, per the Guide.</li>
+<li>Python is a fourth transpilation target for the mapps subset - the author's request; Section 13 gives the reasoning.</li>
+<li>Multiple returns are one named bundle and <code>all</code> is a collecting loop, both generated per target; and the in-app interpreter over the shared AST runs first (Run Now), the transpiler second (Section 13).</li>
+<li>No collision in Section 14 blocks building a working version from this spec - verdict stated there.</li>
+</ul>
+<div class="footer"><span>CShort Syntax Specification</span><span>20</span></div>
+</div>
+
+<div class="page compact" style="padding-top:10mm">
+<h2>18 &nbsp;Cheat sheet: the whole syntax on one page</h2>
+<h3>Files</h3>
+<pre>mapp:  ns X / mapp name / in ports / out ports / body ... ret
+pipp:  ns X / pipp name / in ports / out ports / steps ... ret
+parm:  parm name / imp ... / values / run calls</pre>
+<h3>The tokens that do most of the work</h3>
+<table>
+<tr><th>Symbol</th><th>Alpha</th><th>Symbol</th><th>Alpha</th><th>Symbol</th><th>Alpha</th></tr>
+<tr><td><code>=</code></td><td><code>as</code></td><td><code>.</code></td><td><code>dt</code></td><td><code>,</code></td><td><code>cm</code></td></tr>
+<tr><td><code>( )</code></td><td><code>q p</code></td><td><code>{ }</code></td><td><code>d b</code></td><td><code>[ ]</code></td><td><code>u n</code></td></tr>
+<tr><td><code>==</code></td><td><code>eq</code></td><td><code>!=</code></td><td><code>neq</code></td><td><code>!</code></td><td><code>not</code></td></tr>
+<tr><td><code>&lt;=</code></td><td><code>lte</code></td><td><code>&gt;=</code></td><td><code>gte</code></td><td><code>%</code></td><td><code>mod</code></td></tr>
+<tr><td><code>+ - * /</code></td><td><code>ad sb mu dv</code></td><td><code>&lt; &gt;</code></td><td><code>lt gt</code></td><td><code>a[i]</code></td><td><code>a at i</code></td></tr>
+<tr><td><code>&amp;&amp; ||</code></td><td><code>and or</code></td><td><code>name:</code></td><td><code>name to</code></td><td><code>#</code></td><td><code>cmt</code></td></tr>
+</table>
+<h3>Words</h3>
+<p><code>if els swi cas def &nbsp; feh for whl &nbsp; try cth fin &nbsp; ret brk ctn thr &nbsp; tru fal nul &nbsp; asy awt</code></p>
+<h3>Query words</h3>
+<p><code>frm inn whr ord sel asc</code></p>
+<h3>Modes</h3>
+<p>Mobile Mode: <code>d b</code>, <code>q p</code>, <code>u n</code>, no parentheses after <code>if</code> / <code>whl</code> / <code>for</code>. Desktop Mode: same keywords with <code>{ }</code>, <code>( )</code>, <code>[ ]</code>. One AST, either spelling.</p>
+<h3>Sources at a call site</h3>
+<p><code>ask.x</code> human, at run start &nbsp;&bull;&nbsp; <code>parm.x</code> parm value &nbsp;&bull;&nbsp; <code>in.x</code> import &nbsp;&bull;&nbsp; <code>step.port</code> earlier output &nbsp;&bull;&nbsp; <code>"text"</code> / <code>300</code> literal</p>
+<h3>Types</h3>
+<p><code>str int lng dbl dec bln chr &nbsp; lst dct row fil any non &nbsp; num</code> (generic number)</p>
+<p><strong>Returns / batch / running:</strong> <code>ret a, b</code> = one named bundle (tuple / record / destructured, per target); <code>all</code> = one call per input set, ports collected as lists, in order. In-app, mapps run on the interpreter (Run Now); transpiler = export / outside the app.</p>
+<div class="callout"><p><strong>Writing your first mapp:</strong> copy the starter <code>count_words</code> from Section 9, change the name and ports, and write the body with just <code>as</code>, <code>dt</code>, and <code>q p</code>. Everything else is there for when you reach for it.</p></div>
+<p class="meta">End of specification. Statuses: Yours = defined in the Guide v1.0 or the source matrices (the Guide outranks the matrix). Completed = proposed here against the C# inventory. New = added for the mapps system. Decisions D1-D7 are all settled (Section 17). The namespace keyword is <code>ns</code> throughout.</p>
+<div class="footer"><span>CShort Syntax Specification</span><span>21</span></div>
+</div>
+
+</body></html>
