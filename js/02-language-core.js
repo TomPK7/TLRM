@@ -189,7 +189,7 @@
           continue;
         }
         var two = text.substr(i, 2);
-        if (["==", "!=", ">=", "<=", "+=", "-=", "*=", "/=", "%=", "++", "--", "?.", ".."].indexOf(two) >= 0) {
+        if (["==", "!=", ">=", "<=", "+=", "-=", "*=", "/=", "%=", "++", "--", "?.", "..", "&&", "||", "??"].indexOf(two) >= 0) {
           toks.push({ type: "sym", value: two, col: st }); i += 2; continue;
         }
         if ("()[]{},:.=<>+-*/%!".indexOf(c) >= 0) { toks.push({ type: "sym", value: c, col: st }); i++; continue; }

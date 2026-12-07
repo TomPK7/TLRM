@@ -999,7 +999,7 @@
         $("editorFoot").textContent = "";
         $("runTargetName").textContent = "";
       }
-      buildForm();
+      buildForm(fromOpen);
       updateParmPreview();
       renderLibrary();
       if (typeof renderFileMeta === "function") renderFileMeta();
@@ -1253,9 +1253,22 @@
       });
     }
 
-    function buildForm() {
+    /* fresh: rebuild from the file's sample inputs. That is the
+       default — building the form (opening a file, or a direct
+       buildForm() call) shows the file as its author left it, with
+       the sample inputs filled in. Only a re-parse after an edit
+       (fresh === false) carries the previous form's values over,
+       so typing in the editor never loses what the user entered
+       in the Run card — including a field they deliberately
+       cleared. Before this, every rebuild carried the old values
+       over, so a cleared field in the open file blanked out the
+       sample on the next build and the overload highlight went
+       dark; the failure only showed on a second golden run in
+       the same session, once the open file was demo.pick. */
+    function buildForm(fresh) {
       var prev = collectForm();
       if (runNowSample) { prev = {}; runNowSample = false; }
+      if (fresh !== false) prev = {};
       formEl.innerHTML = "";
       if (!currentFile) {
         formEl.innerHTML = "<p class='empty-note'>The source doesn't parse yet — fix it and the run form will appear here.</p>";

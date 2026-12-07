@@ -367,14 +367,10 @@ function applyAutostyleToSource(src, settings) {
    - `dec`: the decimal type as well as the postfix decrement —
      `dec` stays `dec` in the alpha-to-symbol direction, while
      `--` still converts to `dec` (it is only ever the postfix).
-   - `and` / `or` / `nco`: their symbol spellings (`&&`, `||`,
-     `??`) are not accepted by the Layer 1 tokeniser at all — a
-     file containing them does not tokenise — so converting to
-     them would produce a file that no longer parses. This is a
-     pre-existing gap (the quick reference lists the symbol
-     spellings), flagged, not fixed here: fixing it would be a
-     language change, out of scope for the UI round. `not` /
-     `!` DOES convert: `!` tokenises and parses.
+   - `and` / `or` / `nco`: convert to `&&` / `||` / `??` and back.
+     The Layer 1 tokeniser accepts the symbol spellings, and the
+     expression parser maps them to the same AST nodes as the alpha
+     words, so a converted file still parses in every spelling.
    - `qu … qu` vs `" … "`, `cmt` vs `#`: string delimiters and
      comments are copied through untouched, like the case pass.
    - `?.`, `..`, `is`, `wth`, `where`, `prp` / `pop` / `pul`,
@@ -389,6 +385,7 @@ var SYNTAX_ALPHA_TO_SYMBOL = {
   cm: ",", dt: ".", to: ":",
   eq: "==", neq: "!=", lt: "<", gt: ">", lte: "<=", gte: ">=",
   ad: "+", sb: "-", mu: "*", dv: "/", mod: "%",
+  and: "&&", or: "||", nco: "??",
   not: "!", inc: "++",
   tru: "true", fal: "false", nul: "null"
 };
@@ -397,6 +394,7 @@ var SYNTAX_SYMBOL_TO_ALPHA = {
   ",": "cm", ".": "dt", ":": "to",
   "==": "eq", "!=": "neq", "<": "lt", ">": "gt", "<=": "lte", ">=": "gte",
   "+": "ad", "-": "sb", "*": "mu", "/": "dv", "%": "mod",
+  "&&": "and", "||": "or", "??": "nco",
   "!": "not", "++": "inc", "--": "dec",
   "=": "as",
   "true": "tru", "false": "fal", "null": "nul"

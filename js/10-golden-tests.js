@@ -1373,17 +1373,17 @@
     },
     {
       name: "Autostyle syntax form: alpha → symbol converts brackets, separators, and operators, and the result still parses",
-      expected: "with syntax form symbol, dt becomes . (txt.len, no spaces), gt becomes >, not becomes !, eq becomes ==, while as, and, at, and the string \"a == b\" stay exactly as typed; the converted source parses as demo.form_probe",
+      expected: "with syntax form symbol, dt becomes . (txt.len, no spaces), gt becomes >, not becomes !, eq becomes ==, and becomes &&, while as, at, and the string \"a == b\" stay exactly as typed; the converted source parses as demo.form_probe",
       run: function (reg) {
         var src = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt dt len gt 0 and not txt at 0 eq \"a == b\"\n  ret\n";
         var styled = applyAutostyleToSource(src, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "symbol" });
-        var want = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt.len > 0 and ! txt at 0 == \"a == b\"\n  ret\n";
+        var want = "ns demo\nmapp form_probe\n  in str txt\n  out bln r\n  r as txt.len > 0 && ! txt at 0 == \"a == b\"\n  ret\n";
         var fails = [];
         if (styled !== want) fails.push("styled source: " + JSON.stringify(styled));
         var f = null;
         try { f = parseFile(styled); } catch (e) { fails.push("converted source does not parse: " + e.message); }
         if (f && f.id !== "demo.form_probe") fails.push("converted id: " + (f && f.id));
-        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "alpha → symbol: txt.len > 0 and ! txt at 0 == \"a == b\" · as, and, at, and the string untouched · parses as demo.form_probe" };
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "alpha → symbol: txt.len > 0 && ! txt at 0 == \"a == b\" · as, at, and the string untouched · parses as demo.form_probe" };
       }
     },
     {
@@ -1412,6 +1412,128 @@
         var legacy = applyAutostyleToSource(src, { ns: "off", mapp: "off", cls: "off", variable: "off", syntax: "off" });
         if (legacy !== src) fails.push("settings without syntaxForm changed the source: " + JSON.stringify(legacy));
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "asis and legacy settings both return the source unchanged" };
+      }
+    },
+    {
+      name: "Tokenizer: &&, ||, and ?? parse as and / or / nco — complex conditionals and null-coalescing, alpha and symbol spellings equivalent, in the interpreter and all four transpilers",
+      expected: "a probe using (x1 && x2) || (!x1 && x3) and word ?? \"dflt\" gives the same r and t as the alpha-spelled probe on 6 input sets (including word nul → \"dflt\"); both spellings transpile to C#, Python, Java, JavaScript with the target's own operators (JS/C# && || ??, Python and/or + is not None, Java && || + Cs.nco); the transpiled JavaScript executed here matches the interpreter",
+      run: function (reg) {
+        var fails = [];
+        var alphaSrc = "ns demo\nmapp logic_probe\n  in bln x1, bln x2, bln x3\n  in str word\n  out bln r\n  out str t\n  r as q x1 and x2 p or q not x1 and x3 p\n  t as word nco \"dflt\"\n  ret\n";
+        var symSrc = "ns demo\nmapp logic_probe\n  in bln x1, bln x2, bln x3\n  in str word\n  out bln r\n  out str t\n  r as (x1 && x2) || (!x1 && x3)\n  t as word ?? \"dflt\"\n  ret\n";
+        var aF = null, sF = null;
+        try { aF = parseFile(alphaSrc); } catch (e) { fails.push("alpha probe does not parse: " + e.message); }
+        try { sF = parseFile(symSrc); } catch (e) { fails.push("symbol probe does not parse: " + e.message); }
+        if (aF && sF) {
+          var cases = [
+            [true, true, false, "hi", true, "hi"],
+            [false, false, true, "hi", true, "hi"],
+            [false, false, false, "hi", false, "hi"],
+            [true, false, true, "hi", false, "hi"],
+            [true, true, false, null, true, "dflt"],
+            [false, false, true, null, true, "dflt"]
+          ];
+          cases.forEach(function (c, i) {
+            var ar, sr;
+            try { ar = invoke(aF, named({ x1: c[0], x2: c[1], x3: c[2], word: c[3] }), gtCtx(reg), 1); } catch (e) { fails.push("alpha case " + (i + 1) + " threw: " + e.message); return; }
+            try { sr = invoke(sF, named({ x1: c[0], x2: c[1], x3: c[2], word: c[3] }), gtCtx(reg), 1); } catch (e) { fails.push("symbol case " + (i + 1) + " threw: " + e.message); return; }
+            if (ar.r !== c[4] || ar.t !== c[5]) fails.push("alpha case " + (i + 1) + ": r=" + ar.r + " t=" + JSON.stringify(ar.t) + ", want r=" + c[4] + " t=" + JSON.stringify(c[5]));
+            if (sr.r !== c[4] || sr.t !== c[5]) fails.push("symbol case " + (i + 1) + ": r=" + sr.r + " t=" + JSON.stringify(sr.t) + ", want r=" + c[4] + " t=" + JSON.stringify(c[5]));
+          });
+          ["cs", "py", "java", "js"].forEach(function (lang) {
+            var code;
+            try { code = transpileFile(sF, lang, reg).code; } catch (e) { fails.push("symbol probe to " + lang + " threw: " + e.message); return; }
+            if (!code || !code.trim().length) { fails.push("symbol probe to " + lang + " came back empty"); return; }
+            if (lang === "py") {
+              if (code.indexOf(" and ") < 0 || code.indexOf(" or ") < 0) fails.push("python output lacks and / or");
+              if (code.indexOf("is not None") < 0) fails.push("python output lacks the nco conditional (is not None)");
+            } else if (lang === "java") {
+              if (code.indexOf("&&") < 0 || code.indexOf("||") < 0) fails.push("java output lacks && / ||");
+              if (code.indexOf("Cs.nco(") < 0) fails.push("java output lacks Cs.nco(");
+              /* The nco helper is generic so a ?? result can land in
+                 a typed variable (t = Cs.nco(word, "dflt") must
+                 compile as a String assignment, not an Object one). */
+              if (code.indexOf("static <T> T nco(T a, T b)") < 0) fails.push("java output lacks the generic Cs.nco helper");
+            } else {
+              if (code.indexOf("&&") < 0 || code.indexOf("||") < 0 || code.indexOf("??") < 0) fails.push(lang + " output lacks && / || / ??");
+            }
+          });
+          try {
+            var fn = defName(sF, "js");
+            var driver = "(function () {\n" + transpileFile(sF, "js", reg).code + "\ntry { window.__logicJs = " + fn + "(true, false, true, \"hi\"); } catch (e) { window.__logicJsError = String(e && e.message || e); }\n})();";
+            var sc = document.createElement("script");
+            sc.textContent = driver;
+            document.body.appendChild(sc);
+            var out = window.__logicJs, gerr = window.__logicJsError;
+            if (sc.remove) sc.remove();
+            delete window.__logicJs; delete window.__logicJsError;
+            if (gerr) fails.push("executed JS threw: " + gerr);
+            else if (!out || out.r !== false || out.t !== "hi") fails.push("executed JS: " + JSON.stringify(out) + ", want {r:false, t:\"hi\"}");
+          } catch (e) { fails.push("executed JS check threw: " + (e && e.message || e)); }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "&& / || / ?? parse as and / or / nco · 6 cases identical across spellings, including word nul → \"dflt\" · all four targets emit their own operators · executed JS matches the interpreter", note: "C#, Python, and Java outputs are checked for their operator spellings here; they are executed outside the browser during verification." };
+      }
+    },
+    {
+      name: "Autostyle syntax form: and / or / nco convert to && / || / ?? and back, round-tripping exactly",
+      expected: "with syntax form symbol, and becomes &&, or becomes ||, nco becomes ??, while the string \"a && b\" stays untouched; symbol → alpha converts them back; alpha → symbol → alpha returns the source byte-for-byte, and the converted source parses",
+      run: function (reg) {
+        var src = "ns demo\nmapp form_ops\n  in bln x1\n  in bln x2\n  in str word\n  out bln r\n  out str t\n  r as x1 and x2 or not x1\n  t as word nco \"a && b\"\n  ret\n";
+        var sym = applyAutostyleToSource(src, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "symbol" });
+        var wantSym = "ns demo\nmapp form_ops\n  in bln x1\n  in bln x2\n  in str word\n  out bln r\n  out str t\n  r as x1 && x2 || ! x1\n  t as word ?? \"a && b\"\n  ret\n";
+        var fails = [];
+        if (sym !== wantSym) fails.push("alpha → symbol: " + JSON.stringify(sym));
+        var back = applyAutostyleToSource(sym, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "alpha" });
+        if (back !== src) fails.push("symbol → alpha round trip: " + JSON.stringify(back));
+        var f = null;
+        try { f = parseFile(sym); } catch (e) { fails.push("converted source does not parse: " + e.message); }
+        if (f && f.id !== "demo.form_ops") fails.push("converted id: " + (f && f.id));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "and → && · or → || · nco → ?? · \"a && b\" untouched · round trip byte-for-byte · converted source parses as demo.form_ops" };
+      }
+    },
+    {
+      name: "Run card: building the form shows the sample inputs — a blanked field in the open file must not blank the sample, while typing in the editor keeps what was entered",
+      expected: "with demo.pick open and x cleared, a re-parse after an edit keeps x blank, but building the form fresh (opening the file, or switching away and back) shows the sample x=5 and highlights (int x)",
+      run: function (reg) {
+        var fails = [];
+        var pick = reg["demo.pick"];
+        if (!pick) return { pass: false, actual: "demo.pick is not in the registry" };
+        var savedFile = currentFile, savedId = currentId;
+        try {
+          currentFile = pick; currentId = "demo.pick";
+          buildForm();
+          var form = document.getElementById("inputForm");
+          var xEl = form.querySelector("input[data-port-name='x']");
+          if (!xEl) fails.push("no x field in the demo.pick form");
+          else {
+            if (xEl.value !== "5") fails.push("fresh demo.pick form shows x = " + JSON.stringify(xEl.value) + ", want \"5\" (the sample)");
+            xEl.value = "";
+            /* A re-parse after an edit (fresh === false) must keep
+               what the user entered — a deliberately cleared field
+               stays cleared. */
+            buildForm(false);
+            var xKept = form.querySelector("input[data-port-name='x']");
+            if (!xKept || xKept.value !== "") fails.push("re-parse after an edit refilled x = " + JSON.stringify(xKept && xKept.value) + ", want \"\" (the cleared value is the user's)");
+            /* Building the form fresh shows the sample again. */
+            buildForm();
+            var xFresh = form.querySelector("input[data-port-name='x']");
+            if (!xFresh || xFresh.value !== "5") fails.push("fresh build after clearing shows x = " + JSON.stringify(xFresh && xFresh.value) + ", want \"5\" (the sample)");
+            var other = reg["cards.validate_cards"];
+            if (!other) fails.push("cards.validate_cards is not in the registry");
+            else {
+              currentFile = other; currentId = "cards.validate_cards"; buildForm();
+              currentFile = pick; currentId = "demo.pick"; buildForm();
+              var xBack = form.querySelector("input[data-port-name='x']");
+              if (!xBack || xBack.value !== "5") fails.push("after switching away and back, x = " + JSON.stringify(xBack && xBack.value) + ", want \"5\" (the sample)");
+              var box = document.getElementById("overloadBox");
+              var sel = -99;
+              if (box) box.querySelectorAll(".ov-sig").forEach(function (el, i) { if (el.classList.contains("ov-selected")) sel = i; });
+              if (sel !== 0) fails.push("highlight after switching back: got " + sel + ", want 0 (int x)");
+            }
+          }
+        } catch (e) { fails.push("threw: " + (e && e.message || e)); }
+        try { currentFile = savedFile; currentId = savedId; buildForm(); } catch (e) { /* the next open rebuilds the form anyway */ }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "re-parse after an edit keeps a cleared x blank · building the form fresh restores the sample x=5 and highlights (int x), including after switching away and back" };
       }
     },
     {
