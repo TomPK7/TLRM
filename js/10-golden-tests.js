@@ -1893,15 +1893,28 @@
         if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return { pass: false, actual: "URL.createObjectURL is not available in this browser" };
         var prevDl = (typeof lastDownload !== "undefined") ? lastDownload : null;
         var prevHidden = bar.hidden;
+        /* A real offerDownload performs a real anchor download — and the
+           golden tests auto-run on page load, so calling it here used to
+           download probe.txt / probe2.txt on every refresh. Stub the
+           anchor step for the duration of this test only: the bar, the
+           Dismiss button, and Save again are still exercised for real,
+           and the stub count proves offerDownload still attempts the
+           download step. Restored in finally. */
+        var prevAnchorClick = window.downloadAnchorClick;
+        var anchorCalls = [];
+        window.downloadAnchorClick = function (url, filename) { anchorCalls.push(filename); };
         try {
           offerDownload(new Blob(["probe"], { type: "text/plain;charset=utf-8" }), "probe.txt");
           if (bar.hidden) fails.push("bar did not appear after a download");
+          if (anchorCalls.length !== 1 || anchorCalls[0] !== "probe.txt") fails.push("offerDownload did not attempt the probe.txt download step");
           dis.click();
           if (!bar.hidden) fails.push("Dismiss did not hide the bar");
           offerDownload(new Blob(["probe2"], { type: "text/plain;charset=utf-8" }), "probe2.txt");
           if (bar.hidden) fails.push("bar did not return on the next download");
+          if (anchorCalls.length !== 2 || anchorCalls[1] !== "probe2.txt") fails.push("offerDownload did not attempt the probe2.txt download step");
           if (!document.getElementById("downloadSaveAgainBtn")) fails.push("Save again button is gone");
         } finally {
+          if (typeof prevAnchorClick === "function") window.downloadAnchorClick = prevAnchorClick;
           try { if (typeof revokeLastDownloadUrl === "function") revokeLastDownloadUrl(); } catch (e) { /* best-effort */ }
           lastDownload = prevDl;
           downloadBarDismissed = false;
