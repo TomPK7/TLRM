@@ -470,10 +470,6 @@
       .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
       .first-run-steps { margin: 8px 0 0; padding-left: 20px; }
       .first-run-steps li { margin: 6px 0; font-size: 13.5px; line-height: 1.5; }
-      /* Page footer: out-of-the-way home for the First-run guide
-         link that reopens the dismissed guide card. */
-      .page-footer { margin-top: 20px; padding: 12px 4px 2px; border-top: 1px solid var(--line); text-align: center; }
-      .page-footer-link { color: var(--muted); font-weight: 600; }
       .step-status-text { font-size: 12px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; color: var(--muted); margin-left: 2px; }
       @media (max-width: 560px) {
         body { font-size: 16px; }

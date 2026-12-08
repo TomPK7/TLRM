@@ -6,11 +6,10 @@
              a modal: it never blocks the app.
              UI refinement: the Dismiss button removes the whole card
              from the main view and persists that choice ("dismissed")
-             across reloads. The guide content is never deleted — a
-             small "First-run guide" link in the page footer (at the
-             bottom of the page, after this script in the DOM, so it
-             is wired on DOMContentLoaded) restores the card, expanded,
-             and persists the restored state. */
+             across reloads. The guide content is never deleted — it
+             can be brought back from the "Dismissed explanations"
+             section in Docs, which calls the restore function
+             exposed here as window.tlrmRestoreFirstRunGuide. */
           var card = document.getElementById("firstRunCard");
           var body = document.getElementById("firstRunBody");
           var toggle = document.getElementById("firstRunToggleBtn");
@@ -48,10 +47,9 @@
           }
           toggle.addEventListener("click", function () { setHidden(!body.hidden); });
           if (dismiss) dismiss.addEventListener("click", dismissGuide);
-          document.addEventListener("DOMContentLoaded", function () {
-            var footerLink = document.getElementById("firstRunFooterLink");
-            if (footerLink) footerLink.addEventListener("click", restoreGuide);
-          });
+          /* Exposed so the Docs "Dismissed explanations" list can
+             restore the guide now that the footer link is gone. */
+          window.tlrmRestoreFirstRunGuide = restoreGuide;
           /* UI cleanup: the guide starts collapsed by default on every
              load; the header button is the show/hide control. A guide
              dismissed on an earlier visit stays dismissed. */

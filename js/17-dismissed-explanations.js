@@ -8,7 +8,10 @@
      its own key (app.firstRunGuide.v1) and its own behaviour;
      the guide only JOINS this list (by reading its key) so it
      shows up in Docs when dismissed, and restoring it here
-     goes through the guide's own footer restore.
+     calls the guide's own restore function
+     (window.tlrmRestoreFirstRunGuide), which unhides the card,
+     stores "shown", and fires tlrm:dismissed-changed so this
+     list re-renders.
    - Dismissing hides the whole block in place; restoring
      unhides it exactly where it was. Nothing is ever deleted.
    - A key may cover more than one block: the Autostyle note
@@ -177,11 +180,17 @@
     var i = list.indexOf(key);
     if (i >= 0) { list.splice(i, 1); writeList(list); }
     if (key === "firstRunGuide") {
-      /* The guide restores through its own footer link, which
-         unhides the card, stores "shown", and fires
-         tlrm:dismissed-changed so this list re-renders. */
-      var link = document.getElementById("firstRunFooterLink");
-      if (link) link.click();
+      /* The guide restores through its own restore function,
+         exposed by js/01. It unhides the card, stores "shown",
+         and fires tlrm:dismissed-changed so this list re-renders. */
+      var fn = (typeof window !== "undefined" && typeof window.tlrmRestoreFirstRunGuide === "function") ? window.tlrmRestoreFirstRunGuide : null;
+      if (fn) { fn(); return; }
+      /* Fallback if the guide script did not load: unhide the
+         card directly and record the restored state. */
+      var card = document.getElementById("firstRunCard");
+      if (card) card.hidden = false;
+      try { localStorage.setItem(GUIDE_KEY, "shown"); } catch (e) { /* best-effort */ }
+      try { document.dispatchEvent(new CustomEvent("tlrm:dismissed-changed")); } catch (e) { /* no listener yet */ }
       return;
     }
     blockEls(key).forEach(function (b) { b.hidden = false; });
