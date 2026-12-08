@@ -23,13 +23,16 @@ document.addEventListener("click", function (ev) {
     t.textContent = show ? "Hide" : "Show";
     return;
   }
-  var w = ev.target && ev.target.closest ? ev.target.closest("#wsCacheToggle") : null;
+  /* UI streamline (Dec 2026): the autosave status line itself is the
+     card header — a button, so Enter/Space work natively — that
+     shows/hides the workspace and storage details. No separate
+     show/hide button remains. */
+  var w = ev.target && ev.target.closest ? ev.target.closest("#wsCacheBadge") : null;
   if (w) {
     var wb = document.getElementById("wsCacheBody");
     if (!wb) return;
     var s2 = wb.hidden;
     wb.hidden = !s2;
     w.setAttribute("aria-expanded", s2 ? "true" : "false");
-    w.textContent = s2 ? "Hide workspace & storage details" : "Show workspace & storage details";
   }
 });

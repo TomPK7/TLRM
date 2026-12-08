@@ -1,6 +1,6 @@
 "use strict";
 /* ============================================================
-   DISMISSED EXPLANATIONS (UI round, Dec 2026)
+   DISMISSED EXPLANATIONS (UI round, Dec 2026; streamline, Dec 2026)
    Every explanation with a Dismiss button can be sent away
    persistently, and read again (or brought back) in Docs.
    - Storage: one JSON array under the NEW key
@@ -11,14 +11,31 @@
      goes through the guide's own footer restore.
    - Dismissing hides the whole block in place; restoring
      unhides it exactly where it was. Nothing is ever deleted.
-   - The two one-line view headers (workbench, artifacts) have
-     no Dismiss button and never appear here.
+   - A key may cover more than one block: the Autostyle note
+     appears twice (Workbench pointer + Settings intro) under
+     the one "autostyle" key, so dismissing either hides both
+     and Docs lists it once. Blocks are found by .expl
+     data-expl OR by a [data-dismiss-block] marker, so plain
+     hints and notes can be dismissible without an .expl div.
    ============================================================ */
 (function () {
   var KEY = "app.dismissedExplanations.v1";
   var GUIDE_KEY = "app.firstRunGuide.v1";
   var LABELS = {
     intro: "what TLRM is",
+    workbench: "Workbench",
+    artifacts: "Artifacts",
+    parmHint: "Parm file",
+    autostyle: "Autostyle",
+    syntaxForm: "Syntax form",
+    libExportNs: "Library export — namespaces",
+    libExportWs: "Library export — workspaces",
+    shareWs: "Sharing — workspace",
+    shareFile: "Sharing — single file",
+    shareCode: "Sharing — share code",
+    newNameHint: "New file — name",
+    newClsHint: "New file — class access",
+    qrIntro: "CShort quick reference",
     largeImport: "Large CSV import",
     export: "Export — transpiled code",
     golden: "Golden Tests",
@@ -66,23 +83,41 @@
     return list;
   }
 
-  /* The block in place, for hiding / restoring / reading. */
+  /* The block(s) in place, for hiding / restoring / reading.
+     A key may cover several blocks (see "autostyle"). */
+  function blockEls(key) {
+    if (key === "firstRunGuide") {
+      var card = document.getElementById("firstRunCard");
+      return card ? [card] : [];
+    }
+    if (key === "shippedReimport") {
+      var ship = document.getElementById("shippedReimportExpl");
+      return ship ? [ship] : [];
+    }
+    var out = [];
+    document.querySelectorAll('.expl[data-expl="' + key + '"], [data-dismiss-block="' + key + '"]').forEach(function (el) { out.push(el); });
+    return out;
+  }
   function blockEl(key) {
-    if (key === "firstRunGuide") return document.getElementById("firstRunCard");
-    if (key === "shippedReimport") return document.getElementById("shippedReimportExpl");
-    return document.querySelector('.expl[data-expl="' + key + '"]');
+    var els = blockEls(key);
+    return els.length ? els[0] : null;
   }
   /* The readable text of a dismissed item, as HTML. The clone's
      ids are stripped so the Docs copy never duplicates the
      original's ids; the shipped re-import copy drops its own
-     Dismiss button. */
+     Dismiss button. For "autostyle" the Docs copy is the full
+     Settings intro, not the one-line Workbench pointer. */
   function bodyHtml(key) {
     var src = null;
     if (key === "firstRunGuide") src = document.getElementById("firstRunBody");
+    else if (key === "autostyle") src = document.getElementById("settingsAutostyleIntro");
     else if (key === "shippedReimport") src = document.getElementById("shippedReimportExpl");
     else {
-      var w = document.querySelector('.expl[data-expl="' + key + '"]');
-      src = w ? w.querySelector(".expl-body") : null;
+      var w = blockEl(key);
+      if (w) {
+        src = w.querySelector ? w.querySelector(".expl-body") : null;
+        if (!src) src = w;
+      }
     }
     if (!src) return "<p>The text for this explanation is no longer on the page.</p>";
     var tmp = document.createElement("div");
@@ -94,8 +129,7 @@
 
   function applyHidden() {
     readList().forEach(function (key) {
-      var el = blockEl(key);
-      if (el) el.hidden = true;
+      blockEls(key).forEach(function (el) { el.hidden = true; });
     });
     if (guideDismissed()) {
       var card = document.getElementById("firstRunCard");
@@ -134,8 +168,7 @@
     if (!LABELS[key] || key === "firstRunGuide") return;
     var list = readList();
     if (list.indexOf(key) < 0) { list.push(key); writeList(list); }
-    var el = blockEl(key);
-    if (el) el.hidden = true;
+    blockEls(key).forEach(function (el) { el.hidden = true; });
     render();
   }
   function restore(key) {
@@ -151,8 +184,7 @@
       if (link) link.click();
       return;
     }
-    var el = blockEl(key);
-    if (el) el.hidden = false;
+    blockEls(key).forEach(function (b) { b.hidden = false; });
     render();
   }
 

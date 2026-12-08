@@ -1759,6 +1759,189 @@
         var pass = ins === "bill,percent" && b.result === "$7.5" && two.a === 6 && two.b === "done";
         return { pass: pass, actual: "in ports: " + ins + " · TipCalc " + JSON.stringify(b) + " · two outs " + JSON.stringify(two) };
       }
+    },
+    {
+      name: "UI streamline: the autosave status is one short line on a tappable card header that shows and hides the workspace details",
+      expected: "no separate show/hide button and no inside status line; the outer status is a button (aria-expanded, aria-controls wsCacheBody) whose text is one line with no 'storage layer' tail and still says 'Saved locally' when saved; tapping it toggles the details; a failed save auto-opens the details",
+      run: function (reg) {
+        var fails = [];
+        var badge = document.getElementById("wsCacheBadge");
+        var body = document.getElementById("wsCacheBody");
+        if (!badge || !body) return { pass: false, actual: "status header or details body is missing" };
+        if (document.getElementById("wsCacheToggle")) fails.push("the old #wsCacheToggle button is still on the page");
+        if (document.getElementById("saveState")) fails.push("the inside #saveState line is still on the page");
+        if (badge.tagName !== "BUTTON") fails.push("status header is a " + badge.tagName + ", not a button");
+        if (badge.getAttribute("aria-controls") !== "wsCacheBody") fails.push("header does not control wsCacheBody");
+        var savedState = autosaveState, savedTime = autosaveLastTime, savedHidden = body.hidden;
+        try {
+          autosaveState = "saved"; autosaveLastTime = "09:41"; renderSaveState();
+          var txt = badge.textContent || "";
+          if (txt.indexOf("Saved locally") < 0) fails.push("saved status does not say 'Saved locally': " + txt);
+          if (txt.indexOf("storage layer") >= 0) fails.push("saved status still carries the 'storage layer' tail: " + txt);
+          if (txt.indexOf("\n") >= 0) fails.push("status text is more than one line");
+          body.hidden = true; badge.setAttribute("aria-expanded", "false");
+          badge.click();
+          if (body.hidden || badge.getAttribute("aria-expanded") !== "true") fails.push("tapping the header did not open the details");
+          badge.click();
+          if (!body.hidden || badge.getAttribute("aria-expanded") !== "false") fails.push("tapping the header again did not close the details");
+          autosaveState = "failed"; renderSaveState();
+          if (body.hidden) fails.push("a failed save did not auto-open the details");
+          if ((badge.textContent || "").indexOf("Autosave failed") < 0) fails.push("failed status text: " + badge.textContent);
+        } finally {
+          autosaveState = savedState; autosaveLastTime = savedTime; renderSaveState();
+          body.hidden = savedHidden;
+          badge.setAttribute("aria-expanded", body.hidden ? "false" : "true");
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "header is a button; saved line is one line with 'Saved locally'; tap opens/closes; failed auto-opens" };
+      }
+    },
+    {
+      name: "UI streamline: library cards start collapsed to one line — Open shown, the rest behind a tap",
+      expected: "each card shows only its name row and Open while collapsed; its description, version, Status line, and Run now / Share / Rename / Delete / Insert sit in a hidden details block; tapping the name row expands it (aria-expanded true) and tapping again collapses it",
+      run: function (reg) {
+        var fails = [];
+        renderLibrary();
+        var items = document.querySelectorAll(".lib-item");
+        if (!items.length) return { pass: false, actual: "no library cards rendered" };
+        var target = null;
+        items.forEach(function (it) { if (!target && (it.textContent || "").indexOf("count_words") >= 0) target = it; });
+        if (!target) return { pass: false, actual: "demo.count_words card not found" };
+        var head = target.querySelector(".lib-head");
+        var det = target.querySelector(".lib-details");
+        if (!head || !det) return { pass: false, actual: "card has no .lib-head / .lib-details" };
+        if (head.tagName !== "BUTTON") fails.push("card header is a " + head.tagName + ", not a button");
+        var openBtn = target.querySelector(".lib-actions-open button");
+        if (!openBtn || openBtn.textContent !== "Open") fails.push("Open button is not beside the collapsed header");
+        if (openBtn && det.contains(openBtn)) fails.push("Open button sits inside the hidden details");
+        if ((det.textContent || "").indexOf("Run now") < 0) fails.push("Run now is not in the details block");
+        if ((det.textContent || "").indexOf("Status:") < 0) fails.push("Status line is not in the details block");
+        if (!det.hidden) fails.push("card starts expanded");
+        if (head.getAttribute("aria-expanded") !== "false") fails.push("header aria-expanded is not false while collapsed");
+        head.click();
+        if (det.hidden || head.getAttribute("aria-expanded") !== "true") fails.push("tap did not expand the card");
+        head.click();
+        if (!det.hidden || head.getAttribute("aria-expanded") !== "false") fails.push("second tap did not collapse the card");
+        renderLibrary();
+        return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "demo.count_words starts collapsed (Open only); tap expands (Run now, Status visible); tap collapses" };
+      }
+    },
+    {
+      name: "UI streamline: the remaining explanation lines dismiss to Docs and restore — including the shared Autostyle note",
+      expected: "Dismiss buttons exist for workbench, artifacts, parmHint, autostyle (Workbench note and Settings intro), syntaxForm, libExportNs, libExportWs, shareWs, shareFile, shareCode, newNameHint, newClsHint, qrIntro; dismissing syntaxForm hides it, stores it under app.dismissedExplanations.v1, and lists it in Docs; Restore brings it back; dismissing Autostyle from the Workbench hides the Settings intro too and lists once; the large-import duplicate note is gone and the Workbench autostyle note no longer duplicates the Settings intro",
+      run: function (reg) {
+        var fails = [];
+        var keys = ["workbench", "artifacts", "parmHint", "autostyle", "syntaxForm", "libExportNs", "libExportWs", "shareWs", "shareFile", "shareCode", "newNameHint", "newClsHint", "qrIntro"];
+        keys.forEach(function (k) {
+          if (!document.querySelector('[data-dismiss-expl="' + k + '"]')) fails.push("no Dismiss button for " + k);
+        });
+        if ((document.body.textContent || "").indexOf("Pick a .csv file, check it, then run the deck check") >= 0) fails.push("the large-import duplicate view-note is still on the page");
+        var asNote = document.getElementById("asNote");
+        if (asNote && (asNote.textContent || "").indexOf("Pressing Apply autostyle restyles") >= 0) fails.push("the Workbench autostyle note still duplicates the Settings intro");
+        var syn = document.querySelector('[data-dismiss-block="syntaxForm"]');
+        var synBtn = document.querySelector('[data-dismiss-expl="syntaxForm"]');
+        var settingsIntro = document.getElementById("settingsAutostyleIntro");
+        var asBtn = asNote ? asNote.querySelector('[data-dismiss-expl="autostyle"]') : null;
+        if (!syn || !synBtn || !settingsIntro || !asBtn) {
+          fails.push("dismiss sweep targets missing (syntaxForm block/button, settings intro, or autostyle button)");
+          return { pass: false, actual: fails.join(" · ") };
+        }
+        function storedList() {
+          try { return JSON.parse(localStorage.getItem("app.dismissedExplanations.v1") || "[]"); } catch (e) { return []; }
+        }
+        var startStored = storedList();
+        try {
+          synBtn.click();
+          if (!syn.hidden) fails.push("dismissing syntaxForm did not hide it");
+          if (storedList().indexOf("syntaxForm") < 0) fails.push("syntaxForm not in app.dismissedExplanations.v1 after dismiss");
+          var listed = document.querySelector('[data-restore-expl="syntaxForm"]');
+          if (!listed) fails.push("syntaxForm not listed in Docs after dismiss");
+          else {
+            listed.click();
+            if (syn.hidden) fails.push("Restore did not bring syntaxForm back");
+            if (storedList().indexOf("syntaxForm") >= 0) fails.push("syntaxForm still stored after restore");
+          }
+          asBtn.click();
+          if (!asNote.hidden) fails.push("dismissing Autostyle did not hide the Workbench note");
+          if (!settingsIntro.hidden) fails.push("dismissing Autostyle from the Workbench did not hide the Settings intro");
+          if (document.querySelectorAll('[data-restore-expl="autostyle"]').length !== 1) fails.push("autostyle is not listed exactly once in Docs after dismiss");
+          var autoRestore = document.querySelector('[data-restore-expl="autostyle"]');
+          if (!autoRestore) fails.push("autostyle not listed in Docs after dismiss");
+          else {
+            autoRestore.click();
+            if (settingsIntro.hidden || asNote.hidden) fails.push("Restore did not bring both Autostyle blocks back");
+          }
+        } finally {
+          /* Leave the app exactly as found: restore the stored list
+             to what it was before this test, show the blocks, then
+             let the dismissed-explanations list re-hide just the
+             ones that were already dismissed. */
+          try { localStorage.setItem("app.dismissedExplanations.v1", JSON.stringify(startStored)); } catch (e) { /* best-effort cleanup */ }
+          [syn, settingsIntro, asNote].forEach(function (el) { if (el) el.hidden = false; });
+          try { document.dispatchEvent(new CustomEvent("tlrm:dismissed-changed")); } catch (e) { /* no listener */ }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "13 new dismiss keys present; syntaxForm dismiss/store/list/restore works; autostyle dismisses both blocks, lists once, restores both" };
+      }
+    },
+    {
+      name: "UI streamline: the download bar has a per-download Dismiss — it hides this bar and returns on the next download",
+      expected: "offerDownload shows the bar with a Dismiss button; Dismiss hides it; a later download shows it again; Save again is still there",
+      run: function (reg) {
+        var fails = [];
+        var bar = document.getElementById("downloadBar");
+        var dis = document.getElementById("downloadDismissBtn");
+        if (!bar || !dis) return { pass: false, actual: "download bar or its Dismiss button is missing" };
+        if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return { pass: false, actual: "URL.createObjectURL is not available in this browser" };
+        var prevDl = (typeof lastDownload !== "undefined") ? lastDownload : null;
+        var prevHidden = bar.hidden;
+        try {
+          offerDownload(new Blob(["probe"], { type: "text/plain;charset=utf-8" }), "probe.txt");
+          if (bar.hidden) fails.push("bar did not appear after a download");
+          dis.click();
+          if (!bar.hidden) fails.push("Dismiss did not hide the bar");
+          offerDownload(new Blob(["probe2"], { type: "text/plain;charset=utf-8" }), "probe2.txt");
+          if (bar.hidden) fails.push("bar did not return on the next download");
+          if (!document.getElementById("downloadSaveAgainBtn")) fails.push("Save again button is gone");
+        } finally {
+          try { if (typeof revokeLastDownloadUrl === "function") revokeLastDownloadUrl(); } catch (e) { /* best-effort */ }
+          lastDownload = prevDl;
+          downloadBarDismissed = false;
+          bar.hidden = prevHidden;
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "bar shows on download, Dismiss hides it, next download shows it again, Save again intact" };
+      }
+    },
+    {
+      name: "UI streamline: main tabs show an icon with the name on wide views, keep the full name for assistive tech, and still switch views",
+      expected: "five tabs, each with an icon, a label span with the full view name, and an aria-label with the full name; the Settings tab uses a gear; switching to Docs and back to Library shows the right panel",
+      run: function (reg) {
+        var fails = [];
+        var want = { library: "Library", workbench: "Workbench", artifacts: "Artifacts", docs: "Docs", settings: "Settings" };
+        var tabs = document.querySelectorAll(".view-tab");
+        if (tabs.length !== 5) fails.push("found " + tabs.length + " tabs, want 5");
+        tabs.forEach(function (b) {
+          var v = b.getAttribute("data-view");
+          var icon = b.querySelector(".tab-icon");
+          var label = b.querySelector(".tab-label");
+          if (!icon || !(icon.textContent || "").trim()) fails.push(v + ": no tab icon");
+          if (!label || (label.textContent || "").trim() !== want[v]) fails.push(v + ": label is '" + (label ? label.textContent : "") + "'");
+          if (b.getAttribute("aria-label") !== want[v]) fails.push(v + ": aria-label is '" + b.getAttribute("aria-label") + "'");
+        });
+        var settingsIcon = document.querySelector('[data-view="settings"] .tab-icon');
+        if (!settingsIcon || (settingsIcon.textContent || "").indexOf("⚙") < 0) fails.push("Settings tab icon is not a gear");
+        var startBtn = document.querySelector(".view-tab.active");
+        var startView = startBtn ? startBtn.getAttribute("data-view") : "library";
+        var docsBtn = document.querySelector('[data-view="docs"]');
+        var libBtn = document.querySelector('[data-view="library"]');
+        if (docsBtn && libBtn) {
+          docsBtn.click();
+          if (document.getElementById("view-docs").hidden || !document.getElementById("view-library").hidden) fails.push("switching to Docs did not show the Docs panel");
+          libBtn.click();
+          if (document.getElementById("view-library").hidden || !document.getElementById("view-docs").hidden) fails.push("switching back to Library did not restore it");
+          var backBtn = document.querySelector('[data-view="' + startView + '"]');
+          if (backBtn) backBtn.click();
+        } else fails.push("Docs/Library tab buttons missing");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "5 tabs with icons, labels, and aria-labels; gear on Settings; Docs ↔ Library switching works" };
+      }
     }
   ];
 

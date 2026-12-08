@@ -809,8 +809,17 @@
           var err = entryStatus(e);
           var missing = err ? [] : depStatus(e);
           var wrap = document.createElement("div");
-          wrap.className = "lib-item" + (e.id === currentId ? " active" : "");
-          var nm = document.createElement("span"); nm.className = "nm";
+          wrap.className = "lib-item lib-collapsed" + (e.id === currentId ? " active" : "");
+          /* UI streamline (Dec 2026): one line by default — the name
+             row is a button that expands the card; only Open shows
+             while collapsed. The rest lives in .lib-details. */
+          var nm = document.createElement("button");
+          nm.type = "button"; nm.className = "nm lib-head";
+          nm.setAttribute("aria-expanded", "false");
+          var chev = document.createElement("span");
+          chev.className = "lib-chev"; chev.setAttribute("aria-hidden", "true");
+          chev.textContent = "▸";
+          nm.appendChild(chev);
           var dot = document.createElement("span");
           dot.className = "dot " + (err ? "bad" : missing.length ? "dep" : "ok");
           dot.setAttribute("aria-hidden", "true");
@@ -853,6 +862,17 @@
               : "Access: " + clsAcc2 + " — closed. A method can be called on this class only when the class file declares it with use mapp (both spellings, interpreter and transpiler).";
             nm.appendChild(accChip);
           }
+          var headRow = document.createElement("div"); headRow.className = "lib-head-row";
+          var openWrap = document.createElement("span"); openWrap.className = "lib-actions lib-actions-open";
+          var details = document.createElement("div"); details.className = "lib-details"; details.hidden = true;
+          nm.addEventListener("click", function () {
+            var willOpen = details.hidden;
+            details.hidden = !willOpen;
+            nm.setAttribute("aria-expanded", willOpen ? "true" : "false");
+            chev.textContent = willOpen ? "▾" : "▸";
+            wrap.classList.toggle("lib-collapsed", !willOpen);
+            wrap.classList.toggle("lib-expanded", willOpen);
+          });
           var ds = document.createElement("span"); ds.className = "ds";
           ds.textContent = e.desc;
           var meta = document.createElement("div"); meta.className = "lib-meta";
@@ -868,7 +888,7 @@
           var openBtn = document.createElement("button");
           openBtn.type = "button"; openBtn.className = "btn small"; openBtn.textContent = "Open";
           openBtn.addEventListener("click", function () { openEntry(e.id, "edit"); });
-          actions.appendChild(openBtn);
+          openWrap.appendChild(openBtn);
           if (e.kind !== "cls") {
             var runNowBtn = document.createElement("button");
             runNowBtn.type = "button"; runNowBtn.className = "btn small"; runNowBtn.textContent = "Run now";
@@ -903,7 +923,9 @@
             addBtn.addEventListener("click", function () { addToBench(e.id); });
             actions.appendChild(addBtn);
           }
-          wrap.appendChild(nm); wrap.appendChild(ds); wrap.appendChild(meta); wrap.appendChild(statusEl); wrap.appendChild(actions);
+          headRow.appendChild(nm); headRow.appendChild(openWrap);
+          details.appendChild(ds); details.appendChild(meta); details.appendChild(statusEl); details.appendChild(actions);
+          wrap.appendChild(headRow); wrap.appendChild(details);
           libraryEl.appendChild(wrap);
         });
       });
@@ -983,14 +1005,14 @@
         chip.textContent = currentFile.kind;
         chip.className = "chip " + currentFile.kind;
         var footBase = currentFile.kind === "parm"
-          ? "A parm: imports, values, ask prompts, and the run line. Human inputs are collected at run start."
+          ? "A parm: imports, pinned values, ask prompts, and the run line. Inputs are collected at run start."
           : currentFile.kind === "cls"
-          ? "A class file: a declaration only — fields as in lines, methods as use mapp lines (each implemented by its own mapp file), computed fields as get + ret. It is not run itself; mapps construct it with new and call its methods."
+          ? "A class file: declaration only — fields as in lines, methods as use mapp lines, computed fields as get + ret. Not run itself; mapps construct it with new and call its methods."
           : (currentFile.kind === "pipp" ? "A pipp: wiring only — named steps calling mapps and pipps." : currentFile.className
-            ? "A method mapp: the ns line names its class, so ths is the instance it was called on. Call it as card." + currentFile.name + "(...) or " + currentFile.id + "(card, ...)."
+            ? "A method mapp: the ns line names its class, so ths is the instance. Call it as card." + currentFile.name + "(...) or " + currentFile.id + "(card, ...)."
             : "A mapp: ports in the header, CShort statements in the body.");
         $("editorFoot").textContent = footBase + (currentFile.nsImplicit
-          ? " No ns line — this file is in the '" + DEFAULT_NS + "' (default) namespace, so its full name is " + currentFile.id + ". Changing the name or adding an ns line renames the file to match."
+          ? " No ns line — this file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + ". Changing the name or adding an ns line renames it to match."
           : (dispF && dispF.isDefault ? " This file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + "." : ""));
         $("runTargetName").textContent = currentFile.kind === "parm" ? currentFile.name : currentFile.id;
       } catch (err) {

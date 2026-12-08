@@ -513,24 +513,32 @@ function convertSyntaxForm(src, mode, syntaxStyle) {
   if (btn) btn.addEventListener("click", function () {
     var ed = document.getElementById("editor");
     var note = document.getElementById("asNote");
+    /* UI streamline (Dec 2026): the note carries a Dismiss button —
+       keep it when the status text below replaces the note. */
+    function setNote(text) {
+      if (!note) return;
+      var keep = note.querySelector ? note.querySelector(".expl-dismiss") : null;
+      note.textContent = text;
+      if (keep) note.appendChild(keep);
+    }
     if (!ed) return;
     if (typeof viewingTranspiled !== "undefined" && viewingTranspiled) {
-      if (note) note.textContent = "That tab shows generated code — pick the file's own tab to restyle its CShort source.";
+      setNote("That tab shows generated code — pick the file's own tab to restyle its CShort source.");
       return;
     }
     if (!autostyleActive()) {
-      if (note) note.textContent = "Every style in Settings is set to As typed (and syntax form to Leave as is), so there is nothing to apply — pick a style in the Settings tab first.";
+      setNote("Every style in Settings is set to As typed (and syntax form to Leave as is), so there is nothing to apply — pick a style in the Settings tab first.");
       return;
     }
     var before = ed.value;
     var after = applyAutostyleToSource(before, autostyleSettings);
     if (after === before) {
-      if (note) note.textContent = "The open file already matches the picked styles — nothing changed.";
+      setNote("The open file already matches the picked styles — nothing changed.");
       return;
     }
     ed.value = after;
     if (typeof onEditorChange === "function") onEditorChange(false);
     if (typeof scheduleLibrarySave === "function") scheduleLibrarySave();
-    if (note) note.textContent = "Autostyle applied to the open file. It saves like any other edit; if a header line changed, the file's name follows its content.";
+    setNote("Autostyle applied to the open file. It saves like any other edit; if a header line changed, the file's name follows its content.");
   });
 })();

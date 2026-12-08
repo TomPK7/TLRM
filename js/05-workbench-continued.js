@@ -276,6 +276,7 @@ $wb("createBtn").addEventListener("click", function () {
      the only two paths.
    ============================================================ */
 var lastDownload = null; /* { blob, filename, url|null } — one live blob URL at a time */
+var downloadBarDismissed = false; /* per-download: Dismiss hides this bar instance only; the next download shows it again */
 function downloadPickerSupported() {
   return typeof window !== "undefined" && typeof window.showSaveFilePicker === "function";
 }
@@ -298,6 +299,7 @@ function renderDownloadBar(message) {
   var text = document.getElementById("downloadBarText");
   var btn = document.getElementById("downloadSaveAgainBtn");
   if (!bar || !text || !btn || !lastDownload) return;
+  if (downloadBarDismissed) return; /* dismissed for this download: stay hidden until the next one */
   bar.hidden = false;
   text.textContent = "";
   var lead = document.createElement("span");
@@ -313,9 +315,10 @@ function offerDownload(blob, filename) {
   revokeLastDownloadUrl();
   lastDownload = { blob: blob, filename: filename, url: URL.createObjectURL(blob) };
   downloadAnchorClick(lastDownload.url, filename);
+  downloadBarDismissed = false; /* a new download is a new bar instance */
   renderDownloadBar(downloadPickerSupported()
-    ? "download started. If it did not arrive, use Save again — it opens the system save dialog, so you choose where the file goes."
-    : "download started. If it did not arrive, use Save again to download it once more.");
+    ? "Download started. If it did not arrive, Save again opens the system save dialog — you choose where it goes."
+    : "Download started. If it did not arrive, use Save again to download it once more.");
   return lastDownload.url;
 }
 async function saveDownloadAgain() {
@@ -333,7 +336,7 @@ async function saveDownloadAgain() {
       handle = await window.showSaveFilePicker(opts);
     } catch (err) {
       if (err && err.name === "AbortError") {
-        renderDownloadBar("save cancelled — the file is still here; use Save again whenever you are ready.");
+        renderDownloadBar("Save cancelled — the file is still here; use Save again when ready.");
         return;
       }
       handle = null; /* picker refused (bad options, no gesture…): fall through to the anchor download */
@@ -357,11 +360,20 @@ async function saveDownloadAgain() {
   }
   if (!dl.url) dl.url = URL.createObjectURL(dl.blob);
   downloadAnchorClick(dl.url, dl.filename);
-  renderDownloadBar("download started again. If it still does not arrive, your browser or app may be blocking downloads from this page.");
+  renderDownloadBar("Download started again. If it still does not arrive, your browser or app may be blocking downloads.");
 }
 (function wireDownloadBar() {
   var btn = document.getElementById("downloadSaveAgainBtn");
   if (btn) btn.addEventListener("click", function () { saveDownloadAgain(); });
+  /* Dismiss hides this bar instance only — the file is still here
+     (Save again stays available until the next download), and the
+     next download shows the bar again. */
+  var dis = document.getElementById("downloadDismissBtn");
+  if (dis) dis.addEventListener("click", function () {
+    downloadBarDismissed = true;
+    var bar = document.getElementById("downloadBar");
+    if (bar) bar.hidden = true;
+  });
   window.addEventListener("pagehide", revokeLastDownloadUrl);
 })();
 function downloadFile(filename, text) {
@@ -1471,17 +1483,26 @@ function autosaveStatusText() {
   if (autosaveState === "cleared") return "Local autosave cleared — the next reload starts from the starter defaults.";
   return "Autosave is on — edits are kept in the local working cache.";
 }
+/* UI streamline (Dec 2026): one status line, not two. The outer line
+   is the card header itself — a button that shows/hides the workspace
+   and storage details — so there is no separate toggle button and no
+   inside colour-coded line to mirror. The header text is a single
+   line: workspace name + autosave state, nothing else. A failed or
+   paused save still auto-opens the details so it cannot sit hidden. */
 function renderSaveState() {
-  var st = $wb("saveState"), sz = $wb("saveSize");
-  if (st) {
-    var wsLabel = (typeof workspaceName !== "undefined" && workspaceName) ? workspaceName : "Local workspace";
-    st.className = "save-state" + (autosaveState === "saving" ? " saving" : autosaveState === "saved" ? " saved" : autosaveState === "failed" ? " failed" : "");
-    st.textContent = autosaveState === "saving" ? "Saving…"
-      : autosaveState === "saved" ? wsLabel + " · Saved locally · " + autosaveLastTime + " · storage layer: local"
-      : autosaveState === "failed" ? "Autosave failed"
-      : autosaveState === "paused" ? "Autosave paused — saved data could not be read"
-      : autosaveState === "cleared" ? "Local autosave cleared"
-      : wsLabel + " · Autosave on · storage layer: local";
+  var sz = $wb("saveSize");
+  var wsLabel = (typeof workspaceName !== "undefined" && workspaceName) ? workspaceName : "Local workspace";
+  var shortText = autosaveState === "saving" ? "Saving…"
+    : autosaveState === "saved" ? (autosaveLastTime ? wsLabel + " · Saved locally · " + autosaveLastTime : wsLabel + " · Saved locally")
+    : autosaveState === "failed" ? "Autosave failed"
+    : autosaveState === "paused" ? "Autosave paused"
+    : autosaveState === "cleared" ? "Local autosave cleared"
+    : wsLabel + " · Autosave on";
+  var badge = $wb("wsCacheBadge");
+  if (badge) {
+    var badgeText = $wb("wsCacheBadgeText") || badge;
+    badgeText.textContent = shortText;
+    badge.className = "ws-cache-badge" + (autosaveState === "saving" ? " saving" : autosaveState === "saved" ? " saved" : autosaveState === "failed" ? " failed" : "");
   }
   if (sz) sz.textContent = autosaveSizeBytes ? autosaveSizeBytes + " bytes in the local cache" : "";
   var banner = $wb("saveErrorBanner"), txt = $wb("saveErrorText"), retry = $wb("retrySaveBtn");
@@ -1494,20 +1515,11 @@ function renderSaveState() {
     }
   }
   if (retry) retry.hidden = autosaveState !== "failed";
-  /* UI cleanup: the save state stays discoverable while the workspace /
-     cache details are collapsed — a badge next to the section toggle
-     mirrors the state at all times, and a failed or paused save
-     auto-expands the section so it cannot sit hidden. */
-  var badge = $wb("wsCacheBadge");
-  if (badge && st) {
-    badge.textContent = st.textContent;
-    badge.className = "ws-cache-badge" + (autosaveState === "saving" ? " saving" : autosaveState === "saved" ? " saved" : autosaveState === "failed" ? " failed" : "");
-  }
   if (autosaveState === "failed" || autosaveState === "paused") {
-    var wsBody = $wb("wsCacheBody"), wsToggle = $wb("wsCacheToggle");
+    var wsBody = $wb("wsCacheBody");
     if (wsBody && wsBody.hidden) {
       wsBody.hidden = false;
-      if (wsToggle) { wsToggle.setAttribute("aria-expanded", "true"); wsToggle.textContent = "Hide workspace & storage details"; }
+      if (badge) badge.setAttribute("aria-expanded", "true");
     }
   }
 }
