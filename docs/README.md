@@ -51,3 +51,12 @@ assembled; they live in the app's code and golden tests
 (`js/09-autostyle.js`, `js/10-golden-tests.js`) instead. If a
 Decisions 8–11 record is written, it belongs in `spec-amendments/`
 next to this one.
+
+`spec-amendments/pipp-state-and-iteration-2026-12-10.md` records
+Decisions 12–19 (Dec 10, 2026, design only, nothing built): mapps
+stay pure with state threaded as a value, no `state` keyword, the
+`prev.` source prefix for the previous run's artifact of the same
+pipp instance, instance rules (each call a fresh instance by
+default), sharing by passing state in as a port, the proposed pipp
+loop variable, the rejected forward-reference idea, and the
+up-front `ask.` rule with pause-on-exception.
