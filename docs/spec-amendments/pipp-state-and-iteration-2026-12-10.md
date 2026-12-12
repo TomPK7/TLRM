@@ -211,16 +211,22 @@ from its inputs).
   the left side is `nul` at run time — it is not collected up
   front (see Decision 18b, which depends on this). Current state,
   checked Dec 11, 2026: the interpreter already short-circuits
-  `nco` (and `and`/`or`); the JS and C# emitters emit `??`, which
-  short-circuits; the Python emitter's conditional expression
-  short-circuits the right side but evaluates the left expression
-  twice (a double-evaluation caveat if the left side is a call);
-  and the Java emitter's `Cs.nco(l, r)` evaluates both arguments
-  before the call and therefore does **not** short-circuit. The
-  Java (and Python double-evaluation) emitter gap is a build item
-  to fix when this is built — Java should emit a ternary — so
-  generated code matches the interpreter. It is a known gap to
-  close, not a change to the rule.
+  `nco` (and `and`/`or`), and the JS and C# emitters emit `??`,
+  which short-circuits. The two emitter gaps found then — Java's
+  `Cs.nco(l, r)` evaluating both arguments, and Python's
+  conditional expression evaluating the left side twice — were
+  closed Dec 12, 2026 (approved that day): Java emits the ternary
+  `(l != null ? l : r)` (the `Cs.nco` helper is removed; a
+  statically primitive left side boxes its condition, and an
+  `Object`-typed side is cast to the other side's known reference
+  type so the ternary lands in a typed variable), Python binds
+  the left side once with a walrus
+  `(_cs_nco if (_cs_nco := l) is not None else r)`, and a
+  primitive left side takes the same boxed ternary in C#, whose
+  `??` also rejects primitives (and an empty-list side there
+  takes the other side's element type, so `items ?? []` assigns
+  to a `List<string>`). Generated code now matches the
+  interpreter in all four targets.
 
 - **Storage (settled Dec 12, 2026):** `prev.` history is the
   existing artifact history, so it lives in the workspace
@@ -548,11 +554,6 @@ per-turn input in a loop is a list or a generated value.
   The Counter example remains a chat example, not a shipped
   library file — shipping it is a separate decision.
 - **What genuinely remains open:**
-  - The `nco` emitter fix (Decision 14): Java must emit a ternary
-    instead of `Cs.nco(l, r)` so generated code short-circuits
-    like the interpreter, and the Python emitter's double
-    evaluation of the left side should be closed at the same
-    time. The rule itself is settled; this is a build item.
   - Shipping the Counter example and the `check_deck_review`
     example as library files, in the next build round, once the
     mechanisms they exercise exist. This includes writing

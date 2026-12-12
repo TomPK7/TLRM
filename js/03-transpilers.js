@@ -434,6 +434,92 @@ function pyStrKind(node, ctx) {
   }
   return "any";
 }
+/* Decision 14: ?? (nco) is short-circuiting in all contexts — the
+   right side is evaluated only when the left is nul, exactly as
+   the interpreter does. JavaScript and C# emit ?? itself, which
+   short-circuits. Java has no ??, and the old Cs.nco(l, r) helper
+   call evaluated BOTH arguments before the call, so a right side
+   that would error (or, later, an ask.) ran even when the left
+   had a value: Java now emits the ternary (l != null ? l : r),
+   whose else branch is lazy, and the Cs.nco helper is gone.
+   Two typing wrinkles the plain ternary needs in Java:
+   - a statically primitive left side (an int port, a .len, a
+     comparison) cannot be compared to null, so its condition
+     boxes it — ((Object)(l) != null ? l : r) — which is always
+     true, as a primitive is never nul; the branch values and
+     their type are unchanged. C# ?? has the same primitive
+     restriction, so a primitive left side takes the same boxed
+     ternary there instead of ??.
+   - a side that is Object in Java (an any port, a pop / pul, a
+     row field, a cast) would widen the ternary to Object and
+     refuse a typed assignment, so it is cast to the other
+     side's known reference type when there is one:
+     (word != null ? word : (String)(Cs.pop(items))), and
+     (v != null ? (String)(v) : "dflt") for an any v. When both
+     sides share a known type the plain ternary stands.
+   Python's old conditional expression short-circuited the right
+   side but wrote the left expression twice, evaluating a call
+   on the left twice; it now binds the left once with a walrus —
+   (_cs_nco if (_cs_nco := l) is not None else r) — the walrus
+   sits in the condition, which Python evaluates first, so the
+   left runs once and the right still runs only when it is None.
+   Nested ?? reuses the one temp safely: an inner ?? on the left
+   finishes before the outer binding overwrites it, and an inner
+   ?? on the right runs only after the outer test. safeName
+   renames a user variable called _cs_nco in Python output so
+   the temp can never clobber it. */
+var NCO_PRIM_TYPES = { int: 1, lng: 1, sht: 1, byt: 1, sbt: 1, ush: 1, uin: 1, ulg: 1, num: 1, dbl: 1, flt: 1, dec: 1, bln: 1, chr: 1 };
+function ncoPrimExpr(node, ctx) {
+  if (!node) return false;
+  if (node.t === "num" || node.t === "bool" || node.t === "not" || node.t === "neg" || node.t === "postinc") return true;
+  if (node.t === "member" && node.name === "len") return true;
+  if (node.t === "bin" && ["and", "or", "eq", "neq", "lt", "gt", "lte", "gte", "sb", "mu", "dv", "mod"].indexOf(node.op) >= 0) return true;
+  if (node.t === "cast") return false; /* Cs.cast / Cs.Cast return Object / dynamic */
+  return !!NCO_PRIM_TYPES[typeOfExpr(node, ctx)];
+}
+/* An expression whose Java emission is statically Object,
+   whatever its CShort type: a pop / pul, a cast, an any
+   variable, a row field, an ask. / parm. / in. read, an index
+   that routes through Cs.idx. A list element read (List.get),
+   a string index (cast to String at the read site), a bundle
+   record accessor, and a call's typed return are not Object. */
+function javaObjectExpr(node, ctx) {
+  if (!node) return false;
+  if (node.t === "listpop" || node.t === "cast") return true;
+  if (node.t === "ident") return typeOfExpr(node, ctx) === "any";
+  if (node.t === "index") {
+    if (node.obj.t === "ident" && (ctx.env[node.obj.name] || {}).kind === "lst") return false;
+    return pyStrKind(node.obj, ctx) !== "str";
+  }
+  if (node.t === "member") {
+    if (node.name === "len" || node.name === "parse") return false;
+    if (node.obj.t === "ident" && (node.obj.name === "ask" || node.obj.name === "parm" || node.obj.name === "in")) return true;
+    if (node.obj.t === "ident" && (ctx.env[node.obj.name] || {}).kind === "bundle") return false;
+    return memberRowish(node, ctx);
+  }
+  return false;
+}
+function ncoRefType(t) {
+  return t === "str" || t === "row" || (t.indexOf("lst ") === 0 && t !== "lst any") || (t.indexOf(".") > 0 && t.indexOf(" ") < 0);
+}
+function javaNcoEmit(node, l, r, ctx) {
+  if (ncoPrimExpr(node.l, ctx)) return "((Object)(" + l + ") != null ? " + l + " : " + r + ")";
+  var lt = typeOfExpr(node.l, ctx), rt = typeOfExpr(node.r, ctx);
+  /* An empty-list side (the prev.x ?? [] shape): the diamond in
+     new ArrayList<>() infers Object inside a cast, so spell the
+     other side's element type out instead of casting. */
+  if (node.r.t === "list" && node.r.items.length === 0 && lt.indexOf("lst ") === 0 && lt !== "lst any")
+    return "(" + l + " != null ? " + l + " : new ArrayList<" + tBoxed(tType(lt.slice(4), "java")) + ">())";
+  if (node.l.t === "list" && node.l.items.length === 0 && rt.indexOf("lst ") === 0 && rt !== "lst any") {
+    var emptyL = "new ArrayList<" + tBoxed(tType(rt.slice(4), "java")) + ">()";
+    return "(" + emptyL + " != null ? " + emptyL + " : " + r + ")";
+  }
+  if (ncoRefType(lt) && !ncoPrimExpr(node.r, ctx) && (rt !== lt || javaObjectExpr(node.r, ctx)))
+    return "(" + l + " != null ? " + l + " : (" + tType(lt, "java") + ")(" + r + "))";
+  if (ncoRefType(rt) && !ncoPrimExpr(node.l, ctx) && (lt === "any" || javaObjectExpr(node.l, ctx)))
+    return "(" + l + " != null ? (" + tType(rt, "java") + ")(" + l + ") : " + r + ")";
+  return "(" + l + " != null ? " + l + " : " + r + ")";
+}
 function emitE(node, ctx) {
   var lang = ctx.lang;
   switch (node.t) {
@@ -596,7 +682,22 @@ function emitE(node, ctx) {
       switch (node.op) {
         case "and": return "(" + rowBoolOperand(node.l, l, lang, ctx) + (lang === "py" ? " and " : " && ") + rowBoolOperand(node.r, r, lang, ctx) + ")";
         case "or": return "(" + rowBoolOperand(node.l, l, lang, ctx) + (lang === "py" ? " or " : " || ") + rowBoolOperand(node.r, r, lang, ctx) + ")";
-        case "nco": if (lang === "py") return "(" + l + " if " + l + " is not None else " + r + ")"; if (lang === "java") return "Cs.nco(" + l + ", " + r + ")"; return "(" + l + " ?? " + r + ")";
+        case "nco": {
+          if (lang === "py") return "(_cs_nco if (_cs_nco := " + l + ") is not None else " + r + ")";
+          if (lang === "java") return javaNcoEmit(node, l, r, ctx);
+          if (lang === "cs") {
+            /* An empty-list side (the prev.x ?? [] shape) emits as
+               List<dynamic> on its own, which will not assign to
+               the other side's List<T>; give it that element type. */
+            var clt = typeOfExpr(node.l, ctx), crt = typeOfExpr(node.r, ctx);
+            if (node.r.t === "list" && node.r.items.length === 0 && clt.indexOf("lst ") === 0 && clt !== "lst any")
+              r = "new List<" + tType(clt.slice(4), "cs") + ">()";
+            if (node.l.t === "list" && node.l.items.length === 0 && crt.indexOf("lst ") === 0 && crt !== "lst any")
+              l = "new List<" + tType(crt.slice(4), "cs") + ">()";
+            if (ncoPrimExpr(node.l, ctx)) return "((object)(" + l + ") != null ? " + l + " : " + r + ")";
+          }
+          return "(" + l + " ?? " + r + ")";
+        }
         case "eq":
           if (lang === "java") return "Cs.eq(" + l + ", " + r + ")";
           if (rowishE(node.l, ctx) || rowishE(node.r, ctx)) {
@@ -952,7 +1053,14 @@ function typeOfExpr(e, ctx) {
     case "call": { var en = callEntryFor(e, ctx); if (en && en.outPorts.length === 1) return en.outPorts[0].type; if (en && en.outPorts.length > 1) return "bundle"; return "any"; }
     case "listpop": { var pt = typeOfExpr(e.obj, ctx); return pt.indexOf("lst ") === 0 ? pt.slice(4) : "any"; }
     case "wth": return typeOfExpr(e.obj, ctx);
-    case "bin": if (e.op === "ad" && (typeOfExpr(e.l, ctx) === "str" || typeOfExpr(e.r, ctx) === "str")) return "str"; return "any";
+    case "bin": {
+      if (e.op === "ad" && (typeOfExpr(e.l, ctx) === "str" || typeOfExpr(e.r, ctx) === "str")) return "str";
+      /* Decision 14: a ?? takes its left side's type (the right
+         side's when the left is a nul literal) — the Java ternary
+         cast and hoisted declarations key off this. */
+      if (e.op === "nco") return e.l.t === "nul" ? typeOfExpr(e.r, ctx) : typeOfExpr(e.l, ctx);
+      return "any";
+    }
   }
   return "any";
 }
@@ -999,6 +1107,10 @@ function emitBlock(stmts, em, ctx, ind) { stmts.forEach(function (s) { emitStmt(
    keyed by the source name. */
 function safeName(name, lang) {
   if (lang === "cs" && name === "checked") return "checked1";
+  /* Decision 14: _cs_nco is the Python ?? temp (see javaNcoEmit
+     above); a user variable of that name is renamed in Python
+     output only, so the walrus binding cannot clobber it. */
+  if (lang === "py" && name === "_cs_nco") return "_cs_nco_user";
   return name;
 }
 function declarePrefix(name, ctx) {
@@ -1527,7 +1639,6 @@ var HELP = {
     "class Cs {",
     "  static int len(Object v) { if (v == null) return 0; if (v instanceof String s) return s.codePointCount(0, s.length()); if (v instanceof java.util.Collection<?> c) return c.size(); return 0; }",
     "  static java.util.List<java.util.Map<String, Object>> parseCsv(String text) { var rows = new java.util.ArrayList<java.util.Map<String, Object>>(); var lines = text.split(String.valueOf((char) 10)); if (lines.length == 0) return rows; var heads = lines[0].split(\",\"); for (int i = 1; i < lines.length; i++) { if (lines[i].isBlank()) continue; var cells = lines[i].split(\",\"); var row = new java.util.HashMap<String, Object>(); for (int k = 0; k < heads.length; k++) { var cell = k < cells.length ? cells[k].trim() : \"\"; Object v = cell; try { v = cell.contains(\".\") ? Double.parseDouble(cell) : Long.parseLong(cell); } catch (NumberFormatException ex) { } row.put(heads[k].trim(), v); } rows.add(row); } return rows; }",
-    "  static <T> T nco(T a, T b) { return a != null ? a : b; }",
     "  static boolean truthy(Object v) { if (v == null) return false; if (v instanceof Boolean b) return b; if (v instanceof String s) return !s.isEmpty(); if (v instanceof Number n) return n.doubleValue() != 0; if (v instanceof java.util.Collection<?> c) return !c.isEmpty(); return true; }",
     "  static double num(Object v) { if (v instanceof Number n) return n.doubleValue(); if (v instanceof String s) { try { return Double.parseDouble(s); } catch (NumberFormatException ex) { return Double.NaN; } } return Double.NaN; }",
     "  static Object idx(Object o, Object i) { if (o instanceof String s) { int idx = ((Number) i).intValue(); return new String(Character.toChars(s.codePointAt(s.offsetByCodePoints(0, idx)))); } if (o instanceof java.util.List<?> l) return l.get(((Number) i).intValue()); return ((java.util.Map<?, ?>) o).get(String.valueOf(i)); }",
@@ -1613,7 +1724,10 @@ function collectVarTypes(file, ctx) {
       if (en && en.outPorts.length === 1) return en.outPorts[0].type;
       return "bundle";
     }
-    if (e.t === "bin") return (e.op === "and" || e.op === "or" || e.op === "eq" || e.op === "neq" || e.op === "lt" || e.op === "gt" || e.op === "lte" || e.op === "gte") ? "bln" : "any";
+    if (e.t === "bin") {
+      if (e.op === "nco") return e.l.t === "nul" ? kindOf(e.r) : kindOf(e.l);
+      return (e.op === "and" || e.op === "or" || e.op === "eq" || e.op === "neq" || e.op === "lt" || e.op === "gt" || e.op === "lte" || e.op === "gte") ? "bln" : "any";
+    }
     return "any";
   }
   function elemOfListKind(k) { return (k && k.indexOf("lst ") === 0) ? k.slice(4) : null; }

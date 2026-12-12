@@ -150,7 +150,16 @@
        an overload by argument names and count, not by value
        types, so only the first overload is executed here. */
     { key: "demo_pick", id: "demo.pick", name: "demo_pick: shipped overloaded demo returns \u201cint 5\u201d for x = 5", args: { x: 5 }, single: "result",
-      short: function (v) { return "result = " + JSON.stringify(v); } }
+      short: function (v) { return "result = " + JSON.stringify(v); } },
+    /* Decision 14, executed: ?? short-circuits — the right side
+       pops an empty list, which throws if evaluated, so returning
+       "hi" for a non-nul word proves the pop never ran, in the
+       interpreter and in the executed JavaScript alike. The
+       Java/Python/C# spellings are asserted in the golden tests
+       and executed externally during verification. */
+    { key: "exec_nco", id: "demo.exec_nco", name: "exec_nco: word ?? items pop returns \u201chi\u201d without running the throwing pop", args: { word: "hi" }, single: "t",
+      probe: "ns demo\nmapp exec_nco\n  in str word\n  out str t\n  lst str items = []\n  t = word ?? items pop\n  ret\n",
+      short: function (v) { return "t = " + JSON.stringify(v); } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",

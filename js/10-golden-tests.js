@@ -1416,7 +1416,7 @@
     },
     {
       name: "Tokenizer: &&, ||, and ?? parse as and / or / nco — complex conditionals and null-coalescing, alpha and symbol spellings equivalent, in the interpreter and all four transpilers",
-      expected: "a probe using (x1 && x2) || (!x1 && x3) and word ?? \"dflt\" gives the same r and t as the alpha-spelled probe on 6 input sets (including word nul → \"dflt\"); both spellings transpile to C#, Python, Java, JavaScript with the target's own operators (JS/C# && || ??, Python and/or + is not None, Java && || + Cs.nco); the transpiled JavaScript executed here matches the interpreter",
+      expected: "a probe using (x1 && x2) || (!x1 && x3) and word ?? \"dflt\" gives the same r and t as the alpha-spelled probe on 6 input sets (including word nul → \"dflt\"); both spellings transpile to C#, Python, Java, JavaScript with the target's own operators (JS/C# && || ??, Python and/or + walrus is not None, Java && || + ternary, no Cs.nco); the transpiled JavaScript executed here matches the interpreter",
       run: function (reg) {
         var fails = [];
         var alphaSrc = "ns demo\nmapp logic_probe\n  in bln x1, bln x2, bln x3\n  in str word\n  out bln r\n  out str t\n  r as q x1 and x2 p or q not x1 and x3 p\n  t as word nco \"dflt\"\n  ret\n";
@@ -1446,14 +1446,17 @@
             if (!code || !code.trim().length) { fails.push("symbol probe to " + lang + " came back empty"); return; }
             if (lang === "py") {
               if (code.indexOf(" and ") < 0 || code.indexOf(" or ") < 0) fails.push("python output lacks and / or");
-              if (code.indexOf("is not None") < 0) fails.push("python output lacks the nco conditional (is not None)");
+              /* Decision 14: the walrus binds the left side once. */
+              if (code.indexOf("(_cs_nco if (_cs_nco := word) is not None else \"dflt\")") < 0) fails.push("python output lacks the walrus nco conditional");
             } else if (lang === "java") {
               if (code.indexOf("&&") < 0 || code.indexOf("||") < 0) fails.push("java output lacks && / ||");
-              if (code.indexOf("Cs.nco(") < 0) fails.push("java output lacks Cs.nco(");
-              /* The nco helper is generic so a ?? result can land in
-                 a typed variable (t = Cs.nco(word, "dflt") must
-                 compile as a String assignment, not an Object one). */
-              if (code.indexOf("static <T> T nco(T a, T b)") < 0) fails.push("java output lacks the generic Cs.nco helper");
+              /* Decision 14: the ternary's else branch is lazy, so
+                 the right side runs only when word is nul; the old
+                 Cs.nco(word, "dflt") helper call evaluated both
+                 arguments and is gone, helper included. The ternary
+                 still lands in the typed String t. */
+              if (code.indexOf("(word != null ? word : \"dflt\")") < 0) fails.push("java output lacks the nco ternary");
+              if (code.indexOf("Cs.nco") >= 0) fails.push("java output still mentions Cs.nco");
             } else {
               if (code.indexOf("&&") < 0 || code.indexOf("||") < 0 || code.indexOf("??") < 0) fails.push(lang + " output lacks && / || / ??");
             }
@@ -1472,6 +1475,102 @@
           } catch (e) { fails.push("executed JS check threw: " + (e && e.message || e)); }
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "&& / || / ?? parse as and / or / nco · 6 cases identical across spellings, including word nul → \"dflt\" · all four targets emit their own operators · executed JS matches the interpreter", note: "C#, Python, and Java outputs are checked for their operator spellings here; they are executed outside the browser during verification." };
+      }
+    },
+    {
+      name: "Decision 14: ?? (nco) short-circuits in every target — a right side that would error runs only when the left is nul, and Python evaluates the left side once",
+      expected: "sys.str.trim(word) ?? items pop (items empty, so the pop throws if evaluated) returns \"hi\" for word \" hi \" in the interpreter and in the executed JavaScript, while word ?? items pop throws for word nul; Java emits the lazy ternary with no Cs.nco anywhere, Python binds the left call once with a walrus, JS/C# emit ??; a primitive left (int x ?? 5) takes the boxed ternary in Java and C#, an any left is cast in Java, nested ?? and a user variable named _cs_nco survive Python emission",
+      run: function (reg) {
+        var fails = [];
+        var mainSrc = "ns demo\nmapp nco_main\n  in str word\n  out str t\n  lst str items = []\n  t = sys.str.trim(word) ?? items pop\n  ret\n";
+        var popSrc = "ns demo\nmapp nco_pop\n  in str word\n  out str t\n  lst str items = []\n  t = word ?? items pop\n  ret\n";
+        var intSrc = "ns demo\nmapp nco_int\n  in int x\n  out int t\n  t = x ?? 5\n  ret\n";
+        var anySrc = "ns demo\nmapp nco_any\n  in any v\n  out str t\n  t = v ?? \"dflt\"\n  ret\n";
+        var nestSrc = "ns demo\nmapp nco_nested\n  in str a, str b\n  out str t\n  t = a ?? b ?? \"x\"\n  ret\n";
+        var tempSrc = "ns demo\nmapp nco_temp\n  in str word\n  out str t\n  str _cs_nco = \"keep\"\n  t = word ?? \"dflt\"\n  t = t + _cs_nco\n  ret\n";
+        var lstSrc = "ns demo\nmapp nco_lst\n  in lst str items\n  out lst str t\n  t = items ?? []\n  ret\n";
+        var files = {};
+        [["main", mainSrc], ["pop", popSrc], ["int", intSrc], ["any", anySrc], ["nest", nestSrc], ["temp", tempSrc], ["lst", lstSrc]].forEach(function (p) {
+          try { files[p[0]] = parseFile(p[1]); } catch (e) { fails.push(p[0] + " probe does not parse: " + e.message); }
+        });
+        function interp(key, args) {
+          try { return invoke(files[key], named(args), gtCtx(reg), 1); }
+          catch (e) { return { threw: e.message }; }
+        }
+        if (files.main) {
+          var m = interp("main", { word: " hi " });
+          if (m.t !== "hi") fails.push("interpreter main: " + JSON.stringify(m) + ", want t \"hi\" (the pop must not run)");
+        }
+        if (files.pop) {
+          var p1 = interp("pop", { word: "hi" });
+          if (p1.t !== "hi") fails.push("interpreter pop word hi: " + JSON.stringify(p1));
+          var p2 = interp("pop", { word: null });
+          if (!p2.threw) fails.push("interpreter pop word nul: " + JSON.stringify(p2) + ", want the pop to throw");
+        }
+        if (files.any) {
+          var a1 = interp("any", { v: null });
+          if (a1.t !== "dflt") fails.push("interpreter any nul: " + JSON.stringify(a1));
+        }
+        if (files.nest) {
+          var n1 = interp("nest", { a: null, b: "bee" }), n2 = interp("nest", { a: null, b: null });
+          if (n1.t !== "bee" || n2.t !== "x") fails.push("interpreter nested: " + JSON.stringify(n1) + " / " + JSON.stringify(n2));
+        }
+        function code(key, lang) {
+          try { return transpileFile(files[key], lang, reg).code; }
+          catch (e) { fails.push(key + " to " + lang + " threw: " + e.message); return ""; }
+        }
+        function want(key, lang, needle, why) {
+          var c = code(key, lang);
+          if (c && c.indexOf(needle) < 0) fails.push(key + " " + lang + " lacks " + JSON.stringify(needle) + " (" + why + ")");
+          return c;
+        }
+        if (files.main) {
+          want("main", "js", "(str_trim(word) ?? csPop(items))", "JS ?? short-circuits");
+          want("main", "cs", "?? Cs.Pop(items)", "C# ?? short-circuits");
+          var py = want("main", "py", "(_cs_nco if (_cs_nco := str_trim(word)) is not None else cs_pop(items))", "Python walrus binds the left once");
+          if (py && py.split("str_trim(word)").length - 1 !== 1) fails.push("python main evaluates the left call " + (py.split("str_trim(word)").length - 1) + " times in the source, want once");
+          var java = want("main", "java", "(str.str_trim(word) != null ? str.str_trim(word) : (String)(Cs.pop(items)))", "Java ternary is lazy and lands in the String t");
+          if (java && java.indexOf("Cs.nco") >= 0) fails.push("java main still mentions Cs.nco");
+        }
+        if (files.int) {
+          want("int", "java", "((Object)(x) != null ? x : 5)", "a primitive left cannot be compared to null in Java");
+          want("int", "cs", "((object)(x) != null ? x : 5)", "a primitive left cannot take ?? in C#");
+          want("int", "js", "(x ?? 5)", "JS ?? takes a primitive left as-is");
+        }
+        if (files.any) want("any", "java", "(v != null ? (String)(v) : \"dflt\")", "an any left is cast so the ternary is a String");
+        if (files.nest) want("nest", "py", "(_cs_nco if (_cs_nco := (_cs_nco if (_cs_nco := a) is not None else b)) is not None else \"x\")", "nested ?? reuses the one Python temp");
+        if (files.lst) {
+          var l1 = interp("lst", { items: null });
+          if (!l1.t || l1.t.length !== 0) fails.push("interpreter lst nul: " + JSON.stringify(l1) + ", want []");
+          want("lst", "java", "(items != null ? items : new ArrayList<String>())", "the [] fallback lands in the List<String> t");
+          want("lst", "cs", "(items ?? new List<string>())", "the [] fallback takes the left side's element type in C#");
+        }
+        if (files.temp) {
+          var tp = want("temp", "py", "_cs_nco_user = \"keep\"", "a user _cs_nco is renamed in Python output");
+          if (tp && tp.indexOf("t + _cs_nco_user") < 0) fails.push("python temp probe lost the renamed user variable at its use site");
+        }
+        /* Executed JavaScript: the bundle carries sys.str.trim
+           plus both probes, so the pop really would throw if ??
+           evaluated its right side with a value on the left. */
+        try {
+          var bundle = transpileFile(reg["sys.str.trim"], "js", reg).code + "\n" +
+            transpileFile(files.main, "js", reg).code + "\n" +
+            transpileFile(files.pop, "js", reg).code;
+          var driver = "(function () {\n" + bundle + "\nwindow.__ncoJs = {};\n" +
+            "try { window.__ncoJs.main = demo_nco_main(\" hi \"); } catch (e) { window.__ncoJs.mainError = String(e && e.message || e); }\n" +
+            "try { window.__ncoJs.popHi = demo_nco_pop(\"hi\"); } catch (e) { window.__ncoJs.popHiError = String(e && e.message || e); }\n" +
+            "try { window.__ncoJs.popNul = demo_nco_pop(null); } catch (e) { window.__ncoJs.popNulError = String(e && e.message || e); }\n})();";
+          var sc = document.createElement("script");
+          sc.textContent = driver;
+          document.body.appendChild(sc);
+          var out = window.__ncoJs || {};
+          if (sc.remove) sc.remove();
+          delete window.__ncoJs;
+          if (out.main !== "hi") fails.push("executed JS main: " + JSON.stringify(out) + ", want \"hi\" with no pop");
+          if (out.popHi !== "hi") fails.push("executed JS pop word hi: " + JSON.stringify(out));
+          if (!out.popNulError) fails.push("executed JS pop word nul: " + JSON.stringify(out) + ", want the pop to throw");
+        } catch (e) { fails.push("executed JS check threw: " + (e && e.message || e)); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "interpreter and executed JS return \"hi\" without running the throwing pop, and throw on nul · Java lazy ternary, no Cs.nco · Python walrus, left call once · JS/C# ?? · primitive-left boxed ternary in Java/C# · any-left cast · nested ?? and user _cs_nco survive", note: "Python, C#, and Java outputs are checked for their short-circuit spellings here; they are executed outside the browser during verification." };
       }
     },
     {
