@@ -29,6 +29,18 @@ block constructs (Decision 22); and instance identity
 as workbench + call path, labelled in the UI (Decision 16). What
 genuinely remains open is listed in Decision 19.
 
+Build settlements: 2026-12-12. Before starting the build round,
+Tom settled the remaining build questions: primitive defaults
+plus a check-time error for constructor fields defaults cannot
+cover (Decision 20); a native transpiler host class for `prev.`
+and connector `ask.` (Decision 23); `prev.` history living in
+the workspace manifest and everywhere it already goes
+(Decision 14); a paused connector restarting the run across a
+reload (Decision 18b); a variable loop threshold with an
+optional `max` argument (Decision 21); and the example files,
+autostyle bracket conversion, and Fresh run / Clear history
+placement as proposed (Decision 19).
+
 Refinement: 2026-12-11. Tom refined Decision 18 later the same day:
 pause-on-exception and the ask connector were conflated and are now
 split into Decision 18a (pause-on-exception: runner error handling)
@@ -44,7 +56,7 @@ Numbering continues the sequence in
 Decisions 8–11 (case rules, default namespace `user`, type-first
 declarations, bare `ret` — decided Dec 2–3, 2026, recorded in the
 app's code and golden tests, not yet in a spec file). The decisions
-below are therefore Decisions 12–22. Decisions 21 (the pipp loop
+below are therefore Decisions 12–23. Decisions 21 (the pipp loop
 construct) and 22 (paired brackets: block calls and bracket
 blocks) were settled Dec 12, 2026, after the rest; they appear at
 the end of this note, in decision order. Both are design only —
@@ -209,6 +221,13 @@ from its inputs).
   to fix when this is built — Java should emit a ternary — so
   generated code matches the interpreter. It is a known gap to
   close, not a change to the rule.
+
+- **Storage (settled Dec 12, 2026):** `prev.` history is the
+  existing artifact history, so it lives in the workspace
+  manifest and everywhere the manifest already goes — bundle,
+  sync, and sharing follow the existing artifact rules. There
+  is no separate `prev.` store and no special channel decision
+  to make per export path.
 
 ## Decision 15 — scope: "available" means already produced, nothing else
 
@@ -494,6 +513,12 @@ per-turn input in a loop is a list or a generated value.
     example in the next build round, rather than a library pipp
     that cannot run yet.
 
+- **Paused connector across reload (settled Dec 12, 2026):**
+  reopening restarts the run from the beginning; there is no
+  persisted paused state. Everything before the pause is pure
+  steps, so the artifacts-so-far context is reproducible by
+  rerunning.
+
 ## Decision 19 — Fresh run / Clear history, what this does not change, and what is still open
 
 - **Fresh run (primary action, next to Run; settled
@@ -528,13 +553,16 @@ per-turn input in a loop is a list or a generated value.
     like the interpreter, and the Python emitter's double
     evaluation of the left side should be closed at the same
     time. The rule itself is settled; this is a build item.
-  - The constructor sub-item in Decision 20: a field with no
-    default omitted from a declared signature — `nul` half-built
-    instance, or a check-time error — is still to settle before
-    constructors are built.
   - Shipping the Counter example and the `check_deck_review`
     example as library files, in the next build round, once the
-    mechanisms they exercise exist.
+    mechanisms they exercise exist. This includes writing
+    `cards.auto_review` and the Counter class/method/pipp files
+    as shipped library entries when their mechanisms land
+    (confirmed Dec 12, 2026).
+  - Autostyle conversion between indentation and bracket blocks
+    under Syntax form is mapping work in the existing mechanism
+    (confirmed Dec 12, 2026), and Fresh run sits next to Run
+    with Clear history in the history view, as proposed above.
 
 ## Decision 20 — constructors: inferred from the `in` list, declared signatures replace them
 
@@ -608,11 +636,16 @@ meaning of empty parentheses.
   change** for callers relying on the inferred constructors —
   the same shape as `pub` → `pri` in Decision 5 — and should be
   treated (version bump, Library warning) the same way.
-- **Still to settle before building constructors:** a field with
-  no default omitted from a declared signature. The inferred
-  body would leave it `nul`, producing a half-built instance;
-  whether that is allowed or a check-time error naming the field
-  is not yet decided.
+- **Primitive defaults, then a check-time error (settled
+  Dec 12, 2026):** every primitive type has a default —
+  `int`/`num`/`dbl`/`lng`/`flt` → 0, `str` → `""`,
+  `bln` → `fal`, `lst` → empty list, `row` → empty row — so a
+  field omitted from a declared signature almost always fills
+  in cleanly. The check-time error remains for the case
+  defaults cannot cover: a field whose type is a class with no
+  parameterless constructor and no explicit default. That error
+  names the field and the class, at check time. There are no
+  silent `nul` fields and no half-built instances.
 
 ## Decision 21 — loops in pipps: mirror the mapp loop types, loop variable threaded through
 
@@ -739,11 +772,24 @@ different tempo.
   Per-turn input inside the loop is generated by another pure
   mapp (an AI move, a dice roll, a rule — `next_move` above)
   or consumed from a list supplied up front (the `feh` form).
-- **Max-iterations guard:** a run-level cap so a condition that
-  never goes false cannot hang the run; the guard also bounds
-  the per-iteration record size. Hitting the cap is
-  pause-on-exception (Decision 18a): retry with a higher cap,
-  stop, or accept the state so far.
+- **Variable loop threshold (settled Dec 12, 2026):** not a
+  fixed cap. The threshold defaults to 1,000,000 iterations and
+  can be set per loop with an optional last loop argument
+  spelled `max`:
+
+  ```
+  turns = for(i as 0, i lt 100, i inc, max 2000000) {
+    ...
+  }
+  turns = whl(s.is_done eq fal, max 5000)
+  ```
+
+  The threshold is a safety net against a condition that never
+  goes false hanging the run (and bounds the per-iteration
+  record size) without interrupting a legitimate long
+  simulation unnecessarily. Hitting the threshold is
+  pause-on-exception (Decision 18a): stop, or continue for
+  another threshold's worth of iterations.
 
 ## Decision 22 — paired brackets define a block: block calls and bracket blocks
 
@@ -836,3 +882,34 @@ block/scope.**
   choice-line restriction** (Decision 18b): a `choice` line
   inside an argument list is not an argument, and choices still
   attach only to a connector step.
+
+## Decision 23 — transpiler host class for `prev.` and connector `ask.`
+
+Settled Dec 12, 2026. Generated code has no artifact history
+and cannot pause for a human on its own, so each target gets a
+small native host helper emitted with the generated code —
+**only when the pipp actually uses `prev.` or a connector
+`ask.`**. Plain mapps and pipps generate exactly what they
+generate today; silent wrong code for the stateful cases is
+not an option.
+
+- **Connector `ask.` emits a host call** that prompts using
+  native console options and validates in a loop, accepting
+  only a valid choice or a value that parses as the declared
+  type, re-prompting otherwise:
+  - C#: `Console.WriteLine` displays the prompt and numbered
+    choices; `Console.ReadLine` reads the answer.
+  - Java: `System.out.println` plus `Scanner` /
+    `BufferedReader`, same validation loop.
+  - Python: `print` plus `input`, same loop.
+  - JavaScript: `prompt` in the browser, `readline` in Node —
+    the one target where the native option differs by host, so
+    the helper picks at runtime.
+- **`prev.` emits host calls** owning artifact-history
+  persistence in generated code: read the previous run's
+  artifacts at start (the run-start snapshot, Decision 14),
+  write this run's artifacts at end, keyed by instance path
+  (workbench + call path, Decision 16).
+- **One helper class per target**, with a target-native name.
+  The emitter non-leak rule (Decision 2) applies: never a
+  `sys` identifier in generated code.
