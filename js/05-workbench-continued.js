@@ -1029,6 +1029,14 @@ function rewriteHeader(source, kind, newId) {
     if (kind === "cls") lines.splice(insertAt, 0, "cls " + namePart);
     else lines.splice(insertAt, 0, kind + " " + namePart);
   }
+  /* Decision 20: declared constructor signatures carry the class
+     name (new myClass(int a)) — renaming the class renames it
+     there too, or the signature would name a class that no
+     longer exists. The new keyword's own spelling is kept. */
+  if (kind === "cls") {
+    for (var k2 = 0; k2 < lines.length; k2++)
+      lines[k2] = lines[k2].replace(/^(\s*new\s+)[A-Za-z][A-Za-z0-9_]*(\s*(?:\(|q\b))/i, "$1" + namePart + "$2");
+  }
   return lines.join("\n");
 }
 /* Decision 9: the auto-rename decision, as one testable rule.

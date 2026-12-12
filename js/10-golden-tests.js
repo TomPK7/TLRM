@@ -2225,6 +2225,193 @@
         } catch (e) { fails.push("converted source threw: " + e.message); }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "missing ) / } / n and mismatched ] error at the opening line, stage parse, naming the opener · stray } errors at its line · autostyle d…b ↔ { } round-trips byte-for-byte and the converted source runs r = 2" };
       }
+    },
+    {
+      name: "Decision 20: inferred constructors — parameterless fills defaults, full takes every field",
+      expected: "new demo.Counter() gives count 0 (explicit default), label \"\", active fal, tags [], meta {}, ratio 0 (primitive defaults); new cards.Card() gives name \"\" / cost 0; the full constructor works named and positional; a partial construction errors naming the missing required field and both constructors; a class-typed field fills from its class's parameterless constructor; the Counter cls file transpiles to all four targets with real constructors (C# / Java), a dispatching __init__ (Python), and a dispatching constructor (JavaScript), and no standalone sys",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        var counter = parseFile("ns demo\ncls Counter\n  in int count = 0\n  in str label\n  in bln active\n  in lst str tags\n  in row meta\n  in dbl ratio\n");
+        reg2[counter.id] = counter;
+        var holder = parseFile("ns demo\ncls Holder\n  in demo.Counter counter\n  in str name\n");
+        reg2[holder.id] = holder;
+        function probe(body) { return "ns demo\nmapp d20_probe\n  out any c\n" + body + "  ret\n"; }
+        try {
+          var b0 = runProbe(reg2, probe("  c = new demo.Counter()\n"), {}).bundle;
+          var want0 = { __cls: "demo.Counter", __v: 1, count: 0, label: "", active: false, tags: [], meta: {}, ratio: 0 };
+          if (!eq(b0.c, want0)) fails.push("Counter() = " + JSON.stringify(b0.c));
+          var bCard = runProbe(reg2, probe("  c = new cards.Card()\n"), {}).bundle;
+          if (!eq(bCard.c, { __cls: "cards.Card", __v: 1, name: "", cost: 0 })) fails.push("Card() = " + JSON.stringify(bCard.c));
+          var bFull = runProbe(reg2, probe("  c = new demo.Counter(count: 3, label: \"x\", active: tru, tags: [\"a\"], meta: new d k as 1 b, ratio: 1.5)\n"), {}).bundle;
+          if (!(bFull.c.count === 3 && bFull.c.label === "x" && bFull.c.active === true && eq(bFull.c.tags, ["a"]) && bFull.c.meta.k === 1 && bFull.c.ratio === 1.5))
+            fails.push("Counter full named = " + JSON.stringify(bFull.c));
+          var bPos = runProbe(reg2, probe("  c = new cards.Card(\"Relic\", 9)\n"), {}).bundle;
+          if (!(bPos.c.name === "Relic" && bPos.c.cost === 9)) fails.push("Card positional = " + JSON.stringify(bPos.c));
+          var bHolder = runProbe(reg2, probe("  c = new demo.Holder()\n"), {}).bundle;
+          if (!(bHolder.c.counter && bHolder.c.counter.__cls === "demo.Counter" && bHolder.c.counter.count === 0 && bHolder.c.name === ""))
+            fails.push("Holder() = " + JSON.stringify(bHolder.c));
+          /* Two parameterless instances never share a default list. */
+          var bShare = runProbe(reg2, "ns demo\nmapp d20_share\n  out int n\n  a = new demo.Counter()\n  tags = a.tags\n  tags app \"x\"\n  b = new demo.Counter()\n  n = b.tags.len\n  ret\n", {}).bundle;
+          if (bShare.n !== 0) fails.push("default tags shared between instances: second Counter has " + bShare.n + " tags");
+        } catch (e) { fails.push("inferred probe threw: " + e.message); }
+        var partial = probeError(reg2, probe("  c = new demo.Counter(label: \"x\")\n"), {});
+        if (!partial) fails.push("partial construction did not error");
+        else if (partial.message.indexOf("missing the required field 'count'") < 0 && partial.message.indexOf("missing the required field") < 0)
+          fails.push("partial error does not name the missing field: " + partial.message);
+        else if (partial.message.indexOf("new demo.Counter()") < 0 || partial.message.indexOf("new demo.Counter(int count") < 0)
+          fails.push("partial error does not name both constructors: " + partial.message);
+        var scan = sysScan(reg2, "demo.Counter");
+        if (scan) fails.push("Counter transpile/sys scan: " + scan);
+        try {
+          var cs = transpileFile(counter, "cs", reg2).code;
+          var java = transpileFile(counter, "java", reg2).code;
+          var py = transpileFile(counter, "py", reg2).code;
+          var js = transpileFile(counter, "js", reg2).code;
+          if (cs.indexOf("public Counter()") < 0 || cs.indexOf("public Counter(int count, string label, bool active") < 0)
+            fails.push("C# real constructors missing");
+          if (java.indexOf("public Counter()") < 0 || java.indexOf("public Counter(int count, String label, boolean active") < 0)
+            fails.push("Java real constructors missing");
+          if (py.indexOf("class demo_Counter:") < 0 || py.indexOf("def __init__(self, *args, **kwargs):") < 0)
+            fails.push("Python __init__ dispatch missing");
+          if (js.indexOf("class demo_Counter {") < 0 || js.indexOf("constructor(...args)") < 0)
+            fails.push("JavaScript constructor dispatch missing");
+          if (cs.indexOf("CounterMake(") < 0 || py.indexOf("def demo_Counter_make(") < 0 || js.indexOf("function demo_Counter_make(") < 0)
+            fails.push("full-constructor factory missing in a target");
+        } catch (e) { fails.push("Counter transpile threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "Counter() defaults (explicit + primitive) · Card() name \"\" cost 0 · full named + positional · Holder() nested parameterless · default lists unshared · partial errors naming field + both constructors · real C#/Java constructors, Python __init__ and JS constructor dispatch, factories, no standalone sys" };
+      }
+    },
+    {
+      name: "Decision 20: declared signatures replace both inferred constructors",
+      expected: "Thing declaring new Thing(int a) and new Thing(int a, str b) constructs by subset with omitted fields defaulting (b \"\", c 7); new demo.Thing() and the full three-field construction are check errors naming the constructors that exist, in the interpreter and the transpiler; a declared parameterless signature alongside a subset both work; Pair's new Pair(int a) / new Pair(int b) is ambiguous positionally and picked by name; a signature naming a non-field, a wrong type, a duplicate, or the wrong class name is a check error; alpha signature lines parse; the Thing cls file transpiles to all four targets with no standalone sys",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        var thing = parseFile("ns demo\ncls Thing\n  in int a\n  in str b\n  in int c = 7\n  new Thing(int a)\n  new Thing(int a, str b)\n");
+        reg2[thing.id] = thing;
+        var pair = parseFile("ns demo\ncls Pair\n  in int a\n  in int b\n  new Pair(int a)\n  new Pair(int b)\n");
+        reg2[pair.id] = pair;
+        var both = parseFile("ns demo\ncls Both\n  in int a\n  in str b\n  new Both()\n  new Both(int a)\n");
+        reg2[both.id] = both;
+        function probe(body) { return "ns demo\nmapp d20_decl_probe\n  out any t\n" + body + "  ret\n"; }
+        try {
+          var b1 = runProbe(reg2, probe("  t = new demo.Thing(5)\n"), {}).bundle;
+          if (!eq(b1.t, { __cls: "demo.Thing", __v: 1, a: 5, b: "", c: 7 })) fails.push("Thing(5) = " + JSON.stringify(b1.t));
+          var b2 = runProbe(reg2, probe("  t = new demo.Thing(b: \"x\", a: 2)\n"), {}).bundle;
+          if (!(b2.t.a === 2 && b2.t.b === "x" && b2.t.c === 7)) fails.push("Thing named = " + JSON.stringify(b2.t));
+          var b3 = runProbe(reg2, probe("  t = new demo.Both()\n"), {}).bundle;
+          if (!(b3.t.a === 0 && b3.t.b === "")) fails.push("Both() = " + JSON.stringify(b3.t));
+          var b4 = runProbe(reg2, probe("  t = new demo.Both(4)\n"), {}).bundle;
+          if (!(b4.t.a === 4 && b4.t.b === "")) fails.push("Both(4) = " + JSON.stringify(b4.t));
+          var b5 = runProbe(reg2, probe("  t = new demo.Pair(b: 5)\n"), {}).bundle;
+          if (!(b5.t.a === 0 && b5.t.b === 5)) fails.push("Pair(b: 5) = " + JSON.stringify(b5.t));
+        } catch (e) { fails.push("declared probe threw: " + e.message); }
+        var noParamless = probeError(reg2, probe("  t = new demo.Thing()\n"), {});
+        if (!noParamless) fails.push("Thing() did not error");
+        else if (noParamless.message.indexOf("no parameterless constructor") < 0 || noParamless.message.indexOf("new demo.Thing(int a)") < 0 || noParamless.message.indexOf("new demo.Thing(int a, str b)") < 0)
+          fails.push("Thing() error does not name the constructors that exist: " + noParamless.message);
+        var full = probeError(reg2, probe("  t = new demo.Thing(a: 1, b: \"x\", c: 9)\n"), {});
+        if (!full) fails.push("Thing full construction did not error");
+        else if (full.message.indexOf("does not match any constructor") < 0 || full.message.indexOf("new demo.Thing(int a)") < 0)
+          fails.push("Thing full error does not name the constructors: " + full.message);
+        var amb = probeError(reg2, probe("  t = new demo.Pair(5)\n"), {});
+        if (!amb) fails.push("Pair(5) did not error as ambiguous");
+        else if (amb.message.indexOf("ambiguous") < 0 || amb.message.indexOf("new demo.Pair(int a)") < 0 || amb.message.indexOf("new demo.Pair(int b)") < 0)
+          fails.push("Pair(5) error is not the ambiguity error naming both: " + amb.message);
+        /* The transpiler refuses the same constructions. */
+        ["  t = new demo.Thing()\n", "  t = new demo.Pair(5)\n"].forEach(function (body) {
+          try { transpileFile(parseFile(probe(body)), "js", reg2); fails.push("transpiler accepted: " + body.trim()); }
+          catch (e) { if (e.message.indexOf("constructor") < 0) fails.push("transpiler error does not mention constructors: " + e.message); }
+        });
+        /* Signature declaration errors. */
+        function parseErr(src) { try { parseFile(src); return null; } catch (e) { return e; } }
+        var eField = parseErr("ns demo\ncls Bad1\n  in int a\n  new Bad1(int z)\n");
+        if (!eField || eField.message.indexOf("no field named 'z'") < 0) fails.push("non-field parameter: " + (eField ? eField.message : "no error"));
+        var eType = parseErr("ns demo\ncls Bad2\n  in int a\n  new Bad2(str a)\n");
+        if (!eType || eType.message.indexOf("field is int a") < 0) fails.push("wrong-type parameter: " + (eType ? eType.message : "no error"));
+        var eDup = parseErr("ns demo\ncls Bad3\n  in int a\n  new Bad3(int a)\n  new Bad3(int a)\n");
+        if (!eDup || eDup.message.indexOf("twice") < 0) fails.push("duplicate signature: " + (eDup ? eDup.message : "no error"));
+        var eName = parseErr("ns demo\ncls Bad4\n  in int a\n  new Other(int a)\n");
+        if (!eName || eName.message.indexOf("new Bad4") < 0) fails.push("wrong class name: " + (eName ? eName.message : "no error"));
+        try {
+          var alpha = parseFile("ns demo\ncls Alpha\n  in int a\n  in str b\n  new Alpha q int a p\n");
+          if (!alpha.ctors || alpha.ctors.length !== 1 || alpha.ctors[0].params[0].name !== "a")
+            fails.push("alpha signature did not parse: " + JSON.stringify(alpha.ctors));
+        } catch (e) { fails.push("alpha signature threw: " + e.message); }
+        /* Renaming the class renames it in its signatures too, and
+           autostyle takes the signature's class name as a cls name
+           (not a mapp name) and converts the parentheses in alpha
+           form. */
+        var renamed = rewriteHeader("ns demo\ncls Thing\n  in int a\n  new Thing(int a)\n  new Thing q p\n", "cls", "demo.Gadget");
+        if (renamed.indexOf("cls Gadget") < 0 || renamed.indexOf("new Gadget(int a)") < 0 || renamed.indexOf("new Gadget q p") < 0)
+          fails.push("rename did not carry into signatures: " + JSON.stringify(renamed));
+        var styled = applyAutostyleToSource("ns demo\ncls thing\n  in int a\n  new thing(int a)\n",
+          { ns: "off", mapp: "off", pipp: "off", cls: "pascal", variable: "off", syntax: "off", syntaxForm: "asis" });
+        if (styled.indexOf("cls Thing") < 0 || styled.indexOf("new Thing(int a)") < 0)
+          fails.push("autostyle cls style did not reach the signature: " + JSON.stringify(styled));
+        var alphaForm = applyAutostyleToSource("ns demo\ncls Thing\n  in int a\n  in str b\n  new Thing(int a, str b)\n",
+          { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "alpha" });
+        if (alphaForm.indexOf("new Thing q int a cm str b p") < 0)
+          fails.push("autostyle alpha form signature: " + JSON.stringify(alphaForm));
+        var scan = sysScan(reg2, "demo.Thing");
+        if (scan) fails.push("Thing transpile/sys scan: " + scan);
+        try {
+          var cs = transpileFile(thing, "cs", reg2).code;
+          if (cs.indexOf("public Thing(int a)") < 0 || cs.indexOf("public Thing()") >= 0)
+            fails.push("C# declared constructors wrong (subset present, parameterless absent expected)");
+          var pairCs = transpileFile(pair, "cs", reg2).code;
+          if (pairCs.indexOf("PairMake") < 0 || pairCs.indexOf("private Pair()") < 0)
+            fails.push("C# colliding signatures should fall back to factories with the implicit constructor suppressed");
+        } catch (e) { fails.push("Thing/Pair transpile threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "subset construction defaults omitted fields · parameterless and full unoffered errors naming both signatures (interpreter + transpiler) · declared parameterless + subset both work · Pair ambiguous positionally, picked by name · declaration errors name the problem · alpha signature parses · four targets, no standalone sys, colliding C# signatures via factories" };
+      }
+    },
+    {
+      name: "Decision 20: a class-typed field with no parameterless constructor and no default is a check error",
+      expected: "Inner declares only new Inner(int x); OuterBad declaring new OuterBad() while omitting its demo.Inner field errors naming the field and demo.Inner when constructed and when its cls file is transpiled; inferred Outer's parameterless construction errors the same way while its full construction works; an explicit default on the field covers it; transpiling Outer's cls file emits no parameterless factory and says why",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        var inner = parseFile("ns demo\ncls Inner\n  in int x\n  new Inner(int x)\n");
+        reg2[inner.id] = inner;
+        var outerBad = parseFile("ns demo\ncls OuterBad\n  in demo.Inner inner\n  in str name\n  new OuterBad()\n");
+        reg2[outerBad.id] = outerBad;
+        var outer = parseFile("ns demo\ncls Outer\n  in demo.Inner inner\n  in str name\n");
+        reg2[outer.id] = outer;
+        function probe(body) { return "ns demo\nmapp d20_outer_probe\n  out any t\n" + body + "  ret\n"; }
+        var eBad = probeError(reg2, probe("  t = new demo.OuterBad()\n"), {});
+        if (!eBad) fails.push("OuterBad() did not error");
+        else if (eBad.message.indexOf("'inner'") < 0 || eBad.message.indexOf("demo.Inner") < 0 || eBad.message.indexOf("no parameterless constructor") < 0)
+          fails.push("OuterBad() error does not name field and class: " + eBad.message);
+        try { transpileFile(outerBad, "js", reg2); fails.push("transpiling OuterBad cls did not error"); }
+        catch (e) { if (e.message.indexOf("'inner'") < 0 || e.message.indexOf("demo.Inner") < 0) fails.push("transpile OuterBad error: " + e.message); }
+        var eOuter = probeError(reg2, probe("  t = new demo.Outer()\n"), {});
+        if (!eOuter) fails.push("Outer() did not error");
+        else if (eOuter.message.indexOf("'inner'") < 0 || eOuter.message.indexOf("demo.Inner") < 0)
+          fails.push("Outer() error does not name field and class: " + eOuter.message);
+        try {
+          var bFull = runProbe(reg2, probe("  t = new demo.Outer(inner: new demo.Inner(x: 4), name: \"n\")\n"), {}).bundle;
+          if (!(bFull.t.inner.x === 4 && bFull.t.name === "n")) fails.push("Outer full = " + JSON.stringify(bFull.t));
+          var withDefault = parseFile("ns demo\ncls OuterDef\n  in demo.Inner inner = new demo.Inner(x: 1)\n  in str name\n  new OuterDef()\n");
+          reg2[withDefault.id] = withDefault;
+          var bDef = runProbe(reg2, probe("  t = new demo.OuterDef()\n"), {}).bundle;
+          if (!(bDef.t.inner.x === 1 && bDef.t.name === "")) fails.push("OuterDef() = " + JSON.stringify(bDef.t));
+          var outerJs = transpileFile(outer, "js", reg2).code;
+          if (outerJs.indexOf("No parameterless constructor is emitted") < 0)
+            fails.push("Outer cls transpile does not explain the missing parameterless constructor");
+          if (outerJs.indexOf("function demo_Outer_make(inner, name)") < 0)
+            fails.push("Outer full factory missing");
+          ["cs", "java", "py", "js"].forEach(function (lang) {
+            var code = transpileFile(outer, lang, reg2).code;
+            if (!code.trim()) fails.push("Outer " + lang + " output empty");
+          });
+        } catch (e) { fails.push("outer probe threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "declared signature omitting an uncoverable class field errors naming 'inner' + demo.Inner (construct + transpile) · inferred parameterless same error · full construction works · explicit field default covers it · Outer cls emits full factory only, with the reason" };
+      }
     }
   ];
 

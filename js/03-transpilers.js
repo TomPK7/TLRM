@@ -745,22 +745,35 @@ function emitE(node, ctx) {
       return "Cs.where(" + src + ", " + JSON.stringify(node.field) + ", " + JSON.stringify(node.op) + ", " + val + ")";
     }
     case "new": {
+      /* Decision 20: construction emits the fields-only instance
+         (type tag + version + every field) in the target's
+         row-like representation, exactly as before — but which
+         constructor the arguments mean is now selected by the
+         shared selectCtor (inferred argument types here, values
+         in the interpreter, inferred types in the checker), and
+         the fields that constructor omits fill from their
+         defaults: explicit default, opt nul, primitive default,
+         or a parameterless instance of the field's class. An
+         unoffered or ambiguous construction, and an omitted field
+         no default can cover, are transpile-time check errors —
+         never emitted code with a silent nul. */
       var clsN = ctx.registry[node.classId];
       if (!clsN || clsN.kind !== "cls") throw CSError("Transpiler: '" + node.classId + "' is not a class in the library — not transpiled", node.line);
-      var byNameN = {}, posN = [];
-      node.args.forEach(function (a) { if (a.name) byNameN[a.name] = a.value; else posN.push(a.value); });
-      var pairs = [], piN = 0;
-      clsN.fields.forEach(function (f) {
-        var v = null;
-        if (Object.prototype.hasOwnProperty.call(byNameN, f.name)) v = byNameN[f.name];
-        else if (piN < posN.length) v = posN[piN++];
-        else if (f.def) v = f.def;
-        else v = { t: "nul", line: node.line };
-        pairs.push({ name: f.name, text: emitE(v, ctx) });
+      validateDeclaredCtors(clsN, ctx.registry);
+      var pickedN = selectCtor(clsN, node.args.map(function (a) {
+        return { name: a.name, type: a.value.t === "nul" ? "nul" : typeOfExpr(a.value, ctx), value: a.value };
+      }), node.line);
+      checkCtorOmitted(clsN, pickedN.ctor, ctx.registry, node.line);
+      var pairs = clsN.fields.map(function (f) {
+        return { name: f.name, text: pickedN.bound[f.name] ? emitE(pickedN.bound[f.name].value, ctx) : fieldDefaultEmit(clsN, f, ctx, false) };
       });
       if (lang === "js") return "({ __cls: " + JSON.stringify(node.classId) + ", __v: 1" + (pairs.length ? ", " + pairs.map(function (p) { return p.name + ": " + p.text; }).join(", ") : "") + " })";
       if (lang === "py") return "({\"__cls\": " + JSON.stringify(node.classId) + ", \"__v\": 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ": " + p.text; }).join(", ") : "") + "})";
       if (lang === "cs") return "new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(node.classId) + ", [\"__v\"] = 1" + (pairs.length ? ", " + pairs.map(function (p) { return "[\"" + p.name + "\"] = " + p.text; }).join(", ") : "") + " }";
+      /* Java's Map.of stops at ten pairs; a wider class builds
+         through the Cs.wth helper instead of not compiling. */
+      if (pairs.length > 8)
+        return "Cs.wth(new java.util.HashMap<String, Object>(), \"__cls\", " + JSON.stringify(node.classId) + ", \"__v\", 1" + pairs.map(function (p) { return ", " + JSON.stringify(p.name) + ", " + p.text; }).join("") + ")";
       return "new java.util.HashMap<String, Object>(java.util.Map.of(\"__cls\", " + JSON.stringify(node.classId) + ", \"__v\", 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ", " + p.text; }).join(", ") : "") + "))";
     }
     case "rowlit": {
@@ -1875,10 +1888,116 @@ function hoistDeclText(h, ctx) {
   }
   return rt + " " + safeName(name, lang) + " = " + def + ";";
 }
-/* Transpile a cls file: a factory that builds the fields-only
-   instance (type tag + version + fields) and one function per
-   get field, in each target's row-like representation. Method
-   mapps transpile as ordinary functions taking ths first. */
+/* Decision 20, the emitted half of a field default: the target
+   spelling of primitiveDefault (02-language-core.js), or null
+   when the type has none. typedField is set when the value lands
+   in a typed C# / Java field of the generated constructor class
+   (a chr field takes (char) 0 there, where the map representation
+   holds the interpreter's ""), and numeric defaults carry their
+   target suffixes (0.0 / 0.0f / 0m / 0L) so a double field never
+   receives an int. */
+function primitiveDefaultEmit(type, lang, typedField) {
+  var base = String(type || "any").split(" ")[0];
+  if (["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(base) >= 0) return "0";
+  if (base === "lng" || base === "ulg") return (lang === "cs" || lang === "java") ? "0L" : "0";
+  if (base === "num" || base === "dbl") return lang === "js" ? "0" : "0.0";
+  if (base === "flt") return (lang === "cs" || lang === "java") ? "0.0f" : lang === "py" ? "0.0" : "0";
+  if (base === "dec") return lang === "cs" ? "0m" : lang === "js" ? "0" : "0.0";
+  if (base === "str") return "\"\"";
+  if (base === "chr") return typedField && (lang === "cs" || lang === "java") ? "(char) 0" : "\"\"";
+  if (base === "bln" || base === "bool") return lang === "py" ? "False" : "false";
+  if (base === "lst") {
+    var elem = String(type).slice(4) || "any";
+    if (lang === "cs") return "new List<" + tType(elem, lang) + ">()";
+    if (lang === "java") return "new java.util.ArrayList<" + tBoxed(tType(elem, lang)) + ">()";
+    return "[]";
+  }
+  if (base === "row" || base === "dct") {
+    if (lang === "cs") return "new Dictionary<string, dynamic>()";
+    if (lang === "java") return "new java.util.HashMap<String, Object>()";
+    return lang === "py" ? "{}" : "({})";
+  }
+  if (base === "any" || base === "obj" || base === "var" || base === "dyn") return lang === "py" ? "None" : "null";
+  return null;
+}
+/* The emitted value an omitted field takes — fieldDefaultValue's
+   twin: explicit default, opt nul, primitive default, or a fresh
+   parameterless instance of the field's class (the inline new
+   emission, recursively). The uncoverable case throws the same
+   check error the interpreter and checker throw. */
+function fieldDefaultEmit(cls, f, ctx, typedField) {
+  if (f.def) return emitE(f.def, ctx);
+  if (f.opt) return ctx.lang === "py" ? "None" : "null";
+  var prim = primitiveDefaultEmit(f.type, ctx.lang, typedField);
+  if (prim !== null) return prim;
+  var target = ctx.registry ? ctx.registry[f.type] : null;
+  if (target && target.kind === "cls" && hasUsableParameterless(target, ctx.registry, [cls.id]))
+    return emitE({ t: "new", classId: f.type, args: [], line: null }, ctx);
+  throw CSError(uncoverableFieldText(cls, f, null), null, { stage: "check", fileId: cls.id });
+}
+/* The constructors a cls file emits: every effective constructor,
+   except an inferred parameterless one whose fields cannot all
+   default — that constructor is not usable (calling it is the
+   check error above), so no factory or real constructor is
+   emitted for it and a comment says why. Declared signatures are
+   validated instead: an uncoverable declared signature is a
+   class error, not a silently dropped constructor. */
+function emissionCtors(file, registry) {
+  validateDeclaredCtors(file, registry);
+  var droppedParameterless = false;
+  var ctors = effectiveCtors(file).filter(function (ctor) {
+    if (ctor.inferred === "parameterless" && file.fields.some(function (f) { return !fieldCoverable(file, f, registry, []); })) {
+      droppedParameterless = true;
+      return false;
+    }
+    return true;
+  });
+  return { ctors: ctors, droppedParameterless: droppedParameterless };
+}
+/* Runtime type checks for the Python __init__ / JavaScript
+   constructor dispatch below, mirroring ctorArgScore's fits:
+   a bool is not an int in Python, nul fits only an opt / defaulted
+   / any parameter. */
+function pyCtorTypeCheck(param, v) {
+  var base = String(param.type || "any").split(" ")[0];
+  var core;
+  if (["int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg"].indexOf(base) >= 0) core = "(isinstance(" + v + ", int) and not isinstance(" + v + ", bool))";
+  else if (["num", "dbl", "flt", "dec"].indexOf(base) >= 0) core = "(isinstance(" + v + ", (int, float, Decimal)) and not isinstance(" + v + ", bool))";
+  else if (base === "str" || base === "chr") core = "isinstance(" + v + ", str)";
+  else if (base === "bln" || base === "bool") core = "isinstance(" + v + ", bool)";
+  else if (base === "lst") core = "isinstance(" + v + ", list)";
+  else if (base === "row" || base === "dct") core = "isinstance(" + v + ", dict)";
+  else if (base.indexOf(".") > 0) core = "((isinstance(" + v + ", dict) and " + v + ".get(\"__cls\") == " + JSON.stringify(param.type) + ") or getattr(" + v + ", \"__cls\", None) == " + JSON.stringify(param.type) + ")";
+  else core = "True";
+  if (param.field && (param.field.opt || param.field.def)) return "(" + v + " is None or " + core + ")";
+  return core;
+}
+function jsCtorTypeCheck(param, v) {
+  var base = String(param.type || "any").split(" ")[0];
+  var core;
+  if (["int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg"].indexOf(base) >= 0) core = "Number.isInteger(" + v + ")";
+  else if (["num", "dbl", "flt", "dec"].indexOf(base) >= 0) core = "typeof " + v + " === \"number\"";
+  else if (base === "str" || base === "chr") core = "typeof " + v + " === \"string\"";
+  else if (base === "bln" || base === "bool") core = "typeof " + v + " === \"boolean\"";
+  else if (base === "lst") core = "Array.isArray(" + v + ")";
+  else if (base === "row" || base === "dct") core = "(" + v + " !== null && typeof " + v + " === \"object\" && !Array.isArray(" + v + "))";
+  else if (base.indexOf(".") > 0) core = "(" + v + " !== null && typeof " + v + " === \"object\" && " + v + ".__cls === " + JSON.stringify(param.type) + ")";
+  else core = "true";
+  if (param.field && (param.field.opt || param.field.def)) return "(" + v + " === null || " + v + " === undefined || " + core + ")";
+  return core;
+}
+
+/* Transpile a cls file (Decision 20): one factory per constructor
+   the class offers, building the fields-only instance (type tag +
+   version + fields) in the target's row-like representation, plus
+   the constructor type itself — a nested class with real
+   constructors in C# / Java, a class whose __init__ dispatches
+   over the signatures in Python, a class whose constructor
+   dispatches in JavaScript — and one function per get field.
+   The instance representation everywhere else stays the map /
+   dictionary / object it already was; the constructor type
+   bridges to it with ToMap / toMap / to_dict. Method mapps
+   transpile as ordinary functions taking ths first. */
 function transpileClass(file, lang, registry) {
   var em = new Em(lang);
   var ctx = { lang: lang, registry: registry, file: file, env: { ths: { kind: "cls", clsId: file.id } }, declared: { ths: true } };
@@ -1945,28 +2064,232 @@ function transpileClass(file, lang, registry) {
   } else {
     em.add("// CShort access: " + clsAcc + " (" + accWord + (clsAcc === "itl" && lang === "java" ? " — Java spells internal as package-private" : "") + ") — gates adding methods to the class, not construction or field reads", 1, ind);
   }
-  var dflt = function (f) { return literalDefault(f, ctx); };
-  if (lang === "cs") {
-    var cparams = file.fields.map(function (f) { var d = dflt(f); return tType(f.type, lang) + " " + f.name + (d !== null ? " = " + d : ""); }).join(", ");
-    em.add("public static Dictionary<string, dynamic> " + factory + "(" + cparams + ") {", 2, ind);
-    em.add("return new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(file.id) + ", [\"__v\"] = 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return "[\"" + f.name + "\"] = " + f.name; }).join(", ") : "") + " };", 2, ind + 1);
-    em.add("}", 2, ind);
-  } else if (lang === "java") {
-    var jparams = file.fields.map(function (f) { return tType(f.type, lang) + " " + f.name; }).join(", ");
-    em.add("public static java.util.Map<String, Object> " + factory + "(" + jparams + ") {", 2, ind);
-    em.add("var m = new java.util.HashMap<String, Object>();", 2, ind + 1);
-    em.add("m.put(\"__cls\", " + JSON.stringify(file.id) + "); m.put(\"__v\", 1);", 2, ind + 1);
-    file.fields.forEach(function (f) { em.add("m.put(\"" + f.name + "\", " + f.name + ");", 2, ind + 1); });
-    em.add("return m;", 2, ind + 1);
+  /* Decision 20: the factories are the constructors the class
+     offers — no factory for a construction the class does not
+     offer, so declared signatures restrict generated code the
+     same way they restrict CShort. The constructor taking every
+     field (the inferred full one, or a declared full signature)
+     keeps the factory name this file always emitted; the others
+     take a numeric suffix, and a comment maps each factory to
+     its signature. Fields a constructor omits fill from their
+     defaults, exactly as the inline new emission fills them. */
+  var emitInfo = emissionCtors(file, registry);
+  var ctors = emitInfo.ctors;
+  var mainIdx = 0;
+  ctors.forEach(function (ctor, i) { if (ctor.params.length === file.fields.length) mainIdx = i; });
+  var factoryName = function (i) {
+    if (i === mainIdx) return factory;
+    return factory + (lang === "cs" ? String(i + 1) : "_" + (i + 1));
+  };
+  var commentMark = lang === "py" ? "#" : "//";
+  em.add(commentMark + " Constructors (Decision 20): " + ctors.map(function (c) { return ctorSig(file, c); }).join(" · ") +
+    (file.ctors && file.ctors.length ? " — declared signatures, replacing both inferred constructors" : " — the inferred pair (parameterless + full)"), 2, ind);
+  if (emitInfo.droppedParameterless)
+    em.add(commentMark + " No parameterless constructor is emitted: a field class has no parameterless constructor and no explicit default, so new " + file.id + "() is a check-time error in CShort.", 2, ind);
+  ctors.forEach(function (ctor, ci2) {
+    var fname = factoryName(ci2);
+    var taken = {};
+    ctor.params.forEach(function (p) { taken[p.name] = true; });
+    var fieldText = function (f) {
+      return taken[f.name] ? safeName(f.name, lang) : fieldDefaultEmit(file, f, ctx, false);
+    };
+    em.add(commentMark + " " + ctorSig(file, ctor) + " — factory " + fname, ctor.line || 2, ind);
+    if (lang === "cs") {
+      /* Optional factory parameters only where C# allows them:
+         a trailing run whose defaults are constants (a literal
+         field default or a primitive default). A non-constant
+         default stays a required factory parameter, as before. */
+      var constDefault = function (p) {
+        if (p.required) return null;
+        var lit = literalDefault(p.field, ctx);
+        if (lit !== null) return lit;
+        var prim = primitiveDefaultEmit(p.type, lang, false);
+        return prim !== null && prim.indexOf("new ") !== 0 && prim !== "({})" ? prim : null;
+      };
+      var trailing = ctor.params.length;
+      while (trailing > 0 && constDefault(ctor.params[trailing - 1]) !== null) trailing--;
+      var cparams = ctor.params.map(function (p, i) {
+        var d = i >= trailing ? constDefault(p) : null;
+        return tType(p.type, lang) + " " + safeName(p.name, lang) + (d !== null ? " = " + d : "");
+      }).join(", ");
+      em.add("public static Dictionary<string, dynamic> " + fname + "(" + cparams + ") {", ctor.line || 2, ind);
+      em.add("return new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(file.id) + ", [\"__v\"] = 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return "[\"" + f.name + "\"] = " + fieldText(f); }).join(", ") : "") + " };", ctor.line || 2, ind + 1);
+      em.add("}", ctor.line || 2, ind);
+    } else if (lang === "java") {
+      var jparams = ctor.params.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ");
+      em.add("public static java.util.Map<String, Object> " + fname + "(" + jparams + ") {", ctor.line || 2, ind);
+      em.add("var m = new java.util.HashMap<String, Object>();", ctor.line || 2, ind + 1);
+      em.add("m.put(\"__cls\", " + JSON.stringify(file.id) + "); m.put(\"__v\", 1);", ctor.line || 2, ind + 1);
+      file.fields.forEach(function (f) { em.add("m.put(\"" + f.name + "\", " + fieldText(f) + ");", ctor.line || 2, ind + 1); });
+      em.add("return m;", ctor.line || 2, ind + 1);
+      em.add("}", ctor.line || 2, ind);
+    } else if (lang === "py") {
+      /* A required parameter after an optional one cannot keep a
+         plain signature in Python; then every parameter takes
+         the None sentinel and the required ones are checked in
+         the body. Mutable defaults are built in the body, never
+         shared through a default argument. */
+      var seenOptional = false, sentinelAll = false;
+      ctor.params.forEach(function (p) { if (!p.required) seenOptional = true; else if (seenOptional) sentinelAll = true; });
+      var pparams = ctor.params.map(function (p) {
+        return p.name + (!p.required || sentinelAll ? " = None" : "");
+      }).join(", ");
+      em.add("def " + fname + "(" + pparams + "):", ctor.line || 2, 0);
+      if (sentinelAll) ctor.params.forEach(function (p) {
+        if (p.required) em.add("if " + p.name + " is None: raise TypeError(" + JSON.stringify(fname + " needs a value for '" + p.name + "' (" + ctorSig(file, ctor) + ")") + ")", ctor.line || 2, 1);
+      });
+      var pyFieldText = function (f) {
+        if (!taken[f.name]) return fieldDefaultEmit(file, f, ctx, false);
+        var p = null;
+        ctor.params.forEach(function (x) { if (x.name === f.name) p = x; });
+        if (p && !p.required) return "(" + f.name + " if " + f.name + " is not None else " + fieldDefaultEmit(file, f, ctx, false) + ")";
+        return f.name;
+      };
+      em.add("return {\"__cls\": " + JSON.stringify(file.id) + ", \"__v\": 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return JSON.stringify(f.name) + ": " + pyFieldText(f); }).join(", ") : "") + "}", ctor.line || 2, 1);
+    } else {
+      var jsparams = ctor.params.map(function (p) { return p.name; }).join(", ");
+      em.add("function " + fname + "(" + jsparams + ") {", ctor.line || 2, 0);
+      var jsFieldText = function (f) {
+        if (!taken[f.name]) return fieldDefaultEmit(file, f, ctx, false);
+        var p = null;
+        ctor.params.forEach(function (x) { if (x.name === f.name) p = x; });
+        if (p && !p.required) return f.name + " === undefined ? " + fieldDefaultEmit(file, f, ctx, false) + " : " + f.name;
+        return f.name;
+      };
+      em.add("return { __cls: " + JSON.stringify(file.id) + ", __v: 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return f.name + ": " + jsFieldText(f); }).join(", ") : "") + " };", ctor.line || 2, 1);
+      em.add("}", ctor.line || 2, 0);
+    }
+  });
+  /* The constructor type itself. C# / Java get a nested class
+     with real constructors (one per offered signature whose
+     erased parameter types are unique — two signatures differing
+     only by field name, new Thing(int a) and new Thing(int b),
+     cannot both be real constructors in those targets, so those
+     constructions go through their factories above, which the
+     comment names). Python's __init__ and JavaScript's
+     constructor dispatch over the signatures by argument count,
+     names (Python kwargs), and value types, raising on no match
+     or ambiguity — the same refusal selectCtor makes. */
+  if (lang === "cs" || lang === "java") {
+    var erased = function (ctor) {
+      return ctor.params.map(function (p) {
+        var t = tType(p.type, lang);
+        return lang === "java" ? t.replace(/<.*>$/, "") : t;
+      }).join(", ");
+    };
+    var erasedCounts = {};
+    ctors.forEach(function (ctor) { var k = erased(ctor); erasedCounts[k] = (erasedCounts[k] || 0) + 1; });
+    em.add((lang === "cs" ? "public class " : "public static class ") + file.name + " {", 2, ind);
+    file.fields.forEach(function (f) {
+      em.add("public " + tType(f.type, lang) + " " + safeName(f.name, lang) + ";", 2, ind + 1);
+    });
+    var realCtors = 0;
+    ctors.forEach(function (ctor, ci3) {
+      if (erasedCounts[erased(ctor)] > 1) {
+        em.add("// " + ctorSig(file, ctor) + " has no real constructor here: another signature erases to the same parameter types, and " + (lang === "cs" ? "C#" : "Java") + " cannot tell them apart by field name. Use the " + factoryName(ci3) + " factory for this construction.", ctor.line || 2, ind + 1);
+        return;
+      }
+      realCtors++;
+      var params = ctor.params.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ");
+      em.add("public " + file.name + "(" + params + ") {", ctor.line || 2, ind + 1);
+      var taken2 = {};
+      ctor.params.forEach(function (p) { taken2[p.name] = true; });
+      file.fields.forEach(function (f) {
+        em.add("this." + safeName(f.name, lang) + " = " + (taken2[f.name] ? safeName(f.name, lang) : fieldDefaultEmit(file, f, ctx, true)) + ";", ctor.line || 2, ind + 2);
+      });
+      em.add("}", ctor.line || 2, ind + 1);
+    });
+    if (!realCtors)
+      em.add("private " + file.name + "() { } // no real constructor above (every signature erases to a duplicate) — this suppresses the implicit parameterless constructor the class does not offer; use the factories.", 2, ind + 1);
+    if (lang === "cs") {
+      em.add("public Dictionary<string, dynamic> ToMap() {", 2, ind + 1);
+      em.add("return new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(file.id) + ", [\"__v\"] = 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return "[\"" + f.name + "\"] = this." + safeName(f.name, lang); }).join(", ") : "") + " };", 2, ind + 2);
+      em.add("}", 2, ind + 1);
+    } else {
+      em.add("public java.util.Map<String, Object> toMap() {", 2, ind + 1);
+      em.add("var m = new java.util.HashMap<String, Object>();", 2, ind + 2);
+      em.add("m.put(\"__cls\", " + JSON.stringify(file.id) + "); m.put(\"__v\", 1);", 2, ind + 2);
+      file.fields.forEach(function (f) { em.add("m.put(\"" + f.name + "\", this." + safeName(f.name, lang) + ");", 2, ind + 2); });
+      em.add("return m;", 2, ind + 2);
+      em.add("}", 2, ind + 1);
+    }
     em.add("}", 2, ind);
   } else if (lang === "py") {
-    var pparams = file.fields.map(function (f) { var d = dflt(f); return f.name + (d !== null ? " = " + d : " = None"); }).join(", ");
-    em.add("def " + factory + "(" + pparams + "):", 2, 0);
-    em.add("return {\"__cls\": " + JSON.stringify(file.id) + ", \"__v\": 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return JSON.stringify(f.name) + ": " + f.name; }).join(", ") : "") + "}", 2, 1);
+    var pyClass = file.ns + "_" + file.name;
+    em.add("class " + pyClass + ":", 2, 0);
+    em.add("def __init__(self, *args, **kwargs):", 2, 1);
+    em.add("_matches = []", 2, 2);
+    ctors.forEach(function (ctor, ci4) {
+      var names = ctor.params.map(function (p) { return JSON.stringify(p.name); });
+      var parts = ["len(args) <= " + ctor.params.length,
+                   "set(kwargs) <= {" + names.join(", ") + (names.length ? "" : "") + "}"];
+      if (!names.length) parts[1] = "not kwargs";
+      if (names.length) parts.push("not (set(kwargs) & set((" + names.join(", ") + (names.length === 1 ? "," : "") + ")[:len(args)]))");
+      ctor.params.forEach(function (p, i) {
+        if (p.required) parts.push("(len(args) > " + i + " or " + JSON.stringify(p.name) + " in kwargs)");
+        parts.push("(len(args) <= " + i + " or " + pyCtorTypeCheck(p, "args[" + i + "]") + ")");
+        parts.push("(" + JSON.stringify(p.name) + " not in kwargs or " + pyCtorTypeCheck(p, "kwargs[" + JSON.stringify(p.name) + "]") + ")");
+      });
+      em.add("if " + parts.join(" and ") + ": _matches.append(" + ci4 + ")", ctor.line || 2, 2);
+    });
+    var sigsPy = ctors.map(function (c) { return ctorSig(file, c); }).join(" · ");
+    em.add("if len(_matches) != 1: raise TypeError((" + JSON.stringify("ambiguous construction of " + file.id + " — more than one constructor fits; name the arguments to pick one. Constructors: " + sigsPy) +
+           " if len(_matches) > 1 else " + JSON.stringify("no constructor of " + file.id + " fits these arguments. Constructors: " + sigsPy) + "))", 2, 2);
+    ctors.forEach(function (ctor, ci5) {
+      em.add((ci5 === 0 ? "if" : "elif") + " _matches[0] == " + ci5 + ":", ctor.line || 2, 2);
+      var taken3 = {};
+      ctor.params.forEach(function (p, i) { taken3[p.name] = i; });
+      file.fields.forEach(function (f) {
+        if (Object.prototype.hasOwnProperty.call(taken3, f.name)) {
+          var i2 = taken3[f.name];
+          var p2 = ctor.params[i2];
+          var val = p2.required
+            ? "(args[" + i2 + "] if len(args) > " + i2 + " else kwargs[" + JSON.stringify(f.name) + "])"
+            : "(args[" + i2 + "] if len(args) > " + i2 + " else kwargs.get(" + JSON.stringify(f.name) + ", " + fieldDefaultEmit(file, f, ctx, false) + "))";
+          em.add("self." + f.name + " = " + val, ctor.line || 2, 3);
+        } else {
+          em.add("self." + f.name + " = " + fieldDefaultEmit(file, f, ctx, false), ctor.line || 2, 3);
+        }
+      });
+      em.add("self.__dict__[\"__cls\"] = " + JSON.stringify(file.id) + "; self.__dict__[\"__v\"] = 1", ctor.line || 2, 3);
+    });
+    em.add("def to_dict(self):", 2, 1);
+    em.add("return {\"__cls\": " + JSON.stringify(file.id) + ", \"__v\": 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return JSON.stringify(f.name) + ": self." + f.name; }).join(", ") : "") + "}", 2, 2);
   } else {
-    var jsparams = file.fields.map(function (f) { return f.name; }).join(", ");
-    em.add("function " + factory + "(" + jsparams + ") {", 2, 0);
-    em.add("return { __cls: " + JSON.stringify(file.id) + ", __v: 1" + (file.fields.length ? ", " + file.fields.map(function (f) { var d = dflt(f); return f.name + ": " + f.name + " === undefined ? " + (d !== null ? d : "null") + " : " + f.name; }).join(", ") : "") + " };", 2, 1);
+    var jsClass = file.ns + "_" + file.name;
+    em.add("class " + jsClass + " {", 2, 0);
+    em.add("constructor(...args) {", 2, 1);
+    em.add("const _matches = [];", 2, 2);
+    ctors.forEach(function (ctor, ci6) {
+      var parts = ["args.length <= " + ctor.params.length];
+      ctor.params.forEach(function (p, i) {
+        if (p.required) parts.push("args.length > " + i);
+        parts.push("(args.length <= " + i + " || args[" + i + "] === undefined || " + jsCtorTypeCheck(p, "args[" + i + "]") + ")");
+      });
+      em.add("if (" + parts.join(" && ") + ") _matches.push(" + ci6 + ");", ctor.line || 2, 2);
+    });
+    var sigsJs = ctors.map(function (c) { return ctorSig(file, c); }).join(" · ");
+    em.add("if (_matches.length !== 1) throw new Error(_matches.length > 1 ? " +
+           JSON.stringify("ambiguous construction of " + file.id + " — more than one constructor fits; use a factory (" + ctors.map(function (c, i) { return factoryName(i); }).join(", ") + ") to pick one. Constructors: " + sigsJs) +
+           " : " + JSON.stringify("no constructor of " + file.id + " fits these arguments. Constructors: " + sigsJs) + ");", 2, 2);
+    ctors.forEach(function (ctor, ci7) {
+      em.add((ci7 === 0 ? "if" : "else if") + " (_matches[0] === " + ci7 + ") {", ctor.line || 2, 2);
+      var taken4 = {};
+      ctor.params.forEach(function (p, i) { taken4[p.name] = i; });
+      file.fields.forEach(function (f) {
+        if (Object.prototype.hasOwnProperty.call(taken4, f.name)) {
+          var i3 = taken4[f.name];
+          var p3 = ctor.params[i3];
+          em.add("this." + f.name + " = " + (p3.required ? "args[" + i3 + "];" : "args[" + i3 + "] === undefined ? " + fieldDefaultEmit(file, f, ctx, false) + " : args[" + i3 + "];"), ctor.line || 2, 3);
+        } else {
+          em.add("this." + f.name + " = " + fieldDefaultEmit(file, f, ctx, false) + ";", ctor.line || 2, 3);
+        }
+      });
+      em.add("}", ctor.line || 2, 2);
+    });
+    em.add("this.__cls = " + JSON.stringify(file.id) + "; this.__v = 1;", 2, 2);
+    em.add("}", 2, 1);
+    em.add("toMap() { return { __cls: " + JSON.stringify(file.id) + ", __v: 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return f.name + ": this." + f.name; }).join(", ") : "") + " }; }", 2, 1);
     em.add("}", 2, 0);
   }
   file.gets.forEach(function (g) {

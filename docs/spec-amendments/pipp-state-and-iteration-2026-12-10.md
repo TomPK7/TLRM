@@ -648,6 +648,32 @@ meaning of empty parentheses.
   names the field and the class, at check time. There are no
   silent `nul` fields and no half-built instances.
 
+**Built Dec 12, 2026** (build piece 3, Tom approved). As built:
+one shared constructor selection runs in the checker, the
+interpreter, and all four transpilers, so an unoffered or
+ambiguous construction and an uncoverable omitted field are
+check-time errors in every back end, naming the constructors
+that exist. A partial construction against the inferred pair
+keeps the missing-required-field error. A class-typed field
+omitted by a constructor fills from that class's parameterless
+constructor when it has a usable one (itself defaultable all
+the way down; a self-holding cycle is not usable). Generated
+code: inline `new` still emits the fields-only instance with
+omitted fields defaulted; a transpiled cls file emits one
+factory per offered constructor (the full constructor keeps the
+factory name it always had) plus the constructor type — a
+nested class with real constructors in C# / Java (signatures
+that erase to the same parameter types, e.g. `new Thing(int a)`
+and `new Thing(int b)`, go through their factories there, since
+those targets cannot tell them apart by field name), a class
+whose `__init__` dispatches over the signatures in Python, and
+a class whose constructor dispatches in JavaScript, each
+bridging to the fields-only instance (`ToMap` / `toMap` /
+`to_dict`). An inferred parameterless constructor whose fields
+cannot all default is not emitted, with a comment saying why; a
+declared signature in that state is a class error instead.
+`use mapp` constructors remain parked, as decided above.
+
 ## Decision 21 — loops in pipps: mirror the mapp loop types, loop variable threaded through
 
 Settled Dec 12, 2026. The loop construct is decided design, no

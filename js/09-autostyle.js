@@ -264,6 +264,12 @@ function applyAutostyleToSource(src, settings) {
     if (role === "parmheader") return i === 0 ? "syntax" : (i === 1 ? "mapp" : null);
     if (role === "portline") return ctx.portStyles[i];
     if (role === "useline") return i < 2 ? "syntax" : (i === 2 ? "mapp" : null);
+    /* Decision 20: a constructor signature line — new is syntax,
+       the class name takes the cls style, and the parameters style
+       as body text (type words syntax, field names variable, a
+       dotted class type ns/cls). Without this the class name,
+       sitting before "(", would take the mapp style. */
+    if (role === "ctorline") return i === 0 ? "syntax" : (i === 1 ? "cls" : bodyStyleFor(T, i));
     if (role === "getline") return i === 0 ? "syntax" : (i === 1 ? "variable" : bodyStyleFor(T, i));
     if (role === "imline") return i === 0 ? "syntax" : (i === 1 ? "variable" : bodyStyleFor(T, i));
     if (role === "savline") return i === 0 ? "syntax" : null;
@@ -331,6 +337,7 @@ function applyAutostyleToSource(src, settings) {
     else if (kind === "cls" && indent === 1 && first === "in") role = "portline";
     else if (kind === "cls" && indent === 1 && first === "use") role = "useline";
     else if (kind === "cls" && indent === 1 && first === "get") role = "getline";
+    else if (kind === "cls" && indent === 1 && first === "new") role = "ctorline";
     else if (mode === "ports" && indent === 1 && (first === "in" || first === "out")) role = "portline";
     else mode = "body";
     return styleLine(raw, T, role);

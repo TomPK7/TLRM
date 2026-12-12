@@ -159,7 +159,22 @@
        and executed externally during verification. */
     { key: "exec_nco", id: "demo.exec_nco", name: "exec_nco: word ?? items pop returns \u201chi\u201d without running the throwing pop", args: { word: "hi" }, single: "t",
       probe: "ns demo\nmapp exec_nco\n  in str word\n  out str t\n  lst str items = []\n  t = word ?? items pop\n  ret\n",
-      short: function (v) { return "t = " + JSON.stringify(v); } }
+      short: function (v) { return "t = " + JSON.stringify(v); } },
+    /* Decision 20, executed: the inferred pair — parameterless
+       Card() with defaults filling (name "", cost 0) beside the
+       full named construction — in the interpreter and in the
+       executed JavaScript alike. */
+    { key: "exec_ctor_inferred", id: "demo.exec_ctor_inferred", name: "exec_ctor_inferred: new cards.Card() defaults and full construction agree", args: { dummy: "x" },
+      probe: "ns demo\nmapp exec_ctor_inferred\n  in str dummy\n  out str blank, int zero, str named\n  a = new cards.Card()\n  blank = a.name\n  zero = a.cost\n  b = new cards.Card(name: \"Relic\", cost: 9)\n  named = b.name\n  ret\n",
+      short: function (v) { return "blank = " + JSON.stringify(v.blank) + ", zero = " + v.zero + ", named = " + JSON.stringify(v.named); } },
+    /* Decision 20, executed: declared signatures — the subset
+       constructor fills omitted fields from defaults (b "",
+       c 7), and the two-argument signature takes both. The cls
+       file rides along as an extra registry entry. */
+    { key: "exec_ctor_declared", id: "demo.exec_ctor_declared", name: "exec_ctor_declared: declared subset constructors default omitted fields", args: { x: 5 },
+      extra: ["ns demo\ncls ExecThing\n  in int a\n  in str b\n  in int c = 7\n  new ExecThing(int a)\n  new ExecThing(int a, str b)\n"],
+      probe: "ns demo\nmapp exec_ctor_declared\n  in int x\n  out int a, str b, int c, str b2\n  t1 = new demo.ExecThing(x)\n  a = t1.a\n  b = t1.b\n  c = t1.c\n  t2 = new demo.ExecThing(x, \"hi\")\n  b2 = t2.b\n  ret\n",
+      short: function (v) { return "a = " + v.a + ", b = " + JSON.stringify(v.b) + ", c = " + v.c + ", b2 = " + JSON.stringify(v.b2); } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",
@@ -174,6 +189,11 @@
     Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
     CASES.forEach(function (c) {
       if (c.probe) { try { reg2[c.id] = parseFile(c.probe); } catch (e) { /* reported per case below */ } }
+      /* Extra files a case needs in the registry beside its probe
+         mapp — a cls file for the constructor cases (Decision 20). */
+      (c.extra || []).forEach(function (src) {
+        try { var e2 = parseFile(src); reg2[e2.id] = e2; } catch (e) { /* reported per case below */ }
+      });
     });
     // Merged JavaScript bundle: every case file transpiled to JS and
     // assembled in one scope, so cross-file calls resolve.

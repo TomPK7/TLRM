@@ -1343,14 +1343,46 @@
         else throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
         if (!clsNameTok || clsNameTok.type !== "word") throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
         var clsFile = { kind: "cls", ns: segs.join("."), name: clsNameTok.value, access: clsAccess, className: null, nsImplicit: nsImplicit,
-                        fields: [], methods: [], gets: [], inPorts: [], outPorts: [], body: [], lineMap: {} };
+                        fields: [], methods: [], gets: [], ctors: [], inPorts: [], outPorts: [], body: [], lineMap: {} };
         clsFile.id = clsFile.ns + "." + clsFile.name;
         var ci = headerIdx + 1;
         while (ci < lines.length) {
           var cl = lines[ci], cw = cl.toks[0].type === "word" ? cl.toks[0].value : null;
-          if (cl.indent !== 1) throw CSError("A class file lists fields, use mapp lines, and get fields, indented one level", cl.lineNo);
+          if (cl.indent !== 1) throw CSError("A class file lists fields, use mapp lines, get fields, and new constructor signatures, indented one level", cl.lineNo);
           if (cw === "in") {
             clsFile.fields = clsFile.fields.concat(parsePorts(cl.toks.slice(1), cl.lineNo));
+            ci++;
+          } else if (cw === "new") {
+            /* Decision 20: a declared constructor signature, with
+               the new prefix mirroring the call site —
+               new myClass(), new myClass(int a), new myClass(int a,
+               str b) (alpha: new myClass q int a cm str b p).
+               Declaring any signature replaces both inferred
+               constructors (declare any, declare all you want —
+               the C# rule); the parameters are a subset of the
+               fields, type-first (Decision 10), and the fields a
+               signature omits take their defaults. The subset /
+               type check runs after the whole file is read, below,
+               so a signature may sit before the field lines. */
+            var ctorNameTok = cl.toks[1];
+            if (!ctorNameTok || ctorNameTok.type !== "word" || ctorNameTok.value !== clsFile.name)
+              throw CSError("A constructor signature reads: new " + clsFile.name + "(…) — the name after new is this class's own name ('" + clsFile.name + "'), exactly as typed (names are case-sensitive, Decision 8)", cl.lineNo,
+                { stage: "check", token: ctorNameTok ? ctorNameTok.value : null, col: ctorNameTok ? ctorNameTok.col : null,
+                  expected: "new " + clsFile.name + "(…)", found: ctorNameTok ? "'" + ctorNameTok.value + "'" : "the end of the line",
+                  hint: "Constructor signatures are declared in the class file with the new prefix: new " + clsFile.name + "(), new " + clsFile.name + "(int a). Complex construction is a factory mapp, not a constructor." });
+            var openTok = cl.toks[2], closeTok = cl.toks[cl.toks.length - 1];
+            var openOk = openTok && ((openTok.type === "sym" && openTok.value === "(") || (openTok.type === "word" && openTok.value === "q"));
+            var closeOk = closeTok && cl.toks.length > 3 && ((closeTok.type === "sym" && closeTok.value === ")") || (closeTok.type === "word" && closeTok.value === "p"));
+            if (!openOk || !closeOk)
+              throw CSError("A constructor signature reads: new " + clsFile.name + "(type name, …) — parameters in parentheses (alpha q … p), like new " + clsFile.name + "(int a, str b), or new " + clsFile.name + "() for parameterless", cl.lineNo);
+            var ctorParams = parsePorts(cl.toks.slice(3, cl.toks.length - 1), cl.lineNo);
+            ctorParams.forEach(function (p) {
+              if (p.def || p.opt)
+                throw CSError("Constructor signature parameters are plain type name pairs — '" + p.type + " " + p.name + "' here carries " + (p.opt ? "opt" : "a default") + ". Defaults live on the field line (in " + p.type + " " + p.name + " = …); a signature only picks which fields it takes", cl.lineNo,
+                  { stage: "check", token: p.name, expected: p.type + " " + p.name, found: p.type + " " + p.name + (p.opt ? " opt" : " with a default"),
+                    hint: "Write new " + clsFile.name + "(" + p.type + " " + p.name + ") and put any default on the field's in line." });
+            });
+            clsFile.ctors.push({ params: ctorParams.map(function (p) { return { name: p.name, type: p.type }; }), line: cl.lineNo });
             ci++;
           } else if (cw === "use") {
             if (!(cl.toks[1] && cl.toks[1].type === "word" && cl.toks[1].value === "mapp" && cl.toks[2] && cl.toks[2].type === "word"))
@@ -1370,6 +1402,37 @@
             throw CSError("Unrecognised class line: " + cl.raw, cl.lineNo);
           }
         }
+        /* Decision 20, the signature check that needs only this
+           file: every declared parameter is one of the fields,
+           with the field's own type, named once; and no two
+           signatures are the same parameter list. (Whether the
+           fields a signature omits can be defaulted needs the
+           registry — a class-typed field needs a parameterless
+           constructor of its own class — so that half is
+           validateDeclaredCtors, run by the checker, the
+           interpreter, and the transpiler.) */
+        var seenSigs = {};
+        clsFile.ctors.forEach(function (ctor) {
+          var seenParams = {};
+          ctor.params.forEach(function (p) {
+            var fld = null;
+            clsFile.fields.forEach(function (f) { if (f.name === p.name) fld = f; });
+            if (!fld)
+              throw CSError("Constructor new " + clsFile.name + "(…) takes '" + p.name + "', but " + clsFile.id + " has no field named '" + p.name + "' — signature parameters are a subset of the fields: " + (clsFile.fields.length ? clsFile.fields.map(function (f) { return f.type + " " + f.name; }).join(", ") : "(this class declares no fields)"), ctor.line,
+                { stage: "check", token: p.name, expected: "one of the fields of " + clsFile.id, found: "'" + p.name + "'",
+                  hint: "Add the field (in " + p.type + " " + p.name + ") or take it out of the signature. Complex construction is a factory mapp returning a " + clsFile.id + "." });
+            if (fld.type !== p.type)
+              throw CSError("Constructor parameter '" + p.name + "' is declared " + p.type + " here, but the field is " + fld.type + " " + fld.name + " — a signature parameter carries its field's own type: new " + clsFile.name + "(" + fld.type + " " + fld.name + ")", ctor.line,
+                { stage: "check", token: p.name, expected: fld.type + " " + fld.name, found: p.type + " " + p.name });
+            if (seenParams[p.name])
+              throw CSError("Constructor new " + clsFile.name + "(…) names field '" + p.name + "' twice — each field appears at most once in a signature", ctor.line, { stage: "check", token: p.name });
+            seenParams[p.name] = true;
+          });
+          var sigKey = ctor.params.map(function (p) { return p.type + " " + p.name; }).join(", ");
+          if (seenSigs[sigKey])
+            throw CSError(clsFile.id + " declares new " + clsFile.name + "(" + sigKey + ") twice — each constructor signature is declared once; overloads differ by which fields they take", ctor.line, { stage: "check" });
+          seenSigs[sigKey] = true;
+        });
         return clsFile;
       }
       if (!(st[0].type === "word" && (st[0].value === "mapp" || st[0].value === "pipp")) || !st[1])
@@ -1741,27 +1804,262 @@
       }
       return false;
     }
-    function makeInstance(cls, argVals, ctx, line) {
-      var inst = { __cls: cls.id, __v: 1 };
-      var positional = [], named = {}, i, a;
-      for (i = 0; i < argVals.length; i++) {
-        a = argVals[i];
-        if (a.name) {
-          if (!cls.fields.some(function (f) { return f.name === a.name; }))
-            throw CSError("new " + cls.id + ": the class has no field named '" + a.name + "' — its fields are: " + cls.fields.map(function (f) { return f.name; }).join(", "), line);
-          if (Object.prototype.hasOwnProperty.call(named, a.name)) throw CSError("new " + cls.id + ": field '" + a.name + "' was given twice", line);
-          named[a.name] = a.value;
-        } else positional.push(a.value);
-      }
-      var pi = 0;
+    /* ---------------- constructors (Decision 20) ----------------
+       `new` always means "call a constructor of this class with
+       these arguments"; what varies is which constructors the
+       class offers. With no declared signatures a class offers
+       two inferred constructors: the full parameterized one from
+       the in list (the named-field construction that already
+       existed — a field with an explicit default or opt may be
+       left out of it, every other field is required) and a
+       parameterless one whose fields fill in from their defaults.
+       Declaring any signature in the class file (new myClass(…),
+       parsed above) replaces both inferred ones — declare any,
+       declare all you want, the C# rule — and each declared
+       signature takes a subset of the fields, the rest defaulting.
+       Overloads match like mapp overloads (selectCtor below, the
+       twin of selectOverload): named arguments must be parameters
+       of the signature, positional values fill the open parameters
+       in order, required parameters must be covered, and each
+       value's type must fit. Ambiguity and calling a constructor
+       the class does not offer are check-time errors naming the
+       constructors that exist. The checker (checkDeclaredTypes),
+       the interpreter (makeInstance), and the transpiler (emitE's
+       new case + transpileClass) all run this one selection, so
+       the three refuse and accept the same constructions.
+       Complex construction stays a factory mapp; use mapp
+       constructors are parked (Decision 20). */
+    function ctorParam(cls, name) {
+      var fld = null;
+      cls.fields.forEach(function (f) { if (f.name === name) fld = f; });
+      return fld ? { name: fld.name, type: fld.type, field: fld, required: true } : null;
+    }
+    function effectiveCtors(cls) {
+      if (cls.ctors && cls.ctors.length)
+        return cls.ctors.map(function (c) {
+          return { params: c.params.map(function (p) { return ctorParam(cls, p.name) || { name: p.name, type: p.type, field: null, required: true }; }),
+                   declared: true, line: c.line };
+        });
+      var full = { params: cls.fields.map(function (f) {
+                     return { name: f.name, type: f.type, field: f, required: !f.def && !f.opt };
+                   }),
+                   declared: false, inferred: "full", line: null };
+      var parameterless = { params: [], declared: false, inferred: "parameterless", line: null };
+      /* A fieldless class's two inferred constructors are the
+         same signature — offer it once, not as an ambiguity. */
+      return cls.fields.length ? [parameterless, full] : [parameterless];
+    }
+    function ctorSig(cls, ctor) {
+      return "new " + cls.id + "(" + ctor.params.map(function (p) { return p.type + " " + p.name; }).join(", ") + ")";
+    }
+    function ctorSigsText(cls) {
+      return effectiveCtors(cls).map(function (c) { return ctorSig(cls, c); }).join(" and ");
+    }
+    /* Primitive defaults (Decision 20, settled Dec 12): numbers
+       0, str "", bln fal, lst the empty list, row the empty row —
+       so a field a constructor omits almost always fills in
+       cleanly. chr shares str's "", dct the empty row's shape,
+       and the any-family (any / obj / var / dyn) defaults to nul,
+       the one value every any holds. A class type has no
+       primitive default: it fills from its own parameterless
+       constructor when it has a usable one, and is otherwise the
+       check-time error below — no silent nul fields, no
+       half-built instances. Each call builds fresh [] / {} so
+       two instances never share a default list or row. */
+    function primitiveDefault(type) {
+      var base = String(type || "any").split(" ")[0];
+      if (["int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg", "num", "dbl", "flt", "dec"].indexOf(base) >= 0)
+        return { ok: true, value: 0 };
+      if (base === "str" || base === "chr") return { ok: true, value: "" };
+      if (base === "bln" || base === "bool") return { ok: true, value: false };
+      if (base === "lst") return { ok: true, value: [] };
+      if (base === "row" || base === "dct") return { ok: true, value: {} };
+      if (base === "any" || base === "obj" || base === "var" || base === "dyn") return { ok: true, value: null };
+      return { ok: false, value: null };
+    }
+    /* Can this field fill in when a constructor omits it? An
+       explicit default or opt always can; a primitive type takes
+       its primitive default; a class type needs a usable
+       parameterless constructor of its own class — offered, and
+       itself defaultable all the way down. `visiting` is the chain
+       of classes already being defaulted, so a class that holds
+       itself (directly or in a cycle) is not usable rather than
+       recursing forever. */
+    function fieldCoverable(cls, f, registry, visiting) {
+      if (f.def || f.opt) return true;
+      if (primitiveDefault(f.type).ok) return true;
+      var target = registry ? registry[f.type] : null;
+      if (!target || target.kind !== "cls") return false;
+      return hasUsableParameterless(target, registry, (visiting || []).concat([cls.id]));
+    }
+    function hasUsableParameterless(cls, registry, visiting) {
+      visiting = visiting || [];
+      if (visiting.indexOf(cls.id) >= 0) return false;
+      var ctors = effectiveCtors(cls), offered = false;
+      ctors.forEach(function (c) { if (!c.params.length) offered = true; });
+      if (!offered) return false;
+      return cls.fields.every(function (f) { return fieldCoverable(cls, f, registry, visiting); });
+    }
+    function uncoverableFieldText(cls, f, ctor) {
+      return (ctor && ctor.declared
+          ? cls.id + " declares " + ctorSig(cls, ctor) + " but omits field '" + f.name + "' (" + f.type + ")"
+          : "new " + cls.id + ": field '" + f.name + "' (" + f.type + ") is omitted by " + (ctor ? ctorSig(cls, ctor) : "this constructor")) +
+        " and has no default to fill in — " + f.type + " has no parameterless constructor" +
+        (String(f.type).indexOf(".") > 0 ? "" : " and no primitive default") +
+        ", so there is no value for '" + f.name + "' (no silent nul, no half-built instance). Give '" + f.name +
+        "' an explicit default in " + cls.id + " (in " + f.type + " " + f.name + " = …)" +
+        (String(f.type).indexOf(".") > 0 ? ", declare new " + String(f.type).split(".").pop() + "() in " + f.type + "," : "") +
+        " or pass '" + f.name + "' when constructing";
+    }
+    /* The omitted fields of one chosen constructor must all be
+       coverable — checked identically by checker, interpreter,
+       and transpiler, so an uncoverable construction is a
+       check-time error in every back end. */
+    function checkCtorOmitted(cls, ctor, registry, line) {
+      var taken = {};
+      ctor.params.forEach(function (p) { taken[p.name] = true; });
       cls.fields.forEach(function (f) {
-        if (Object.prototype.hasOwnProperty.call(named, f.name)) { inst[f.name] = named[f.name]; return; }
-        if (pi < positional.length) { inst[f.name] = positional[pi++]; return; }
-        if (f.def) { inst[f.name] = evalExpr(f.def, {}, ctx); return; }
-        if (f.opt) { inst[f.name] = null; return; }
-        throw CSError("new " + cls.id + " is missing the required field '" + f.name + "' (" + f.type + ") — the class declares it with no default, so construction needs a value for it", line);
+        if (!taken[f.name] && !fieldCoverable(cls, f, registry, []))
+          throw CSError(uncoverableFieldText(cls, f, ctor), line || ctor.line, { stage: "check", fileId: cls.id });
       });
-      if (pi < positional.length) throw CSError("new " + cls.id + " got too many values — the class has " + cls.fields.length + " fields", line);
+    }
+    /* A declared signature that omits an uncoverable field makes
+       the class itself invalid, whether or not anyone calls that
+       constructor yet — the registry half of the signature check
+       (the file-local half is in parseFile). Inferred constructors
+       are not validated this way: a class holding a
+       no-parameterless class is fine to construct in full; only
+       calling its inferred parameterless constructor errors. */
+    function validateDeclaredCtors(cls, registry) {
+      if (!cls.ctors || !cls.ctors.length) return;
+      effectiveCtors(cls).forEach(function (ctor) { checkCtorOmitted(cls, ctor, registry, ctor.line); });
+    }
+    /* One argument's fit against one parameter, scored the way
+       overloadScore scores a port: a concrete type fit is 2, an
+       any-ish parameter or an unknown (any) argument type is 0, a
+       mismatch is -1. The interpreter passes values (hasValue),
+       the checker and transpiler pass inferred types; the scoring
+       mirrors portTypeScore either way, so an int argument fits an
+       int and a num parameter equally in every back end and the
+       tie is the same ambiguity. nul fits only a parameter whose
+       field is opt or carries a default (or is any-family) —
+       passing nul for a required field is not a construction. */
+    function ctorArgScore(param, arg) {
+      var base = String(param.type || "any").split(" ")[0];
+      var anyish = base === "any" || base === "obj" || base === "var" || base === "dyn" || base === "non";
+      var isNul = arg.hasValue ? arg.value === null : arg.type === "nul";
+      if (isNul) return (anyish || (param.field && (param.field.opt || param.field.def))) ? 1 : -1;
+      if (anyish) return 0;
+      if (arg.hasValue) return portTypeScore(param.type, arg.value);
+      if (!arg.type || arg.type === "any") return 0;
+      return typesFit(param.type, arg.type) ? 2 : -1;
+    }
+    function ctorScore(ctor, argDescs) {
+      var covered = {}, score = 0, named = {}, posArgs = [];
+      argDescs.forEach(function (a) { if (a.name) named[a.name] = a; else posArgs.push(a); });
+      for (var n in named) {
+        if (!Object.prototype.hasOwnProperty.call(named, n)) continue;
+        var p = null;
+        ctor.params.forEach(function (x) { if (x.name === n) p = x; });
+        if (!p) return -1;
+        var s0 = ctorArgScore(p, named[n]);
+        if (s0 < 0) return -1;
+        covered[p.name] = true; score += s0;
+      }
+      var openParams = ctor.params.filter(function (x) { return !covered[x.name]; });
+      if (posArgs.length > openParams.length) return -1;
+      for (var i = 0; i < posArgs.length; i++) {
+        var s1 = ctorArgScore(openParams[i], posArgs[i]);
+        if (s1 < 0) return -1;
+        covered[openParams[i].name] = true; score += s1;
+      }
+      for (var j = 0; j < ctor.params.length; j++)
+        if (!covered[ctor.params[j].name] && ctor.params[j].required) return -1;
+      /* The inferred pair coexists by design: new Thing() is the
+         parameterless constructor even when every field of the
+         full constructor happens to carry a default and it would
+         fit too. */
+      if (ctor.inferred === "parameterless" && !argDescs.length) score += 1;
+      return score;
+    }
+    /* Pick the constructor a construction means, or throw the
+       check-time error: a field given twice, a name that is not a
+       field, ambiguity, or a constructor the class does not offer
+       (naming the ones it does). Returns { ctor, bound } with
+       bound mapping field name to the argument descriptor that
+       fills it. */
+    function selectCtor(cls, argDescs, line) {
+      var seenNamed = {};
+      argDescs.forEach(function (a) {
+        if (!a.name) return;
+        if (!cls.fields.some(function (f) { return f.name === a.name; }))
+          throw CSError("new " + cls.id + ": the class has no field named '" + a.name + "' — its fields are: " + cls.fields.map(function (f) { return f.name; }).join(", "), line, { stage: "check" });
+        if (seenNamed[a.name]) throw CSError("new " + cls.id + ": field '" + a.name + "' was given twice", line, { stage: "check" });
+        seenNamed[a.name] = true;
+      });
+      var ctors = effectiveCtors(cls), best = null, bestScore = -1, tied = false;
+      ctors.forEach(function (ctor) {
+        var s = ctorScore(ctor, argDescs);
+        if (s < 0) return;
+        if (s > bestScore) { best = ctor; bestScore = s; tied = false; }
+        else if (s === bestScore) tied = true;
+      });
+      if (tied)
+        throw CSError("This construction of " + cls.id + " is ambiguous — more than one constructor fits equally well: " + ctorSigsText(cls) + ". Name the arguments to pick one.", line,
+          { stage: "check", hint: "Named arguments pick a constructor by its fields: " + ctors.map(function (c) { return ctorSig(cls, c); }).join(", ") + "." });
+      if (!best) {
+        var msg = "new " + cls.id + " with these arguments does not match any constructor " + cls.id + " offers — it has constructors: " + ctorSigsText(cls) + ".";
+        if (!cls.ctors || !cls.ctors.length) {
+          /* The pre-Decision-20 partial construction keeps its
+             wording: the full constructor is missing a required
+             field, and the parameterless one takes no arguments. */
+          var given = {}, posGiven = 0;
+          argDescs.forEach(function (a) { if (a.name) given[a.name] = true; else posGiven++; });
+          var openFields = cls.fields.filter(function (f) { return !given[f.name]; }).slice(posGiven);
+          var missing = null;
+          openFields.forEach(function (f) { if (!missing && !f.def && !f.opt) missing = f; });
+          if (missing && argDescs.length)
+            msg = "new " + cls.id + " is missing the required field '" + missing.name + "' (" + missing.type + ") — the class declares it with no default, so the full constructor needs a value for it, and the parameterless constructor takes no arguments. " + cls.id + " offers: " + ctorSigsText(cls) + ".";
+          else if (argDescs.length > cls.fields.length)
+            msg = "new " + cls.id + " got too many values — the class has " + cls.fields.length + " fields. " + cls.id + " offers: " + ctorSigsText(cls) + ".";
+        } else if (!argDescs.length) {
+          msg = cls.id + " has no parameterless constructor — it declares its constructors, so neither inferred constructor exists (declare any, declare all you want). It offers: " + ctorSigsText(cls) + ". Add new " + cls.name + "() to the " + cls.id + " class file if parameterless construction should work.";
+        }
+        throw CSError(msg, line, { stage: "check",
+          hint: (cls.ctors && cls.ctors.length)
+            ? "Declared signatures replace both inferred constructors. Complex construction is a factory mapp returning a " + cls.id + "."
+            : "Construct in full (" + ctorSig(cls, ctors[ctors.length - 1]) + ") or parameterless (new " + cls.id + "()), where defaults fill every field." });
+      }
+      var bound = {}, posArgs2 = [];
+      argDescs.forEach(function (a) { if (a.name) bound[a.name] = a; else posArgs2.push(a); });
+      var open2 = best.params.filter(function (p) { return !bound[p.name]; });
+      posArgs2.forEach(function (a, i) { bound[open2[i].name] = a; });
+      return { ctor: best, bound: bound };
+    }
+    /* The value an omitted field takes: its explicit default, nul
+       for opt, its primitive default, or a fresh parameterless
+       instance of its class. checkCtorOmitted has already refused
+       the uncoverable case before this runs; the throw here is
+       the same error kept as a guard. */
+    function fieldDefaultValue(cls, f, ctx, line) {
+      if (f.def) return evalExpr(f.def, {}, ctx);
+      if (f.opt) return null;
+      var prim = primitiveDefault(f.type);
+      if (prim.ok) return prim.value;
+      var target = classDef(ctx, f.type);
+      if (target && hasUsableParameterless(target, ctx.registry, [cls.id]))
+        return makeInstance(target, [], ctx, line);
+      throw CSError(uncoverableFieldText(cls, f, null), line, { stage: "check", fileId: cls.id });
+    }
+    function makeInstance(cls, argVals, ctx, line) {
+      validateDeclaredCtors(cls, ctx.registry);
+      var argDescs = argVals.map(function (a) { return { name: a.name, value: a.value, hasValue: true }; });
+      var picked = selectCtor(cls, argDescs, line);
+      checkCtorOmitted(cls, picked.ctor, ctx.registry, line);
+      var inst = { __cls: cls.id, __v: 1 };
+      cls.fields.forEach(function (f) {
+        inst[f.name] = picked.bound[f.name] ? picked.bound[f.name].value : fieldDefaultValue(cls, f, ctx, line);
+      });
       return inst;
     }
     function evalGet(cls, get, inst, ctx, line) {
@@ -2558,10 +2856,38 @@
           { stage: "check", token: name, fileId: entry.id, expected: declared + " for '" + name + "'", found: actual,
             hint: "Change the value to a " + declared + ", cast it (`value as " + checkTypeBase(declared) + "`), or change the declared type of '" + name + "'." });
       }
+      /* Decision 20: every construction in the body is checked
+         against the constructors its class offers — the same
+         selectCtor the interpreter runs, fed with inferred
+         argument types instead of values. Calling a constructor
+         the class does not offer, an ambiguous construction, and
+         an omitted field no default can cover are check-time
+         errors here, before the body runs and before any code is
+         emitted (the transpiler runs this same check). A class
+         that is not in the registry is left to the interpreter /
+         transpiler error that already names it. */
+      function scanExpr(e) {
+        if (!e || typeof e !== "object") return;
+        if (Array.isArray(e)) { e.forEach(scanExpr); return; }
+        if (e.t === "new") {
+          e.args.forEach(function (a) { scanExpr(a.value); });
+          var cls = registry[e.classId];
+          if (cls && cls.kind === "cls") {
+            validateDeclaredCtors(cls, registry);
+            var picked = selectCtor(cls, e.args.map(function (a) {
+              return { name: a.name, type: inferCheckType(a.value, T, entry, registry) };
+            }), e.line);
+            checkCtorOmitted(cls, picked.ctor, registry, e.line);
+          }
+          return;
+        }
+        Object.keys(e).forEach(function (k) { if (k !== "line") scanExpr(e[k]); });
+      }
       function walk(stmts) {
         (stmts || []).forEach(function (st) {
           if (!st) return;
           if (st.t === "assign") {
+            scanExpr(st.expr);
             var rt = inferCheckType(st.expr, T, entry, registry);
             var decl = st.declType || T.declared[st.name] || null;
             if (decl && !st.op && !typesFit(decl, rt)) fail(st, st.name, decl, rt);
@@ -2575,12 +2901,15 @@
             }
             return;
           }
-          if (st.t === "feh") { var lt = inferCheckType(st.list, T, entry, registry); T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any"; walk(st.block); return; }
-          if (st.t === "for") { if (st.init) walk([st.init]); walk(st.block); if (st.step) walk([st.step]); return; }
-          if (st.t === "if") { st.arms.forEach(function (a) { walk(a.block); }); walk(st.elseBlock); return; }
-          if (st.t === "whl") { walk(st.block); return; }
+          if (st.t === "feh") { scanExpr(st.list); var lt = inferCheckType(st.list, T, entry, registry); T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any"; walk(st.block); return; }
+          if (st.t === "for") { if (st.init) walk([st.init]); scanExpr(st.cond); walk(st.block); if (st.step) walk([st.step]); return; }
+          if (st.t === "if") { st.arms.forEach(function (a) { scanExpr(a.cond); walk(a.block); }); walk(st.elseBlock); return; }
+          if (st.t === "whl") { scanExpr(st.cond); walk(st.block); return; }
           if (st.t === "try") { walk(st.block); walk(st.catchBlock); walk(st.finBlock); return; }
-          if (st.t === "swi") { st.cases.forEach(function (c) { walk(c.block); }); walk(st.defBlock); return; }
+          if (st.t === "swi") { scanExpr(st.expr); st.cases.forEach(function (c) { scanExpr(c.value); walk(c.block); }); walk(st.defBlock); return; }
+          /* expr / thr / listop / dynassign / ret: scan whatever
+             expression the statement carries. */
+          ["expr", "idx", "values"].forEach(function (k) { if (st[k]) scanExpr(st[k]); });
         });
       }
       walk(entry.body);
