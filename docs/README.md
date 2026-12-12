@@ -53,10 +53,13 @@ Decisions 8–11 record is written, it belongs in `spec-amendments/`
 next to this one.
 
 `spec-amendments/pipp-state-and-iteration-2026-12-10.md` records
-Decisions 12–19 (Dec 10, 2026, design only, nothing built): mapps
-stay pure with state threaded as a value, no `state` keyword, the
-`prev.` source prefix for the previous run's artifact of the same
-pipp instance, instance rules (each call a fresh instance by
-default), sharing by passing state in as a port, the proposed pipp
-loop variable, the rejected forward-reference idea, and the
-up-front `ask.` rule with pause-on-exception.
+Decisions 12–22 (Dec 10–12, 2026, design only, nothing built):
+mapps stay pure with state threaded as a value, no `state`
+keyword, the `prev.` source prefix (run-start snapshot of artifact
+history) for the previous run's artifact of the same pipp
+instance, instance rules (workbench + call path, each call a fresh
+instance by default), sharing by passing state in as a port, the
+rejected forward-reference idea, pause-on-exception (18a) vs the
+pausing ask connector (18b), Fresh run / Clear history, the
+constructor model, loops in pipps, and paired brackets defining a
+block (block calls and bracket blocks, queued for the next build).
