@@ -375,6 +375,16 @@ function applyAutostyleToSource(src, settings) {
      comments are copied through untouched, like the case pass.
    - `?.`, `..`, `is`, `wth`, `where`, `prp` / `pop` / `pul`,
      and all keywords: no counterpart in the other form.
+   - Bracket blocks (Decision 22) convert their spelling here
+     (d … b ↔ { … }, like every other bracket pair), but
+     converting between indentation and bracket blocks is NOT
+     done: that is a structural rewrite (inserting / removing
+     block brackets and reindenting, across els / cth / fin /
+     cas / def continuations, swi, and get bodies, preserving
+     comments and blank lines), not a token swap, and it needs
+     its own Syntax form setting. Recorded as a follow-up when
+     bracket blocks landed; the parser accepts both forms and
+     mixed forms either way.
    Spacing is preserved, with two exceptions: a converted word
    never merges with a neighbouring word character (`txt[0]`
    becomes `txt u 0 n`, never `txtu 0 n` — a space is added

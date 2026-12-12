@@ -1955,6 +1955,177 @@
         } else fails.push("Docs/Library tab buttons missing");
         return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "5 tabs with icons, labels, and aria-labels; gear on Settings; Docs ↔ Library switching works" };
       }
+    },
+    {
+      name: "Decision 22: block calls — multi-line call, list, and row, arguments and items one per line, same AST as the single-line form",
+      expected: "a call, a list, and a row each spread over lines (with a blank line and a comment inside the list, and brackets inside a string literal) give count 3, nums [3, 4, 3], total 6, label \"({[\"; the parsed body is identical to the single-line spelling once line numbers are stripped; the probe transpiles to C#, Python, Java, and JavaScript; a choice line inside the argument list still errors (Decision 18b restriction unchanged)",
+      run: function (reg) {
+        var fails = [];
+        var multi = "ns demo\nmapp d22_calls\n  in str txt\n  out int count, lst int nums, int total, str label\n" +
+          "  got = demo.count_words(\n    txt: txt\n  )\n  count = got.count\n" +
+          "  nums = [\n    count,\n\n    # one more\n    count + 1,\n    3\n  ]\n" +
+          "  row1 = new d\n    a as nums[0]\n    b2 as nums[2]\n  b\n  total = row1.a + row1.b2\n" +
+          "  label = \"({[\"\n  ret\n";
+        var single = "ns demo\nmapp d22_calls\n  in str txt\n  out int count, lst int nums, int total, str label\n" +
+          "  got = demo.count_words(txt: txt)\n  count = got.count\n  nums = [count, count + 1, 3]\n" +
+          "  row1 = new d a as nums[0] b2 as nums[2] b\n  total = row1.a + row1.b2\n  label = \"({[\"\n  ret\n";
+        try {
+          var b = runProbe(reg, multi, { txt: "one two three" }).bundle;
+          if (b.count !== 3 || !eq(b.nums, [3, 4, 3]) || b.total !== 6 || b.label !== "({[")
+            fails.push("bundle: " + JSON.stringify(b));
+        } catch (e) { fails.push("multi-line probe threw: " + e.message); }
+        function stripLines(v) {
+          if (Array.isArray(v)) return v.map(stripLines);
+          if (v && typeof v === "object") {
+            var o = {};
+            Object.keys(v).forEach(function (k) { if (k !== "line") o[k] = stripLines(v[k]); });
+            return o;
+          }
+          return v;
+        }
+        try {
+          var a1 = stripLines(parseFile(multi).body), a2 = stripLines(parseFile(single).body);
+          if (!eq(a1, a2)) fails.push("AST differs from the single-line form");
+        } catch (e) { fails.push("AST compare threw: " + e.message); }
+        try {
+          var entry = parseFile(multi);
+          ["cs", "py", "java", "js"].forEach(function (lang) {
+            var code = transpileFile(entry, lang, reg).code;
+            if (!code || !code.trim().length) fails.push(lang + " output empty");
+          });
+        } catch (e) { fails.push("transpile threw: " + e.message); }
+        var choiceErr = probeError(reg, "ns demo\nmapp d22_choice\n  in str txt\n  out int r\n  got = demo.count_words(\n    txt: txt,\n    choice \"a\"\n  )\n  r = got.count\n  ret\n", { txt: "one" });
+        if (!choiceErr) fails.push("a choice line inside a call did not error");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "count 3 · nums [3, 4, 3] · total 6 · label \"({[\" untouched · AST identical to single-line · all four targets emit · choice inside a call still errors" };
+      }
+    },
+    {
+      name: "Decision 22: alpha block calls — q/p call, u/n list, and d/b row across lines; single-letter ports n / d / b still work",
+      expected: "the alpha spelling of the block-call probe gives count 3, nums [3, 4, 3], total 6; a probe with ports named n and d and an out named b, a row field named n read back as row1.n, gives b = 7",
+      run: function (reg) {
+        var fails = [];
+        var alpha = "ns demo\nmapp d22_alpha_calls\n  in str txt\n  out int count, lst int nums, int total\n" +
+          "  got as demo dt count_words q\n    txt to txt\n  p\n  count as got dt count\n" +
+          "  nums as u\n    count cm\n    count ad 1 cm\n    3\n  n\n" +
+          "  row1 as new d\n    a as nums at 0\n    b2 as nums at 2\n  b\n  total as row1 dt a ad row1 dt b2\n  ret\n";
+        try {
+          var b = runProbe(reg, alpha, { txt: "one two three" }).bundle;
+          if (b.count !== 3 || !eq(b.nums, [3, 4, 3]) || b.total !== 6) fails.push("alpha bundle: " + JSON.stringify(b));
+        } catch (e) { fails.push("alpha probe threw: " + e.message); }
+        try {
+          var nb = runProbe(reg, "ns demo\nmapp d22_names\n  in int n, int d\n  out int b\n  row1 = new d n as n cost as d b\n  b = row1.n + row1.cost\n  ret\n", { n: 3, d: 4 }).bundle;
+          if (nb.b !== 7) fails.push("n/d/b bundle: " + JSON.stringify(nb));
+        } catch (e) { fails.push("n/d/b probe threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "alpha q/p · u/n · d/b across lines: count 3, nums [3, 4, 3], total 6 · ports n / d, out b, field row1.n: b = 7" };
+      }
+    },
+    {
+      name: "Decision 22: bracket blocks for if / els, whl, feh, for, try / cth / fin, and swi / cas / def",
+      expected: "one probe using a bracket block for every construct gives r = 11130 for x = 1 (feh +6, for +20, whl to 30, cas 1 +100, cth +1000, fin +10000) and r = 11230 for x = 9 (def +200 instead); an if / els if / els chain in brackets picks the middle arm for x = 3",
+      run: function (reg) {
+        var fails = [];
+        var src = "ns demo\nmapp d22_blocks\n  in int x\n  out int r\n  r = 0\n" +
+          "  feh i in [1, 2, 3] {\n    r = r + i\n  }\n" +
+          "  for j as 0, j lt 2, j inc {\n    r = r + 10\n  }\n" +
+          "  whl r lt 30 {\n    r = r + 1\n  }\n" +
+          "  swi x {\n    cas 1 {\n      r = r + 100\n    }\n    def {\n      r = r + 200\n    }\n  }\n" +
+          "  try {\n    thr \"boom\"\n  } cth err {\n    r = r + 1000\n  } fin {\n    r = r + 10000\n  }\n  ret\n";
+        try {
+          var b1 = runProbe(reg, src, { x: 1 }).bundle;
+          if (b1.r !== 11130) fails.push("x=1: r=" + b1.r + ", want 11130");
+          var b9 = runProbe(reg, src, { x: 9 }).bundle;
+          if (b9.r !== 11230) fails.push("x=9: r=" + b9.r + ", want 11230");
+        } catch (e) { fails.push("bracket-block probe threw: " + e.message); }
+        try {
+          var chain = runProbe(reg, "ns demo\nmapp d22_chain\n  in int x\n  out int r\n  if x gt 5 {\n    r = 1\n  } els if x gt 0 {\n    r = 2\n  } els {\n    r = 3\n  }\n  ret\n", { x: 3 }).bundle;
+          if (chain.r !== 2) fails.push("els if chain: r=" + chain.r + ", want 2");
+        } catch (e) { fails.push("els if probe threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "feh / for / whl / swi+cas+def / try+cth+fin bracket blocks: r = 11130 (x=1), 11230 (x=9) · if / els if / els brackets pick arm 2" };
+      }
+    },
+    {
+      name: "Decision 22: alpha bracket blocks d … b for every construct, and bracket get bodies in a class file",
+      expected: "the alpha spelling of the every-construct probe gives r = 11130 for x = 1; a class with get expensive { ret … } and get cheap d ret … b reads expensive = true and cheap = false at cost 150",
+      run: function (reg) {
+        var fails = [];
+        var src = "ns demo\nmapp d22_alpha_blocks\n  in int x\n  out int r\n  r as 0\n" +
+          "  feh i in u 1 cm 2 cm 3 n d\n    r as r ad i\n  b\n" +
+          "  for j as 0 cm j lt 2 cm j inc d\n    r as r ad 10\n  b\n" +
+          "  whl r lt 30 d\n    r as r ad 1\n  b\n" +
+          "  swi x d\n    cas 1 d\n      r as r ad 100\n    b\n    def d\n      r as r ad 200\n    b\n  b\n" +
+          "  try d\n    thr qu boom qu\n  b cth err d\n    r as r ad 1000\n  b fin d\n    r as r ad 10000\n  b\n  ret\n";
+        try {
+          var b = runProbe(reg, src, { x: 1 }).bundle;
+          if (b.r !== 11130) fails.push("alpha blocks: r=" + b.r + ", want 11130");
+        } catch (e) { fails.push("alpha blocks threw: " + e.message); }
+        var reg2 = {};
+        Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        try {
+          var cls = parseFile("ns demo\ncls D22Thing\n  in int cost\n  get expensive {\n    ret cost gte 100\n  }\n  get cheap d\n    ret cost lt 10\n  b\n");
+          reg2[cls.id] = cls;
+          var gb = runProbe(reg2, "ns demo\nmapp d22_get\n  in int c\n  out bln e, bln ch\n  thing = new demo.D22Thing(cost: c)\n  e = thing.expensive\n  ch = thing.cheap\n  ret\n", { c: 150 }).bundle;
+          if (gb.e !== true || gb.ch !== false) fails.push("get bundle: " + JSON.stringify(gb));
+        } catch (e) { fails.push("get probe threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "alpha d…b feh / for / whl / swi+cas+def / try+cth+fin: r = 11130 · get { } and get d…b: expensive true, cheap false at cost 150" };
+      }
+    },
+    {
+      name: "Decision 22: nested bracket blocks, mixed indentation and brackets, empty blocks, opener on its own line, no indentation inside brackets",
+      expected: "nested if/whl/if brackets give r = 12 for x = 3; a bracket block holding an indented if/els and an indented if holding bracket arms both give r = 2 for x = 3; empty { } / d b arms leave r = 5; an opener alone on the line after its header and statements with no indentation inside brackets both pick the els arm r = 2 for x = 0",
+      run: function (reg) {
+        var fails = [];
+        function check(label, src, args, want) {
+          try {
+            var b = runProbe(reg, src, args).bundle;
+            if (b.r !== want) fails.push(label + ": r=" + b.r + ", want " + want);
+          } catch (e) { fails.push(label + " threw: " + e.message); }
+        }
+        var H = "ns demo\nmapp d22_mix\n  in int x\n  out int r\n";
+        check("nested", H + "  r = 0\n  if x gt 0 {\n    whl r lt x {\n      if r eq 2 {\n        r = r + 10\n      } els {\n        r = r + 1\n      }\n    }\n  }\n  ret\n", { x: 3 }, 12);
+        check("bracket outer, indented inner", H + "  if x gt 0 {\n    if x gt 5\n      r = 1\n    els\n      r = 2\n  }\n  ret\n", { x: 3 }, 2);
+        check("indented outer, bracket inner", H + "  if x gt 0\n    if x gt 5 {\n      r = 1\n    } els {\n      r = 2\n    }\n  els\n    r = 3\n  ret\n", { x: 3 }, 2);
+        check("empty blocks", H + "  r = 5\n  if x gt 0 {} els {}\n  if x gt 0 d b els d b\n  ret\n", { x: 1 }, 5);
+        check("opener on its own line", H + "  if x gt 0\n  {\n    r = 1\n  }\n  els\n  d\n    r as 2\n  b\n  ret\n", { x: 0 }, 2);
+        check("no indentation inside", H + "  if x gt 0 {\nr = 1\n} els {\nr = 2\n}\n  ret\n", { x: 0 }, 2);
+        check("swi indented, cas bracket", H + "  swi x\n    cas 1 {\n      r = 10\n    }\n    def\n      r = 30\n  ret\n", { x: 9 }, 30);
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "nested brackets r = 12 · mixed both ways r = 2 · empty { } and d b leave r = 5 · opener on its own line and unindented bracket body pick r = 2 · indented swi with bracket cas picks def r = 30" };
+      }
+    },
+    {
+      name: "Decision 22: an unbalanced bracket errors naming the line where it opened; autostyle syntax form converts bracket blocks alpha ↔ symbol",
+      expected: "a missing ) errors at the call's opening line (stage parse, token '('), a missing } at the if line, a missing alpha n at the u line, a mismatched ] names the '(' line, and a stray } errors at its own line; syntax form symbol turns if x d … b els d … b into { … } els { … } and alpha converts it back byte-for-byte, and the converted source parses and runs",
+      run: function (reg) {
+        var fails = [];
+        var H = "ns demo\nmapp d22_err\n  in int x\n  out int r\n";
+        function errOf(src) { try { parseFile(src); return null; } catch (e) { return e; } }
+        var cases = [
+          ["missing )", H + "  got = demo.count_words(\n    txt: \"one\"\n  r = got.count\n  ret\n", 5, "("],
+          ["missing }", H + "  if x gt 0 {\n    r = 1\n  ret\n", 5, "{"],
+          ["missing alpha n", H + "  nums as u\n    1 cm\n    2\n  r as nums dt len\n  ret\n", 5, "u"],
+          ["mismatched ]", H + "  r = demo.count_words(txt: \"one\"]\n  ret\n", 5, "("],
+          ["stray }", H + "  r = 1\n  }\n  ret\n", 6, "}"]
+        ];
+        cases.forEach(function (c) {
+          var e = errOf(c[1]);
+          if (!e) { fails.push(c[0] + ": no error"); return; }
+          if (e.csLine !== c[2]) fails.push(c[0] + ": csLine " + e.csLine + ", want " + c[2] + " (" + e.message + ")");
+          if (e.stage !== "parse") fails.push(c[0] + ": stage " + e.stage + ", want parse");
+          if (e.csToken !== c[3]) fails.push(c[0] + ": token " + JSON.stringify(e.csToken) + ", want " + JSON.stringify(c[3]));
+          if (c[0] !== "stray }" && e.message.indexOf("opened on line " + c[2]) < 0)
+            fails.push(c[0] + ": message does not name the opening line: " + e.message);
+        });
+        var alphaSrc = "ns demo\nmapp d22_form\n  in int x\n  out int r\n  if x gt 0 d\n    r as 1\n  b els d\n    r as 2\n  b\n  ret\n";
+        var sym = applyAutostyleToSource(alphaSrc, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "symbol" });
+        var wantSym = "ns demo\nmapp d22_form\n  in int x\n  out int r\n  if x > 0 {\n    r as 1\n  } els {\n    r as 2\n  }\n  ret\n";
+        if (sym !== wantSym) fails.push("alpha → symbol: " + JSON.stringify(sym));
+        var back = applyAutostyleToSource(sym, { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "alpha" });
+        if (back !== alphaSrc) fails.push("symbol → alpha round trip: " + JSON.stringify(back));
+        try {
+          var b = runProbe(reg, sym, { x: 0 }).bundle;
+          if (b.r !== 2) fails.push("converted source runs r=" + b.r + ", want 2");
+        } catch (e) { fails.push("converted source threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "missing ) / } / n and mismatched ] error at the opening line, stage parse, naming the opener · stray } errors at its line · autostyle d…b ↔ { } round-trips byte-for-byte and the converted source runs r = 2" };
+      }
     }
   ];
 

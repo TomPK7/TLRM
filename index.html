@@ -232,12 +232,13 @@
           <div class="qr-row"><span class="term">step.field</span><span class="desc">Read an out port off a previous step's result bundle, e.g. checked.valid.</span></div>
           </div>
           <h3 class="qr-cat">Control flow</h3><div class="qr-grid">
-          <div class="qr-row"><span class="term">if cond … els …</span><span class="desc">Branch. els if chains further conditions; blocks indent one level.</span></div>
+          <div class="qr-row"><span class="term">if cond … els …</span><span class="desc">Branch. els if chains further conditions; a block indents one level or uses { } / d … b.</span></div>
           <div class="qr-row"><span class="term">feh r in rows</span><span class="desc">Loop over a list — "for each" row in rows.</span></div>
           <div class="qr-row"><span class="term">for i as 0, i lt n, i inc</span><span class="desc">Counted loop: init, condition, step, comma-separated.</span></div>
           <div class="qr-row"><span class="term">whl cond</span><span class="desc">Loop while the condition holds.</span></div>
           <div class="qr-row"><span class="term">try … cth err … fin …</span><span class="desc">Try a block; cth catches an error into a name, fin always runs.</span></div>
           <div class="qr-row"><span class="term">swi x · cas v · def</span><span class="desc">Switch on a value: cas blocks per value, def as the fallback.</span></div>
+          <div class="qr-row"><span class="term">{ … } · d … b</span><span class="desc">Bracket block (Decision 22): any block — if, feh, whl, for, try, swi, a get body — can be wrapped in { } (alpha d … b) instead of indenting; statements stay one per line inside, and the two forms mix. Inside ( ) / [ ] / { } (alpha q/p, u/n, d/b) newlines are whitespace, so call arguments, list items, and row fields can each sit on their own line.</span></div>
           <div class="qr-row"><span class="term">ret</span><span class="desc">Bare ret (Decision 11): returns all the declared out ports, in declared order, with their values so far — an out never assigned is nul. Writing ret with values is a check error in a mapp or pipp; the one exception is a class get field, whose ret carries its computed value (ret cost gte 100). brk leaves a loop, ctn skips to the next pass, thr raises an error.</span></div>
           </div>
           <h3 class="qr-cat">Operators — symbol &amp; letters</h3><div class="qr-grid">

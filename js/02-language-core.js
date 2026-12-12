@@ -198,28 +198,326 @@
       return toks;
     }
 
+    /* ---------------- Decision 22: paired brackets ----------------
+       One rule, two forms: paired brackets define a block/scope.
+       Expression brackets — ( ) / [ ] / { } and the alpha
+       q/p, u/n, d/b — join lines: inside them a newline is
+       whitespace, so a call's arguments, a list's items, or a
+       row's fields can each sit on their own line (block calls).
+       Bracket blocks — { … } / d … b after a block header
+       (if / els, feh, whl, for, try / cth / fin, swi / cas /
+       def, a class get) — define the block by its brackets
+       instead of by indentation; indentation still works, and
+       the two mix (a bracket block holding an indented block,
+       an indented block holding a bracket block). Inside a
+       bracket block statements are still one per line and
+       nesting is nested brackets.
+       The work is contained here and in the block parser below:
+       splitLines hands the existing statement parser logical
+       lines — an expression statement merged across its physical
+       lines (first line's number and indent), a block header
+       segment ending in its opener, the statements inside, and
+       a lone closer segment — so the AST is identical to the
+       single-line / indented form and the checker, interpreter,
+       and transpilers need no changes. Brackets inside string
+       literals never count: the tokeniser already made them one
+       str token. An unbalanced bracket errors here, naming the
+       line where it opened, instead of swallowing lines.
+       { } / d…b is told apart by position: after new (or
+       new row) it is a row literal, an expression; after a
+       block header it is a bracket block. The alpha bracket
+       words are syntax (Decision 8: a name colliding with a
+       syntax word is reserved), but the positions where the
+       parser has always read them as names keep working —
+       declarations (in int n, out int d, a typed local, a loop
+       or catch variable, a get / mapp / cls name), a member
+       (r.n), a named argument or row field (n: 1, n as 1), an
+       assignment target (n as 1) — so existing files with
+       single-letter ports named n / d / b parse unchanged.
+       Each token is marked bracketRole ("open" / "close" /
+       null) as it is classified, so splitTopLevel counts the
+       brackets this layer recognised, not every q/u/p/n word. */
     function splitLines(src) {
-      var raw = String(src).replace(/\r\n?/g, "\n").split("\n"), out = [];
+      var raw = String(src).replace(/\r\n?/g, "\n").split("\n"), phys = [];
       for (var k = 0; k < raw.length; k++) {
         var line = raw[k];
         var lead = line.match(/^[ \t]*/)[0];
         var indent = 0;
-        for (var q = 0; q < lead.length; q++) indent += lead[q] === "\t" ? 2 : 1;
-        var toks = tokenizeLine(line, k + 1);
-        if (!toks.length) continue;
-        out.push({ indent: Math.round(indent / 2), toks: toks, lineNo: k + 1, raw: line.trim(), text: line });
+        for (var q0 = 0; q0 < lead.length; q0++) indent += lead[q0] === "\t" ? 2 : 1;
+        var toks0 = tokenizeLine(line, k + 1);
+        if (!toks0.length) continue;
+        phys.push({ indent: Math.round(indent / 2), toks: toks0, lineNo: k + 1, raw: line.trim(), text: line });
       }
+
+      var HEADERS = { if: 1, els: 1, feh: 1, whl: 1, for: 1, try: 1, cth: 1, fin: 1, swi: 1, cas: 1, def: 1, get: 1 };
+      var NAME_BEFORE = { feh: 1, cth: 1, get: 1, mapp: 1, pipp: 1, cls: 1, ns: 1, parm: 1, imp: 1, use: 1, new: 1 };
+      var TYPE_BEFORE = { str: 1, string: 1, chr: 1, int: 1, lng: 1, sht: 1, byt: 1, sbt: 1, ush: 1, uin: 1, ulg: 1,
+        num: 1, dbl: 1, flt: 1, dec: 1, bln: 1, bool: 1, lst: 1, dct: 1, any: 1, obj: 1, var: 1, dyn: 1, non: 1, fil: 1 };
+      /* Words after which an operand (not a value) stands: a
+         bracket word here is an opener or a name, never a closer
+         of something before it. Type words are values for this
+         purpose — q int p closes its cast group — and so are
+         tru / fal / nul / ths and the postfix words. */
+      var OPERAND_BEFORE = { if: 1, els: 1, feh: 1, whl: 1, for: 1, try: 1, cth: 1, fin: 1, swi: 1, cas: 1, def: 1, get: 1,
+        in: 1, out: 1, use: 1, ret: 1, thr: 1, as: 1, is: 1, to: 1, cm: 1, dt: 1, at: 1, where: 1, wth: 1,
+        and: 1, or: 1, nco: 1, eq: 1, neq: 1, lt: 1, gt: 1, lte: 1, gte: 1, ad: 1, sb: 1, mu: 1, dv: 1, mod: 1,
+        ada: 1, sba: 1, mua: 1, dva: 1, mda: 1, not: 1, all: 1, app: 1, prp: 1, opt: 1, new: 1, row: 1,
+        ns: 1, mapp: 1, pipp: 1, cls: 1, parm: 1, imp: 1, run: 1, sav: 1, ask: 1, pub: 1, pri: 1, pro: 1, itl: 1,
+        q: 1, u: 1, d: 1 };
+      var COMPOUND_WORDS = { ada: 1, sba: 1, mua: 1, dva: 1, mda: 1 };
+
+      function isW(t, w) { return !!t && t.type === "word" && t.value === w; }
+      function isS(t, s) { return !!t && t.type === "sym" && t.value === s; }
+      function openerKind(t) {
+        if (isS(t, "(") || isW(t, "q")) return "paren";
+        if (isS(t, "[") || isW(t, "u")) return "square";
+        if (isS(t, "{") || isW(t, "d")) return "brace";
+        return null;
+      }
+      function closerKind(t) {
+        if (isS(t, ")") || isW(t, "p")) return "paren";
+        if (isS(t, "]") || isW(t, "n")) return "square";
+        if (isS(t, "}") || isW(t, "b")) return "brace";
+        return null;
+      }
+      function closerText(top) {
+        if (top.kind === "paren") return top.alpha ? "p" : ")";
+        if (top.kind === "square") return top.alpha ? "n" : "]";
+        return top.alpha ? "b" : "}";
+      }
+      function unbalanced(top, foundTok, foundLine) {
+        var want = closerText(top);
+        throw CSError("Unbalanced bracket: '" + top.text + "' opened on line " + top.lineNo + " is never closed" +
+          (foundTok ? " — '" + foundTok.value + "' on line " + foundLine + " does not close it" : "") +
+          ". Add the matching '" + want + "' to close the '" + top.text + "' from line " + top.lineNo + ", or remove that '" + top.text + "'.",
+          top.lineNo,
+          { stage: "parse", token: top.text, col: top.col,
+            expected: "'" + want + "' to close the '" + top.text + "' opened on line " + top.lineNo,
+            found: foundTok ? "'" + foundTok.value + "' on line " + foundLine : "the end of the file",
+            hint: "Inside paired brackets newlines are whitespace (Decision 22), so a missing '" + want + "' would swallow the lines after line " + top.lineNo + " — close the bracket where the block or expression ends." });
+      }
+      /* A value stands before this token (a name, a literal, a
+         closer, a postfix word): a following q / u is a call /
+         index opener, a following p / n / b is a closer. */
+      function valueBefore(t) {
+        if (!t) return false;
+        if (t.type === "num" || t.type === "str") return true;
+        if (t.type === "sym") return t.value === ")" || t.value === "]" || t.value === "}";
+        /* A bracket word classified as a name is a value:
+           feh i in d d and cas d { have their block opener
+           after the name d, not after an opener. */
+        if ((t.value === "q" || t.value === "u" || t.value === "d") && t.bracketRole === null) return true;
+        return !OPERAND_BEFORE[t.value];
+      }
+      /* Next token says this bracket word is a name: a named
+         argument / field (n: 1), a field or declaration or
+         assignment (n as 1), a member or call on it (n.len,
+         n app x, n inc) at the start of a statement. */
+      function nameNext(next, atStart) {
+        if (!next) return false;
+        if (isS(next, ":") || isW(next, "to") || isW(next, "as") || isS(next, "=")) return true;
+        if (!atStart) return false;
+        if (isS(next, ".") || isW(next, "dt")) return true;
+        if (next.type === "word" && (next.value === "app" || next.value === "prp" || next.value === "inc" ||
+            next.value === "dec" || next.value === "at" || next.value === "wth" || next.value === "pop" ||
+            next.value === "pul" || COMPOUND_WORDS[next.value])) return true;
+        if (next.type === "sym" && COMPOUND_WORDS[next.value]) return true;
+        return false;
+      }
+      /* At a statement start, an operator after a bracket word
+         also says name (b + 1, b and x inside a block) — a block
+         closer b is followed by els / cth / fin / cas / def, the
+         next statement, or nothing, never by an operator. */
+      function nameNextStart(next) {
+        if (nameNext(next, true)) return true;
+        if (!next) return false;
+        if (next.type === "sym" && "+-*/%<>!".indexOf(next.value) >= 0) return true;
+        return next.type === "word" && (next.value === "and" || next.value === "or" || next.value === "nco" ||
+          next.value === "eq" || next.value === "neq" || next.value === "lt" || next.value === "gt" ||
+          next.value === "lte" || next.value === "gte" || next.value === "ad" || next.value === "sb" ||
+          next.value === "mu" || next.value === "dv" || next.value === "mod" || next.value === "is");
+      }
+
+      var out = [], stack = [], seg = null, pendingHeader = false;
+      function top() { return stack.length ? stack[stack.length - 1] : null; }
+      function inExpression() { var t = top(); return !!t && !t.block; }
+      function startSeg(p) {
+        seg = { indent: p.indent, toks: [], lineNo: p.lineNo, raw: p.raw, text: p.text,
+                blockOpen: false, blockClose: false, headerWord: null };
+        return seg;
+      }
+      function finishSeg() {
+        if (!seg) return;
+        if (seg.toks.length) {
+          out.push(seg);
+          pendingHeader = !!seg.headerWord && !seg.blockOpen && !seg.blockClose;
+        }
+        seg = null;
+      }
+      function addTok(p, t, role) {
+        if (!seg) startSeg(p);
+        t.bracketRole = role || null;
+        if (!seg.toks.length && t.type === "word" && HEADERS[t.value]) seg.headerWord = t.value;
+        seg.toks.push(t);
+      }
+      /* Is this { / d in block position? The segment is a block
+         header and a complete header stands before the bracket:
+         a value (if x, cas 1, cth err, get foo, feh x in xs),
+         or a header that takes no condition (try, fin, def, a
+         plain els). `if d` / `feh x in d` / `cas d` keep their
+         d as the condition / list / value name — an operand
+         stands before it, so it is not a block opener. */
+      function blockPosition(prev) {
+        if (!seg || !seg.headerWord || inExpression()) return false;
+        if (valueBefore(prev)) return true;
+        return seg.toks.length === 1 &&
+          (seg.headerWord === "try" || seg.headerWord === "fin" || seg.headerWord === "def" || seg.headerWord === "els");
+      }
+
+      for (var pi = 0; pi < phys.length; pi++) {
+        var p = phys[pi];
+        for (var ti = 0; ti < p.toks.length; ti++) {
+          var t = p.toks[ti];
+          var next = ti + 1 < p.toks.length ? p.toks[ti + 1]
+            : (pi + 1 < phys.length ? phys[pi + 1].toks[0] : null);
+          var nextSameLine = ti + 1 < p.toks.length;
+          var prev = seg && seg.toks.length ? seg.toks[seg.toks.length - 1] : null;
+          var prev2 = seg && seg.toks.length > 1 ? seg.toks[seg.toks.length - 2] : null;
+          var atStart = !seg || !seg.toks.length;
+          var ok = openerKind(t), ck = closerKind(t);
+
+          if (ok && t.type === "sym") {
+            var symBlock = false, symRow = false;
+            if (ok === "brace") {
+              symRow = isW(prev, "new") || (isW(prev, "row") && isW(prev2, "new"));
+              symBlock = !symRow && !inExpression() &&
+                (blockPosition(prev) || (atStart && p.toks.length === 1) || (atStart && pendingHeader));
+            }
+            stack.push({ kind: ok, block: symBlock, alpha: false, text: t.value, lineNo: p.lineNo, col: t.col,
+                         emptyOk: ok === "paren" ? valueBefore(prev) : ok === "square" ? !valueBefore(prev) : (symRow || symBlock),
+                         subtype: ok === "paren" ? (valueBefore(prev) ? "call" : "group")
+                                : ok === "square" ? (valueBefore(prev) ? "index" : "list")
+                                : symBlock ? "block" : symRow ? "row" : "brace" });
+            addTok(p, t, "open");
+            if (symBlock) { seg.blockOpen = true; finishSeg(); }
+            continue;
+          }
+          if (ok && t.type === "word") {
+            /* q / u / d: a name in the positions listed above,
+               a row opener after new, a block opener after a
+               header, otherwise an expression opener. */
+            var wordBlock = false, wordRow = false, wordName = false;
+            if (isW(prev, "dt") || isS(prev, ".")) wordName = true;
+            else if (ok === "brace" && (isW(prev, "new") || (isW(prev, "row") && isW(prev2, "new")))) wordRow = true;
+            else if (nameNext(next, atStart)) wordName = true;
+            else if (prev && prev.type === "word" && (NAME_BEFORE[prev.value] || TYPE_BEFORE[prev.value])) wordName = true;
+            else if (ok === "brace") {
+              if (!inExpression() && ((atStart && pendingHeader && p.toks.length === 1) || blockPosition(prev) ||
+                  (atStart && pendingHeader && nextSameLine && !nameNextStart(next)))) wordBlock = true;
+              else wordName = true; /* d is only ever a row or a block opener; elsewhere it is a name */
+            }
+            if (wordName) { addTok(p, t, null); continue; }
+            stack.push({ kind: ok, block: wordBlock, alpha: true, text: t.value, lineNo: p.lineNo, col: t.col,
+                         emptyOk: ok === "paren" ? valueBefore(prev) : ok === "square" ? !valueBefore(prev) : (wordRow || wordBlock),
+                         subtype: ok === "paren" ? (valueBefore(prev) ? "call" : "group")
+                                : ok === "square" ? (valueBefore(prev) ? "index" : "list")
+                                : wordBlock ? "block" : "row" });
+            addTok(p, t, "open");
+            if (wordBlock) { seg.blockOpen = true; finishSeg(); }
+            continue;
+          }
+          if (ck && t.type === "sym") {
+            var stop = top();
+            if (!stop) {
+              throw CSError("Unbalanced bracket: '" + t.value + "' on line " + p.lineNo + " has no matching opening bracket. Remove it, or add the opening bracket it was meant to close.",
+                p.lineNo,
+                { stage: "parse", token: t.value, col: t.col, expected: "a statement, or a block header",
+                  found: "'" + t.value + "' with nothing open to close",
+                  hint: "A closing bracket closes the nearest open bracket (Decision 22) — check the block or expression above line " + p.lineNo + " for its opener." });
+            }
+            if (stop.kind !== ck) unbalanced(stop, t, p.lineNo);
+            stack.pop();
+            if (stop.block) {
+              finishSeg();
+              startSeg(p);
+              addTok(p, t, "close");
+              seg.blockClose = true;
+              finishSeg();
+            } else addTok(p, t, "close");
+            continue;
+          }
+          if (ck && t.type === "word") {
+            /* p / n / b: a closer only when it closes the nearest
+               open bracket and a value (or an empty call / list /
+               row / block, or the [] of items[] += x) stands
+               before it. In operand position, after a dot, before
+               a colon, at a statement start before as / app / a
+               member dot, or with nothing of its kind open, it is
+               a name — in int n and r.n keep working. */
+            var wtop = top(), isCloser = false;
+            if (wtop && wtop.kind === ck && !isW(prev, "dt") && !isS(prev, ".") &&
+                !isS(next, ":") && !isW(next, "to") &&
+                !(atStart && wtop.block && nextSameLine && nameNextStart(next))) {
+              /* A b at a statement start inside its block is the
+                 closer (b alone, b els d) unless an assignment /
+                 member / operator follows it on the same line
+                 (b as 1, b.len, b + 1), when it is a name. */
+              if (atStart && wtop.block) isCloser = true;
+              else if (valueBefore(prev)) isCloser = true;
+              else if (prev && openerKind(prev) === ck) {
+                if (wtop.subtype === "index" && (isW(next, "ada") || isS(next, "+="))) isCloser = true;
+                else if (wtop.emptyOk && (wtop.alpha || !nameNext(next, true) &&
+                    !isS(next, ",") && !isW(next, "cm") &&
+                    !(next && next.type === "word" && (next.value === "and" || next.value === "or" || next.value === "nco" ||
+                      next.value === "eq" || next.value === "neq" || next.value === "lt" || next.value === "gt" ||
+                      next.value === "lte" || next.value === "gte" || next.value === "ad" || next.value === "sb" ||
+                      next.value === "mu" || next.value === "dv" || next.value === "mod")) &&
+                    !(next && next.type === "sym" && "+-*/%<>!".indexOf(next.value) >= 0))) isCloser = true;
+              }
+            }
+            if (!isCloser) { addTok(p, t, null); continue; }
+            stack.pop();
+            if (wtop.block) {
+              finishSeg();
+              startSeg(p);
+              addTok(p, t, "close");
+              seg.blockClose = true;
+              finishSeg();
+            } else addTok(p, t, "close");
+            continue;
+          }
+          addTok(p, t, null);
+        }
+        /* End of a physical line: inside expression brackets the
+           statement continues on the next line (newlines are
+           whitespace); otherwise the logical line ends here —
+           inside a bracket block the next statement is the next
+           line, one per line. */
+        if (!inExpression()) finishSeg();
+      }
+      finishSeg();
+      if (stack.length) unbalanced(top(), null, null);
       return out;
     }
 
     function splitTopLevel(toks) {
       var groups = [[]], depth = 0;
+      /* Decision 22: tokens from splitLines carry the bracket
+         role that layer recognised, so a port named n or a row
+         field named d does not move the depth; unmarked tokens
+         (none in the app today) keep the old word counting. */
+      var marked = toks.length > 0 && "bracketRole" in toks[0];
       for (var i = 0; i < toks.length; i++) {
         var t = toks[i];
-        if (t.type === "sym" && (t.value === "(" || t.value === "[")) depth++;
-        if (t.type === "word" && (t.value === "q" || t.value === "u")) depth++;
-        if (t.type === "sym" && (t.value === ")" || t.value === "]")) { if (depth > 0) depth--; }
-        if (t.type === "word" && (t.value === "p" || t.value === "n")) { if (depth > 0) depth--; }
+        if (marked) {
+          if (t.bracketRole === "open") depth++;
+          else if (t.bracketRole === "close" && depth > 0) depth--;
+        } else {
+          if (t.type === "sym" && (t.value === "(" || t.value === "[" || t.value === "{")) depth++;
+          if (t.type === "word" && (t.value === "q" || t.value === "u")) depth++;
+          if (t.type === "sym" && (t.value === ")" || t.value === "]" || t.value === "}")) { if (depth > 0) depth--; }
+          if (t.type === "word" && (t.value === "p" || t.value === "n")) { if (depth > 0) depth--; }
+        }
         if (depth === 0 && ((t.type === "sym" && t.value === ",") || (t.type === "word" && t.value === "cm"))) { groups.push([]); continue; }
         groups[groups.length - 1].push(t);
       }
@@ -581,34 +879,92 @@
       var stmts = [];
       while (idx < lines.length) {
         var L = lines[idx];
+        if (L.blockClose) break; /* the closer of an enclosing bracket block (Decision 22) */
         if (L.indent < indent) break;
         if (L.indent > indent) throw CSError("Unexpected indentation — blocks indent one level at a time", L.lineNo);
         var r = parseStatement(lines, idx, indent);
         stmts.push(r.stmt);
         idx = r.next;
       }
-      return { stmts: stmts, next: idx };
+      return { stmts: stmts, next: idx, bracket: false };
+    }
+
+    /* Decision 22: a block is either an indented block or a
+       bracket block, everywhere a block appears. splitLines
+       marks a header segment ending in its opener ({ / d) and
+       a lone closer segment (} / b); the opener may also sit
+       alone on the line after its header. Inside a bracket
+       block indentation carries no meaning — statements are
+       one per line until the closer, and a nested indented
+       block inside it still reads by its own indentation, just
+       as a bracket block inside an indented block reads by its
+       brackets. The statements and scope are the same either
+       way, so the AST is unchanged. */
+    function headerToks(L) { return L.blockOpen ? L.toks.slice(0, -1) : L.toks; }
+    function soleBlockOpen(L) { return !!L && L.blockOpen && L.toks.length === 1; }
+    function parseBracketBlock(lines, idx, openerLine) {
+      var stmts = [];
+      while (idx < lines.length) {
+        if (lines[idx].blockClose) return { stmts: stmts, next: idx + 1, bracket: true };
+        var r = parseStatement(lines, idx, lines[idx].indent);
+        stmts.push(r.stmt);
+        idx = r.next;
+      }
+      /* splitLines balances brackets before this runs, so this
+         is only a guard — it still names the opening line. */
+      var ot = openerLine.toks[openerLine.toks.length - 1];
+      throw CSError("Unbalanced bracket: '" + ot.value + "' opened on line " + openerLine.lineNo + " is never closed. Add the matching closer to close the block from line " + openerLine.lineNo + ".",
+        openerLine.lineNo,
+        { stage: "parse", token: ot.value, col: ot.col, expected: "a closing bracket for the block opened on line " + openerLine.lineNo,
+          found: "the end of the file", hint: "A bracket block ends at its matching closer (Decision 22), not by dedent." });
+    }
+    function parseBlockAfterHeader(lines, headerIdx, indent) {
+      var H = lines[headerIdx];
+      if (H.blockOpen) return parseBracketBlock(lines, headerIdx + 1, H);
+      if (soleBlockOpen(lines[headerIdx + 1])) return parseBracketBlock(lines, headerIdx + 2, lines[headerIdx + 1]);
+      return parseBlock(lines, headerIdx + 1, indent + 1);
+    }
+    /* An els / cth / fin continuation aligns with its header in
+       the indented form. After a bracket block the brackets
+       already said where the block ended, so the continuation
+       is recognised at any indentation — } els {, a closer on
+       its own line then els, and a bracket block followed by
+       an indented els all attach to the same header. */
+    function isContinuation(lines, idx, indent, prevBracket, word) {
+      if (idx >= lines.length) return false;
+      var L = lines[idx];
+      if (!L.toks[0] || L.toks[0].type !== "word" || L.toks[0].value !== word) return false;
+      return L.indent === indent || prevBracket;
     }
 
     function parseStatement(lines, idx, indent) {
-      var L = lines[idx], toks = L.toks, t0 = toks[0];
-      var w0 = t0.type === "word" ? t0.value : null;
+      var L = lines[idx], toks = headerToks(L), t0 = toks[0];
+      var w0 = t0 && t0.type === "word" ? t0.value : null;
 
+      if (L.blockClose || soleBlockOpen(L) || w0 === "els" || w0 === "cth" || w0 === "fin" ||
+          w0 === "cas" || w0 === "def" || w0 === "get") {
+        var stray = L.toks[0];
+        throw CSError("'" + stray.value + "' here has no block to belong to — a bracket block follows its header (if cond {, whl cond d, try {), and els / cth / fin / cas / def follow the block they continue (Decision 22: a block is an indented block or a bracket block).",
+          L.lineNo,
+          { stage: "parse", token: stray.value, col: stray.col, expected: "a statement, or a block header",
+            found: "'" + stray.value + "' on its own",
+            hint: "Check the header above line " + L.lineNo + ": its block is either indented one level or wrapped in { … } / d … b." });
+      }
       if (w0 === "if") {
         var arms = [], elseBlock = null;
         var cond = parseExprFrom(toks.slice(1), L.lineNo);
-        var b = parseBlock(lines, idx + 1, indent + 1);
+        var b = parseBlockAfterHeader(lines, idx, indent);
         arms.push({ cond: cond, block: b.stmts });
-        var next = b.next;
-        while (next < lines.length && lines[next].indent === indent && lines[next].toks[0].type === "word" && lines[next].toks[0].value === "els") {
-          var el = lines[next];
-          if (el.toks[1] && el.toks[1].type === "word" && el.toks[1].value === "if") {
-            var c2 = parseExprFrom(el.toks.slice(2), el.lineNo);
-            var b2 = parseBlock(lines, next + 1, indent + 1);
+        var next = b.next, prevBracket = b.bracket;
+        while (isContinuation(lines, next, indent, prevBracket, "els")) {
+          var el = lines[next], elToks = headerToks(el);
+          if (elToks[1] && elToks[1].type === "word" && elToks[1].value === "if") {
+            var c2 = parseExprFrom(elToks.slice(2), el.lineNo);
+            var b2 = parseBlockAfterHeader(lines, next, el.indent);
             arms.push({ cond: c2, block: b2.stmts });
-            next = b2.next;
+            next = b2.next; prevBracket = b2.bracket;
           } else {
-            var b3 = parseBlock(lines, next + 1, indent + 1);
+            var b3 = parseBlockAfterHeader(lines, next, el.indent);
             elseBlock = b3.stmts;
             next = b3.next;
             break;
@@ -620,7 +976,7 @@
         if (!toks[1] || toks[1].type !== "word" || !toks[2] || toks[2].value !== "in")
           throw CSError("A loop reads: feh item in list", L.lineNo);
         var list = parseExprFrom(toks.slice(3), L.lineNo);
-        var fb = parseBlock(lines, idx + 1, indent + 1);
+        var fb = parseBlockAfterHeader(lines, idx, indent);
         return { stmt: { t: "feh", varName: toks[1].value, list: list, block: fb.stmts, line: L.lineNo }, next: fb.next };
       }
       if (w0 === "for") {
@@ -629,24 +985,25 @@
         var init = parseStatementFromToks(groups[0], L.lineNo);
         var fcond = parseExprFrom(groups[1], L.lineNo);
         var step = parseStatementFromToks(groups[2], L.lineNo);
-        var fob = parseBlock(lines, idx + 1, indent + 1);
+        var fob = parseBlockAfterHeader(lines, idx, indent);
         return { stmt: { t: "for", init: init, cond: fcond, step: step, block: fob.stmts, line: L.lineNo }, next: fob.next };
       }
       if (w0 === "whl") {
         var wcond = parseExprFrom(toks.slice(1), L.lineNo);
-        var wb = parseBlock(lines, idx + 1, indent + 1);
+        var wb = parseBlockAfterHeader(lines, idx, indent);
         return { stmt: { t: "whl", cond: wcond, block: wb.stmts, line: L.lineNo }, next: wb.next };
       }
       if (w0 === "try") {
-        var tb = parseBlock(lines, idx + 1, indent + 1);
-        var nxt = tb.next, catchName = null, catchBlock = null, finBlock = null;
-        if (nxt < lines.length && lines[nxt].indent === indent && lines[nxt].toks[0].value === "cth") {
-          catchName = lines[nxt].toks[1] ? lines[nxt].toks[1].value : "err";
-          var cb = parseBlock(lines, nxt + 1, indent + 1);
-          catchBlock = cb.stmts; nxt = cb.next;
+        var tb = parseBlockAfterHeader(lines, idx, indent);
+        var nxt = tb.next, catchName = null, catchBlock = null, finBlock = null, tryBracket = tb.bracket;
+        if (isContinuation(lines, nxt, indent, tryBracket, "cth")) {
+          var cthToks = headerToks(lines[nxt]);
+          catchName = cthToks[1] ? cthToks[1].value : "err";
+          var cb = parseBlockAfterHeader(lines, nxt, lines[nxt].indent);
+          catchBlock = cb.stmts; nxt = cb.next; tryBracket = tryBracket || cb.bracket;
         }
-        if (nxt < lines.length && lines[nxt].indent === indent && lines[nxt].toks[0].value === "fin") {
-          var fib = parseBlock(lines, nxt + 1, indent + 1);
+        if (isContinuation(lines, nxt, indent, tryBracket, "fin")) {
+          var fib = parseBlockAfterHeader(lines, nxt, lines[nxt].indent);
           finBlock = fib.stmts; nxt = fib.next;
         }
         if (!catchBlock && !finBlock) throw CSError("try needs a cth or fin block after it", L.lineNo);
@@ -654,17 +1011,27 @@
       }
       if (w0 === "swi") {
         var sexpr = parseExprFrom(toks.slice(1), L.lineNo);
-        var cases = [], defBlock = null, j = idx + 1;
-        while (j < lines.length && lines[j].indent === indent + 1) {
-          var cl = lines[j], cw = cl.toks[0].value;
+        var cases = [], defBlock = null;
+        var swiBracket = L.blockOpen || soleBlockOpen(lines[idx + 1]);
+        var j = L.blockOpen ? idx + 1 : soleBlockOpen(lines[idx + 1]) ? idx + 2 : idx + 1;
+        while (j < lines.length) {
+          var cl = lines[j], cw = cl.toks[0] && cl.toks[0].type === "word" ? cl.toks[0].value : null;
+          if (swiBracket && cl.blockClose) { j++; break; }
+          if (!swiBracket && cl.indent !== indent + 1) break;
           if (cw === "cas") {
-            var cval = parseExprFrom(cl.toks.slice(1), cl.lineNo);
-            var cbl = parseBlock(lines, j + 1, indent + 2);
+            var cval = parseExprFrom(headerToks(cl).slice(1), cl.lineNo);
+            var cbl = parseBlockAfterHeader(lines, j, cl.indent);
             cases.push({ value: cval, block: cbl.stmts });
             j = cbl.next;
           } else if (cw === "def") {
-            var dbl = parseBlock(lines, j + 1, indent + 2);
+            var dbl = parseBlockAfterHeader(lines, j, cl.indent);
             defBlock = dbl.stmts; j = dbl.next;
+          } else if (swiBracket) {
+            throw CSError("A swi bracket block holds cas and def blocks — '" + cl.raw + "' is neither. Wrap each case's statements in its own cas value { … } / def { … }, or indent them under cas / def (Decision 22).",
+              cl.lineNo,
+              { stage: "parse", token: cl.toks[0] ? cl.toks[0].value : null, col: cl.toks[0] ? cl.toks[0].col : null,
+                expected: "cas, def, or the closing bracket of the swi block", found: "'" + cl.raw + "'",
+                hint: "Inside swi x { … } each cas / def is a header with its own block; statements do not sit directly in the swi block." });
           } else break;
         }
         return { stmt: { t: "swi", expr: sexpr, cases: cases, defBlock: defBlock, line: L.lineNo }, next: j };
@@ -765,8 +1132,13 @@
         var dDepth = 0, dClose = -1;
         for (var di = 1; di < toks.length; di++) {
           var dtk = toks[di];
-          if ((dtk.type === "sym" && (dtk.value === "[" || dtk.value === "(")) || (dtk.type === "word" && (dtk.value === "u" || dtk.value === "q"))) dDepth++;
-          else if ((dtk.type === "sym" && (dtk.value === "]" || dtk.value === ")")) || (dtk.type === "word" && (dtk.value === "n" || dtk.value === "p"))) {
+          /* Decision 22: count the brackets splitLines recognised
+             (bracketRole), so an index named n — r u n n as v —
+             does not close the bracket early. */
+          if ("bracketRole" in dtk ? dtk.bracketRole === "open"
+              : (dtk.type === "sym" && (dtk.value === "[" || dtk.value === "(")) || (dtk.type === "word" && (dtk.value === "u" || dtk.value === "q"))) dDepth++;
+          else if ("bracketRole" in dtk ? dtk.bracketRole === "close"
+              : (dtk.type === "sym" && (dtk.value === "]" || dtk.value === ")")) || (dtk.type === "word" && (dtk.value === "n" || dtk.value === "p"))) {
             dDepth--;
             if (dDepth === 0) { dClose = di; break; }
           }
@@ -987,7 +1359,9 @@
             ci++;
           } else if (cw === "get") {
             if (!cl.toks[1] || cl.toks[1].type !== "word") throw CSError("A computed field reads: get <name>", cl.lineNo);
-            var gb = parseBlock(lines, ci + 1, 2);
+            /* Decision 22: a get body is a block like any other —
+               indented, or bracketed: get is_expensive { ret … }. */
+            var gb = parseBlockAfterHeader(lines, ci, 1);
             if (!gb.stmts.length || gb.stmts[0].t !== "ret" || gb.stmts[0].values.length !== 1)
               throw CSError("A get field holds one ret line, like: ret cost gte 100", cl.lineNo);
             clsFile.gets.push({ name: cl.toks[1].value, expr: gb.stmts[0].values[0], line: cl.lineNo });
@@ -1037,7 +1411,9 @@
             if (!rs) return;
             if (rs.t === "ret" && rs.values && rs.values.length) {
               var rl = null;
-              for (var li2 = 0; li2 < lines.length; li2++) if (lines[li2].lineNo === rs.line) { rl = lines[li2]; break; }
+              /* Decision 22 segments can share a physical line
+                 (if x { ret 1 }), so match the ret segment itself. */
+              for (var li2 = 0; li2 < lines.length; li2++) if (lines[li2].lineNo === rs.line && lines[li2].toks[0] && lines[li2].toks[0].value === "ret") { rl = lines[li2]; break; }
               var rtok = rl && rl.toks[0] ? rl.toks[0] : null;
               throw CSError("ret takes no values — the declared outs are always returned. Assign the values to the out ports above the ret line, then write a bare ret. (ret with a value is only valid in a get field, which has no out lines.)", rs.line,
                 { stage: "check", token: rtok ? rtok.value : "ret", col: rtok ? rtok.col : null,
