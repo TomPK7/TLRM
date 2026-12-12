@@ -728,6 +728,8 @@ var libraryStorePaused = false; /* true when the stored library was unreadable: 
 var libraryBackupKey = ""; /* key holding the exact unreadable raw copy, when a backup was made */
 var libraryUnreadableRaw = ""; /* the exact unreadable raw value, kept in memory for download */
 var libraryNoticeMsg = "";
+var shippedSeenIds = []; /* shipped seed ids this saved library has ever had (persisted as shippedSeen) */
+var shippedAutoAdded = []; /* seed ids auto-added on this load, for the status note */
 var pendingLibraryCommit = false; /* autosave held a draft the library has not committed yet */
 var permDeleteArmedKey = null;
 var renamingId = null;
@@ -873,7 +875,8 @@ function persistLibraryStore() {
     var payload = {
       format: "library", formatVersion: 1, savedAt: new Date().toISOString(),
       items: LIBRARY.map(serializeLibraryItem),
-      trash: LIBRARY_TRASH.map(serializeTrashItem)
+      trash: LIBRARY_TRASH.map(serializeTrashItem),
+      shippedSeen: shippedSeenIds.slice()
     };
     localStorage.setItem(LIBRARY_KEY, JSON.stringify(payload, null, 2));
     libraryStoreError = "";
@@ -1398,6 +1401,38 @@ function seedItemsFromAutosave() {
    any autosave-cached files, every file at version 1. Memory
    only — persisting is the caller's decision, so an unreadable
    store can show the starters without overwriting anything. */
+/* Automatic shipped-seed merge (Dec 12, 2026 bug fix): a saved
+   library from an older build gains NEW shipped files it has
+   never had, without the manual re-import card. A seed id is
+   added only when it is absent from the library, absent from
+   the Trash, and not in shippedSeen (ids this library has ever
+   had) — so user-modified copies are never overwritten (they
+   are present), trashed or permanently deleted shipped files
+   stay deleted (trash record / shippedSeen), and user-only
+   files are never touched. Different-version shipped files
+   remain the manual re-import card's choice. Libraries saved
+   before shippedSeen existed have no record: missing, untrashed
+   seeds are treated as never-had and added once, then recorded. */
+function mergeNewShippedSeeds(seenIds) {
+  var seen = {};
+  (Array.isArray(seenIds) ? seenIds : []).forEach(function (id) { if (typeof id === "string") seen[id] = true; });
+  var added = [];
+  var nowIso = new Date().toISOString();
+  shippedLibrarySeed.forEach(function (s) {
+    if (!libraryEntry(s.id) && !seen[s.id] &&
+        !LIBRARY_TRASH.some(function (x) { return x.id === s.id; })) {
+      LIBRARY.push({ id: s.id, kind: s.kind || "mapp",
+        group: s.group || defaultGroupFor(s.kind || "mapp"), desc: s.desc || "",
+        source: s.source, originalSource: s.source, version: 1,
+        lastModified: nowIso, status: null });
+      added.push(s.id);
+    }
+    seen[s.id] = true;
+  });
+  shippedSeenIds = Object.keys(seen);
+  shippedAutoAdded = added;
+  return added;
+}
 function seedLibraryInMemory() {
   var nowIso = new Date().toISOString();
   var migrated = seedItemsFromAutosave();
@@ -1421,6 +1456,8 @@ function seedLibraryInMemory() {
     });
   }
   LIBRARY_TRASH = [];
+  shippedSeenIds = shippedLibrarySeed.map(function (s) { return s.id; });
+  shippedAutoAdded = [];
   refreshAllStatuses();
 }
 function loadLibraryStore() {
@@ -1437,7 +1474,10 @@ function loadLibraryStore() {
         t.restoreBy = r.restoreBy || new Date(new Date(t.deletedAt).getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
         return t;
       });
+      var autoAdded = mergeNewShippedSeeds(data.shippedSeen);
       refreshAllStatuses();
+      if (autoAdded.length || !Array.isArray(data.shippedSeen)) persistLibraryStore();
+      if (autoAdded.length) libraryNoticeMsg = "New shipped file" + (autoAdded.length === 1 ? "" : "s") + " added automatically: " + autoAdded.join(", ") + " — added at v1, nothing ran, and none of your files were changed. Changed versions of files you already have are still your choice in Library \u2192 I/O \u2192 Shipped library \u2014 re-import.";
       if (currentId && !libraryEntry(currentId) && LIBRARY.length) openEntry(LIBRARY[0].id);
       else if (currentId && libraryEntry(currentId)) { editorEl.value = sessionOverrides[currentId] !== undefined ? sessionOverrides[currentId] : libraryEntry(currentId).source; onEditorChange(true); }
       renderLibraryStoreNote();

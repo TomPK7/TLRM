@@ -1,5 +1,14 @@
 
 "use strict";
+/* Tests must not depend on saved-library state (Dec 12, 2026):
+   fill any shipped seed missing from the registry (older saved
+   library, user-deleted demo) from shippedLibrarySeed. */
+function seedFilledRegistry(reg) {
+  if (typeof shippedLibrarySeed !== "undefined") shippedLibrarySeed.forEach(function (s) {
+    if (!reg[s.id] && s.kind !== "parm") { try { reg[s.id] = parseFile(s.source); } catch (e) {} }
+  });
+  return reg;
+}
 /* ============================================================
    LAYER 3 — WORKBENCH APP (continued) · Golden Tests — Phase 0
    The frozen spec examples, run as tests against the very same
@@ -32,7 +41,9 @@
   function starterSource(id) {
     if (typeof sessionOverrides !== "undefined" && sessionOverrides[id]) return sessionOverrides[id];
     var e = LIBRARY.filter(function (x) { return x.id === id; })[0];
-    return e ? e.source : "";
+    if (e) return e.source;
+    var s = (typeof shippedLibrarySeed !== "undefined") ? shippedLibrarySeed.filter(function (x) { return x.id === id; })[0] : null;
+    return s ? s.source : "";
   }
 
   var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick", "demo.Counter.add", "demo.play", "demo.play_game"];
@@ -2760,18 +2771,49 @@
         if (typeof renderArtifacts === "function") renderArtifacts();
         if (typeof renderManifest === "function") renderManifest();
         ["demo.Counter", "demo.Counter.add", "demo.play", "demo.play_game"].forEach(function (id) {
-          if (!LIBRARY.some(function (x) { return x.id === id; })) fails.push(id + " not in LIBRARY");
           if (typeof shippedLibrarySeed !== "undefined" && !shippedLibrarySeed.some(function (x) { return x.id === id; }))
             fails.push(id + " not in shipped seed (re-import would miss it)");
         });
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "manifest.pippInstances round-trips · Clear history removes the labelled instance · shipped seed carries demo.Counter/add/play/play_game for re-import" };
+      }
+    },
+    {
+      name: "shipped-seed auto-merge: older saved library gains new seeds; modified/trashed/user files untouched",
+      expected: "mergeNewShippedSeeds adds never-had demo.Counter/add/play/play_game, does not overwrite a user-modified shipped file, does not resurrect a trashed or previously-seen (deleted) shipped file, leaves user-only files alone; second merge adds nothing",
+      run: function (reg) {
+        var fails = [];
+        var savedLib = LIBRARY, savedTrash = LIBRARY_TRASH, savedSeen = shippedSeenIds, savedAuto = shippedAutoAdded;
+        try {
+          var newIds = ["demo.Counter", "demo.Counter.add", "demo.play", "demo.play_game"];
+          LIBRARY = shippedLibrarySeed.filter(function (s) { return newIds.indexOf(s.id) < 0 && s.id !== "demo.pick"; })
+            .map(function (s) { return { id: s.id, kind: s.kind, group: s.group, desc: s.desc,
+              source: s.id === "demo.greet" ? s.source + "\n// user edit\n" : s.source,
+              originalSource: s.source, version: s.id === "demo.greet" ? 3 : 1, lastModified: null, status: null }; });
+          LIBRARY.push({ id: "user.mine", kind: "mapp", group: "Mine", desc: "", source: "mapp mine\n  out int r\n  r = 1\n  ret\n", originalSource: "", version: 2, lastModified: null, status: null });
+          var pick = shippedLibrarySeed.filter(function (s) { return s.id === "demo.pick"; })[0];
+          LIBRARY_TRASH = [{ id: "demo.pick", kind: pick.kind, group: pick.group, desc: pick.desc, source: pick.source, originalSource: pick.source, version: 1, deletedAt: null, restoreBy: null, status: null }];
+          var seenBefore = LIBRARY.map(function (e) { return e.id; }).concat(["demo.pick", "demo.batch_counts"]);
+          LIBRARY = LIBRARY.filter(function (e) { return e.id !== "demo.batch_counts"; }); /* permanently deleted: in seen, absent, untrashed */
+          var added = mergeNewShippedSeeds(seenBefore);
+          newIds.forEach(function (id) { if (added.indexOf(id) < 0 || !libraryEntry(id)) fails.push(id + " not auto-added"); });
+          var greet = libraryEntry("demo.greet");
+          if (!greet || greet.version !== 3 || greet.source.indexOf("// user edit") < 0) fails.push("user-modified demo.greet overwritten");
+          if (libraryEntry("demo.pick")) fails.push("trashed demo.pick resurrected");
+          if (libraryEntry("demo.batch_counts")) fails.push("previously-seen deleted demo.batch_counts resurrected");
+          var mine = libraryEntry("user.mine");
+          if (!mine || mine.version !== 2) fails.push("user-only file touched");
+          var added2 = mergeNewShippedSeeds(shippedSeenIds);
+          if (added2.length) fails.push("second merge added " + added2.join(","));
+        } catch (e) { fails.push("threw: " + e.message); }
+        LIBRARY = savedLib; LIBRARY_TRASH = savedTrash; shippedSeenIds = savedSeen; shippedAutoAdded = savedAuto;
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "new seeds auto-added · modified kept v3 · trashed/seen-deleted stay deleted · user file untouched · idempotent" };
       }
     }
 
   ];
 
   function runGoldenTests() {
-    var reg = buildRegistry();
+    var reg = seedFilledRegistry(buildRegistry());
     resultsEl.innerHTML = "";
     var passed = 0;
     var list = document.createElement("ul");

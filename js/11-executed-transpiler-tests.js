@@ -202,7 +202,7 @@
   var TARGET_LABEL = { js: "JavaScript", py: "Python", cs: "C#", java: "Java" };
 
   function runExecTests() {
-    var reg = buildRegistry();
+    var reg = (typeof seedFilledRegistry === "function") ? seedFilledRegistry(buildRegistry()) : buildRegistry();
     var reg2 = {};
     Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
     CASES.forEach(function (c) {

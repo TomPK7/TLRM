@@ -960,3 +960,26 @@ not an option.
 - **One helper class per target**, with a target-native name.
   The emitter non-leak rule (Decision 2) applies: never a
   `sys` identifier in generated code.
+
+
+## As-built note — shipped-seed auto-merge (Dec 12, 2026)
+
+Live verification of the prev./loops build found existing saved
+libraries (25 files) missing the new shipped seeds
+(demo.Counter, demo.Counter.add, demo.play, demo.play_game):
+shipped updates only arrived via the manual Re-import card, and
+the test suites depended on the saved library containing seeds.
+
+Fix: on load, a saved library automatically gains shipped seed
+files it has never had. The library payload records
+`shippedSeen` (seed ids ever had); a seed is added only when
+absent from the library, absent from the Trash, and not in
+`shippedSeen`. User-modified copies are never overwritten,
+trashed/permanently-deleted shipped files stay deleted,
+user-only files are untouched, and different-version shipped
+files remain the manual re-import choice. Additions are noted
+in the Library status line; nothing runs. Libraries saved
+before `shippedSeen` existed treat missing untrashed seeds as
+never-had (added once, then recorded). Golden/executed tests
+also fill missing seeds from the shipped seed registry, so
+they no longer depend on saved-library state.
