@@ -215,7 +215,14 @@ function exprRowish(o, ctx) {
   if (o.t === "ident") { var e = ctx.env[o.name]; return !!e && (e.kind === "row" || e.kind === "cls"); }
   if (o.t === "wth") return exprRowish(o.obj, ctx);
   if (o.t === "index") return indexRowish(o, ctx);
-  if (o.t === "member") return exprRowish(o.obj, ctx);
+  if (o.t === "member") {
+    /* A bundle artifact of class type (a.next, where next is a
+       demo.Counter out) is a field map too — its type, not its
+       receiver's kind, decides. */
+    if (typeWordRowish(typeOfExpr(o, ctx))) return true;
+    return exprRowish(o.obj, ctx);
+  }
+  if (o.t === "call") return typeWordRowish(typeOfExpr(o, ctx));
   return false;
 }
 function indexRowish(idx, ctx) {
@@ -522,6 +529,12 @@ function javaNcoEmit(node, l, r, ctx) {
 }
 function emitE(node, ctx) {
   var lang = ctx.lang;
+  /* Decision 14/23: a prev. chain reads the frozen snapshot
+     through the host getter — missing step / artifact /
+     iteration is null in every target, and the getter is a pure
+     read of the snapshot variable, so a ?? left side evaluates
+     it once (Java ternary / Python walrus short-circuit). */
+  if ((node.t === "member" || node.t === "index") && prevChainParts(node)) return prevGetEmit(node, ctx);
   switch (node.t) {
     case "num": return String(node.value);
     case "str": return JSON.stringify(node.value);
@@ -543,6 +556,14 @@ function emitE(node, ctx) {
         if (lang === "py") return node.obj.name + "[" + JSON.stringify(name) + "]";
         if (lang === "java") return node.obj.name + ".get(" + JSON.stringify(name) + ")";
         return objE + "." + name;
+      }
+      /* A single-out call returns the bare value, so reading its
+         sole out port off the call itself (s.add(step: m).next)
+         is the value — same collapse as the bundle-variable form
+         below. */
+      if (node.obj.t === "call") {
+        var callEn = callEntryFor(node.obj, ctx);
+        if (callEn && callEn.outPorts.length === 1 && callEn.outPorts[0].name === name) return objE;
       }
       if (name === "len") return lenEmit(objE, lang);
       if (name === "parse") {
@@ -604,12 +625,32 @@ function emitE(node, ctx) {
            C# used to fall through to .name here, which a Dictionary
            does not have — that was one of the Step 16 failures. */
         if (lang === "py") return objE + "[" + JSON.stringify(name) + "]";
-        if (lang === "cs") return objE + "[" + JSON.stringify(name) + "]";
-        if (lang === "java") return javaRowGet(node.obj, objE, name, ctx);
+        if (lang === "cs") {
+          var rawCs = objE + "[" + JSON.stringify(name) + "]";
+          var fldTCs = typeOfExpr(node, ctx);
+          /* A typed field read converts: a value restored from
+             prev. history JSON is a long where the field is int,
+             and dynamic long does not implicitly become int. */
+          if (fldTCs === "int" || fldTCs === "sht" || fldTCs === "byt" || fldTCs === "sbt" || fldTCs === "ush" || fldTCs === "uin") return "Convert.ToInt32(" + rawCs + ")";
+          if (fldTCs === "lng" || fldTCs === "ulg") return "Convert.ToInt64(" + rawCs + ")";
+          if (fldTCs === "num" || fldTCs === "dbl" || fldTCs === "flt" || fldTCs === "dec") return "Convert.ToDouble(" + rawCs + ")";
+          if (fldTCs === "str" || fldTCs === "chr") return "Convert.ToString(" + rawCs + ")";
+          if (fldTCs === "bln") return "Convert.ToBoolean(" + rawCs + ")";
+          return rawCs;
+        }
+        if (lang === "java") {
+          var rawRow = javaRowGet(node.obj, objE, name, ctx);
+          var fldT = typeOfExpr(node, ctx);
+          if (fldT === "str" || fldT === "chr") return "(String) " + rawRow;
+          if (fldT === "int" || fldT === "lng" || fldT === "sht" || fldT === "byt" || fldT === "sbt" || fldT === "ush" || fldT === "uin") return "((Number) " + rawRow + ").intValue()";
+          if (fldT === "num" || fldT === "dbl" || fldT === "flt" || fldT === "dec") return "((Number) " + rawRow + ").doubleValue()";
+          if (fldT === "bln") return "(Boolean) " + rawRow;
+          return rawRow;
+        }
         return objE + "." + name;
       }
       if (objKind === "bundle" && lang === "cs" && node.obj.t === "ident" && (ctx.env[node.obj.name] || {}).bareAll) return objE;
-      if (objKind === "bundle" && lang === "java") return objE + "." + name + "()";
+      if (objKind === "bundle" && lang === "java") return objE + "." + safeName(name, lang) + "()";
       return objE + "." + name;
     }
     case "index": {
@@ -694,6 +735,11 @@ function emitE(node, ctx) {
               r = "new List<" + tType(clt.slice(4), "cs") + ">()";
             if (node.l.t === "list" && node.l.items.length === 0 && crt.indexOf("lst ") === 0 && crt !== "lst any")
               l = "new List<" + tType(crt.slice(4), "cs") + ">()";
+            /* A prev. read emits a nullable typed getter, so the
+               native ?? applies directly — single evaluation, and
+               int? ?? int is int (the prim ternary below would
+               stay int? and not assign). */
+            if (prevChainParts(node.l)) return "(" + l + " ?? " + r + ")";
             if (ncoPrimExpr(node.l, ctx)) return "((object)(" + l + ") != null ? " + l + " : " + r + ")";
           }
           return "(" + l + " ?? " + r + ")";
@@ -1042,6 +1088,10 @@ function callEntryFor(callNode, ctx) {
    multi-out call), and anything unresolvable is "any". */
 function typeOfExpr(e, ctx) {
   if (!e || typeof e !== "object") return "any";
+  if ((e.t === "member" || e.t === "index") && ctx.prevCatalog) {
+    var ppT = prevChainParts(e);
+    if (ppT) return prevRefType(ppT, ctx.prevCatalog, ctx.registry);
+  }
   switch (e.t) {
     case "str": return "str";
     case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
@@ -1061,7 +1111,23 @@ function typeOfExpr(e, ctx) {
       return "any";
     }
     case "index": { var ot = typeOfExpr(e.obj, ctx); if (ot === "str") return "str"; if (ot.indexOf("lst ") === 0) return ot.slice(4); return "any"; }
-    case "member": if (e.name === "len") return "int"; if (e.name === "parse") return "lst row"; return "any";
+    case "member": {
+      if (e.name === "len") return "int";
+      if (e.name === "parse") return "lst row";
+      var envE = e.obj.t === "ident" ? ctx.env[e.obj.name] : null;
+      if (envE && envE.kind === "bundle" && envE.ports) {
+        var bpE = null;
+        envE.ports.forEach(function (pp) { if (pp.name === e.name) bpE = pp; });
+        if (bpE) return bpE.type;
+      }
+      var objT = typeOfExpr(e.obj, ctx);
+      if (objT && objT.indexOf(".") > 0 && objT.indexOf(" ") < 0 && ctx.registry && ctx.registry[objT]) {
+        var clsE = ctx.registry[objT], fldE = null;
+        (clsE.fields || []).forEach(function (ff) { if (ff.name === e.name) fldE = ff; });
+        if (fldE) return fldE.type;
+      }
+      return "any";
+    }
     case "cast": return e.target || "any";
     case "call": { var en = callEntryFor(e, ctx); if (en && en.outPorts.length === 1) return en.outPorts[0].type; if (en && en.outPorts.length > 1) return "bundle"; return "any"; }
     case "listpop": { var pt = typeOfExpr(e.obj, ctx); return pt.indexOf("lst ") === 0 ? pt.slice(4) : "any"; }
@@ -1118,7 +1184,14 @@ function emitBlock(stmts, em, ctx, ind) { stmts.forEach(function (s) { emitStmt(
    targets keep the source name. Applied at every place a user
    identifier is emitted; internal env/declared tracking stays
    keyed by the source name. */
+var JAVA_RESERVED = { abstract: 1, assert: 1, boolean: 1, break: 1, byte: 1, case: 1, catch: 1, char: 1, class: 1, const: 1, continue: 1, default: 1, do: 1, double: 1, else: 1, enum: 1, extends: 1, final: 1, finally: 1, float: 1, for: 1, goto: 1, if: 1, implements: 1, import: 1, instanceof: 1, int: 1, interface: 1, long: 1, native: 1, new: 1, package: 1, private: 1, protected: 1, public: 1, return: 1, short: 1, static: 1, strictfp: 1, super: 1, switch: 1, synchronized: 1, this: 1, throw: 1, throws: 1, transient: 1, try: 1, void: 1, volatile: 1, while: 1, var: 1, record: 1, yield: 1 };
 function safeName(name, lang) {
+  /* A CShort name that is a Java keyword (the shipped
+     demo.play_game out port is literally `final`) gets a
+     trailing underscore in Java output only — variable, record
+     component, and accessor alike; the snapshot key and the
+     other targets keep the source name. */
+  if (lang === "java" && JAVA_RESERVED[name]) return name + "_";
   if (lang === "cs" && name === "checked") return "checked1";
   /* Decision 14: _cs_nco is the Python ?? temp (see javaNcoEmit
      above); a user variable of that name is renamed in Python
@@ -1194,7 +1267,7 @@ function emitAll(stmt, em, ctx, ind) {
        directly (spec §13), not a bundle — there is no .<port> to
        read off it. The old code emitted `g_one.greeting()` /
        `g_one.greeting` on a bare String in every target. */
-    var acc = entry.outPorts.length === 1 ? one : (lang === "java" ? one + "." + p.name + "()" : one + "." + p.name);
+    var acc = entry.outPorts.length === 1 ? one : (lang === "java" ? one + "." + safeName(p.name, lang) + "()" : one + "." + p.name);
     if (lang === "cs") em.add(coll[p.name] + ".Add(" + acc + ");", stmt.line, bi);
     else if (lang === "py") em.add(coll[p.name] + ".append(" + acc + ")", stmt.line, bi);
     else if (lang === "js") em.add(coll[p.name] + ".push(" + acc + ");", stmt.line, bi);
@@ -1268,6 +1341,8 @@ function emitStmt(stmt, em, ctx, ind) {
   var lang = ctx.lang, term = lang === "py" ? "" : ";";
   switch (stmt.t) {
     case "assign": {
+      if (ctx.prevHost && scanPrevCallees([stmt.expr], ctx).length)
+        em.add(ctx.lang === "py" ? "prev_host_next(" + JSON.stringify(stmt.name) + ")" : ctx.lang === "js" ? "prevHostNext(" + JSON.stringify(stmt.name) + ");" : ctx.lang === "java" ? "PrevHost.next(" + JSON.stringify(stmt.name) + ");" : "PrevHost.Next(" + JSON.stringify(stmt.name) + ");", stmt.line, ind);
       if (stmt.expr.t === "call" && stmt.expr.all) { emitAll(stmt, em, ctx, ind); return; }
       var prevKind = ctx.env[stmt.name] || null;
       if (stmt.expr.t === "call") ctx.env[stmt.name] = bundleKindFor(stmt.expr, ctx);
@@ -1374,6 +1449,9 @@ function emitStmt(stmt, em, ctx, ind) {
     }
     case "expr": em.add(emitE(stmt.expr, ctx) + term, stmt.line, ind); return;
     case "ret": {
+      /* Decision 23: this run's artifacts become the instance's
+         new prev. before returning (bare ret: outs as assigned). */
+      if (ctx.usesPrev) em.add(prevWriteEmit(ctx), stmt.line, ind);
       var outs = ctx.file.outPorts;
       /* Decision 11: a bare ret returns the declared outs, in
          declared order — the bundle is built from the out ports
@@ -1432,44 +1510,105 @@ function emitStmt(stmt, em, ctx, ind) {
       if (lang !== "py") em.add("}", stmt.line, ind);
       return;
     }
-    case "feh": {
-      var list = emitE(stmt.list, ctx);
-      var lk = stmt.list.t === "ident" ? (ctx.env[stmt.list.name] || {}) : {};
-      ctx.env[stmt.varName] = { kind: lk.elemKind || "scalar" };
-      ctx.declared[stmt.varName] = true;
-      if (lang === "py") em.add("for " + safeName(stmt.varName, lang) + " in " + list + ":", stmt.line, ind);
-      else if (lang === "js") em.add("for (const " + safeName(stmt.varName, lang) + " of " + list + ") {", stmt.line, ind);
-      else if (lang === "java") em.add("for (var " + safeName(stmt.varName, lang) + " : " + list + ") {", stmt.line, ind);
-      else em.add("foreach (var " + safeName(stmt.varName, lang) + " in " + list + ") {", stmt.line, ind);
-      emitBlock(stmt.block, em, ctx, ind + 1);
-      if (lang !== "py") em.add("}", stmt.line, ind);
-      return;
-    }
-    case "for": {
-      var initStr, stepStr;
-      if (stmt.init.t === "assign") { initStr = (ctx.declared[stmt.init.name] ? "" : (lang === "py" ? "" : "var ")) + safeName(stmt.init.name, lang) + " = " + emitE(stmt.init.expr, ctx); ctx.declared[stmt.init.name] = true; ctx.env[stmt.init.name] = { kind: "scalar" }; }
-      else initStr = emitE(stmt.init.expr, ctx);
-      if (stmt.step.t === "assign") stepStr = safeName(stmt.step.name, lang) + " = " + emitE(stmt.step.expr, ctx);
-      else if (stmt.step.t === "expr") stepStr = emitE(stmt.step.expr, ctx);
-      else stepStr = "";
-      var cond = emitE(stmt.cond, ctx);
-      if (lang === "py") {
-        em.add(initStr, stmt.line, ind);
-        em.add("while " + cond + ":", stmt.line, ind);
-        emitBlock(stmt.block, em, ctx, ind + 1);
-        if (stepStr) em.add(stepStr, stmt.line, ind + 1);
-      } else {
-        em.add("for (" + initStr + "; " + cond + "; " + stepStr + ") {", stmt.line, ind);
-        emitBlock(stmt.block, em, ctx, ind + 1);
-        em.add("}", stmt.line, ind);
+    /* Decision 21 loops in generated code: while / for-each /
+       for in every target, loop variable local. A pipp loop
+       carries the threshold guard (default 1,000,000, or its max
+       argument) — generated code cannot pause for a person, so
+       hitting it throws naming the loop and threshold. A named
+       loop records each iteration (loop variable, body steps,
+       rebound outer variables) into its iterations list, which
+       is what prev.<loop>[i] reads next run. */
+    case "feh": case "for": case "whl": {
+      var isPippLoop = ctx.file && ctx.file.kind === "pipp";
+      var guardName = null, thresholdE = null;
+      if (isPippLoop || stmt.maxExpr) {
+        ctx.loopSeq = (ctx.loopSeq || 0) + 1;
+        guardName = "_loop" + ctx.loopSeq;
+        thresholdE = stmt.maxExpr ? emitE(stmt.maxExpr, ctx) : "1000000";
+        if (lang === "py") em.add(guardName + " = 0", stmt.line, ind);
+        else if (lang === "java") em.add("int " + guardName + " = 0;", stmt.line, ind);
+        else em.add((lang === "js" ? "let " : "var ") + guardName + " = 0;", stmt.line, ind);
       }
-      return;
-    }
-    case "whl": {
+      if (stmt.loopName) {
+        var ln = safeName(stmt.loopName, lang);
+        if (lang === "py") em.add(ln + " = []", stmt.line, ind);
+        else if (lang === "js") em.add("let " + ln + " = [];", stmt.line, ind);
+        else if (lang === "java") em.add("List<Object> " + ln + " = new ArrayList<>();", stmt.line, ind);
+        else em.add("var " + ln + " = new List<dynamic>();", stmt.line, ind);
+        ctx.declared[stmt.loopName] = true;
+        ctx.env[stmt.loopName] = { kind: "lst", elemKind: "row" };
+      }
+      function loopGuard() {
+        if (!guardName) return;
+        var label = stmt.loopName || "loop";
+        var msg = JSON.stringify("Loop " + label + " hit its threshold of ");
+        if (lang === "py") {
+          em.add(guardName + " += 1", stmt.line, ind + 1);
+          em.add("if " + guardName + " > " + thresholdE + ":", stmt.line, ind + 1);
+          em.add("raise Exception(" + msg + " + str(" + thresholdE + ") + ' iterations — raise max in the loop header if this simulation legitimately needs more turns')", stmt.line, ind + 2);
+        } else if (lang === "java") {
+          em.add("if (++" + guardName + " > " + thresholdE + ") throw new RuntimeException(" + msg + " + " + thresholdE + " + \" iterations — raise max in the loop header if this simulation legitimately needs more turns\");", stmt.line, ind + 1);
+        } else if (lang === "cs") {
+          em.add("if (++" + guardName + " > " + thresholdE + ") throw new Exception(" + msg + " + " + thresholdE + " + \" iterations — raise max in the loop header if this simulation legitimately needs more turns\");", stmt.line, ind + 1);
+        } else {
+          em.add("if (++" + guardName + " > " + thresholdE + ") throw new Error(" + msg + " + " + thresholdE + " + \" iterations — raise max in the loop header if this simulation legitimately needs more turns\");", stmt.line, ind + 1);
+        }
+      }
+      function loopAppend() {
+        if (!stmt.loopName) return;
+        var ln2 = safeName(stmt.loopName, lang);
+        var iterMap = mapLiteralEmit(iterationEntriesEmit(stmt, ctx), ctx);
+        if (lang === "py") em.add(ln2 + ".append(" + iterMap + ")", stmt.line, ind + 1);
+        else if (lang === "js") em.add(ln2 + ".push(" + iterMap + ");", stmt.line, ind + 1);
+        else if (lang === "java") em.add(ln2 + ".add(" + iterMap + ");", stmt.line, ind + 1);
+        else em.add(ln2 + ".Add(" + iterMap + ");", stmt.line, ind + 1);
+      }
+      if (stmt.t === "feh") {
+        var list = emitE(stmt.list, ctx);
+        var lk = stmt.list.t === "ident" ? (ctx.env[stmt.list.name] || {}) : {};
+        var fehType = (ctx.varTypes || {})[stmt.varName];
+        ctx.env[stmt.varName] = fehType ? kindFromTypeStr(fehType) : { kind: lk.elemKind || "scalar", elemType: lk.elemType };
+        ctx.declared[stmt.varName] = true;
+        if (lang === "py") em.add("for " + safeName(stmt.varName, lang) + " in " + list + ":", stmt.line, ind);
+        else if (lang === "js") em.add("for (const " + safeName(stmt.varName, lang) + " of " + list + ") {", stmt.line, ind);
+        else if (lang === "java") em.add("for (var " + safeName(stmt.varName, lang) + " : " + list + ") {", stmt.line, ind);
+        else em.add("foreach (var " + safeName(stmt.varName, lang) + " in " + list + ") {", stmt.line, ind);
+        loopGuard();
+        emitBlock(stmt.block, em, ctx, ind + 1);
+        loopAppend();
+        if (lang !== "py") em.add("}", stmt.line, ind);
+        return;
+      }
+      if (stmt.t === "for") {
+        var initStr, stepStr;
+        if (stmt.init.t === "assign") { initStr = (ctx.declared[stmt.init.name] ? "" : (lang === "py" ? "" : "var ")) + safeName(stmt.init.name, lang) + " = " + emitE(stmt.init.expr, ctx); ctx.declared[stmt.init.name] = true; ctx.env[stmt.init.name] = { kind: "scalar" }; }
+        else initStr = emitE(stmt.init.expr, ctx);
+        if (stmt.step.t === "assign") stepStr = safeName(stmt.step.name, lang) + " = " + emitE(stmt.step.expr, ctx);
+        else if (stmt.step.t === "expr") stepStr = emitE(stmt.step.expr, ctx);
+        else stepStr = "";
+        var cond = emitE(stmt.cond, ctx);
+        if (lang === "py") {
+          em.add(initStr, stmt.line, ind);
+          em.add("while " + cond + ":", stmt.line, ind);
+          loopGuard();
+          emitBlock(stmt.block, em, ctx, ind + 1);
+          loopAppend();
+          if (stepStr) em.add(stepStr, stmt.line, ind + 1);
+        } else {
+          em.add("for (" + initStr + "; " + cond + "; " + stepStr + ") {", stmt.line, ind);
+          loopGuard();
+          emitBlock(stmt.block, em, ctx, ind + 1);
+          loopAppend();
+          em.add("}", stmt.line, ind);
+        }
+        return;
+      }
       var wc = emitE(stmt.cond, ctx);
       if (lang === "py") em.add("while " + wc + ":", stmt.line, ind);
       else em.add("while (" + wc + ") {", stmt.line, ind);
+      loopGuard();
       emitBlock(stmt.block, em, ctx, ind + 1);
+      loopAppend();
       if (lang !== "py") em.add("}", stmt.line, ind);
       return;
     }
@@ -1724,6 +1863,7 @@ function collectVarTypes(file, ctx) {
     if (e.t === "listpop") { var ek2 = elemOfListKind(kindOf(e.obj)); return ek2 || "any"; }
     if (e.t === "index") { var ok = kindOf(e.obj); if (ok === "str") return "str"; var oe = elemOfListKind(ok); return oe || "any"; }
     if (e.t === "wth") return kindOf(e.obj);
+    if ((e.t === "member" || e.t === "index") && ctx.prevCatalog) { var ppK = prevChainParts(e); if (ppK) return prevRefType(ppK, ctx.prevCatalog, ctx.registry); }
     if (e.t === "member" && e.name === "parse") return "lst row";
     if (e.t === "member" && e.name === "len") return "int";
     if (e.t === "member") return "any";
@@ -1759,16 +1899,16 @@ function collectVarTypes(file, ctx) {
   function walkStmts(stmts) {
     (stmts || []).forEach(function (s) {
       if (!s) return;
-      if (s.t === "assign") { var nk = s.declType || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; kinds[s.name] = nk; }
+      if (s.t === "assign") { var nk = s.declType || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; if (!s.declType && nk === "any" && kinds[s.name] && kinds[s.name] !== "any") nk = kinds[s.name]; kinds[s.name] = nk; }
       else if (s.t === "listop") { var ak3 = kindOf(s.expr); if (ak3 === "lst ?" && s.expr.t === "ident" && elems[s.expr.name]) ak3 = "lst " + elems[s.expr.name]; if (ak3 && ak3 !== "any" && ak3 !== "bundle") { elems[s.name] = ak3; if (s.expr.t === "ident") elemSrc[s.name] = s.expr.name; } return; }
-      else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); if (ek) kinds[s.varName] = ek; walkStmts(s.block); return; }
+      else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); if (ek) kinds[s.varName] = ek; if (s.loopName) kinds[s.loopName] = "lst any"; walkStmts(s.block); return; }
       else if (s.t === "expr" && s.expr && s.expr.t === "call" && s.expr.callee && s.expr.callee.t === "member" && s.expr.callee.name === "add" && s.expr.callee.obj && s.expr.callee.obj.t === "ident" && s.expr.args.length) {
         var ak = kindOf(s.expr.args[0].value);
         if (ak && ak !== "any" && ak !== "bundle") elems[s.expr.callee.obj.name] = ak;
         return;
       }
       if (s.t === "if") { (s.arms || []).forEach(function (a) { walkStmts(a.block); }); walkStmts(s.elseBlock); }
-      else if (s.t === "for" || s.t === "whl" || s.t === "try") { walkStmts(s.block); walkStmts(s.catchBlock); walkStmts(s.finBlock); }
+      else if (s.t === "for" || s.t === "whl" || s.t === "try") { if (s.loopName) kinds[s.loopName] = "lst any"; walkStmts(s.block); walkStmts(s.catchBlock); walkStmts(s.finBlock); }
       else if (s.t === "swi") { (s.cases || []).forEach(function (c) { walkStmts(c.block); }); walkStmts(s.defBlock); }
     });
   }
@@ -1839,11 +1979,12 @@ function csListElemFor(name, ctx) {
    its first assignment (hoistDeclText), so every assignment then
    emits as a plain assignment, exactly the interpreter's scoping. */
 function collectHoisted(file, ctx) {
-  var first = {}, order = [], fehVars = {};
+  var first = {}, order = [], fehVars = {}, loopNames = {};
   (function scan(stmts) {
     (stmts || []).forEach(function (s) {
       if (!s) return;
       if (s.t === "feh") fehVars[s.varName] = true;
+      if (s.loopName) loopNames[s.loopName] = true;
       ["block", "catchBlock", "finBlock", "elseBlock", "defBlock"].forEach(function (k) { scan(s[k]); });
       (s.arms || []).forEach(function (a) { scan(a.block); });
       (s.cases || []).forEach(function (c) { scan(c.block); });
@@ -1860,7 +2001,7 @@ function collectHoisted(file, ctx) {
       else if (s.block) walk(s.block, depth + 1);
     });
   })(file.body, 0);
-  return order.filter(function (n) { var f = first[n]; return f.depth >= 1 && !f.all && !ctx.declared[n] && !fehVars[n]; })
+  return order.filter(function (n) { var f = first[n]; return f.depth >= 1 && !f.all && !ctx.declared[n] && !fehVars[n] && !loopNames[n]; })
     .map(function (n) { return { name: n, expr: first[n].expr }; });
 }
 function hoistDeclText(h, ctx) {
@@ -2317,6 +2458,373 @@ function transpileClass(file, lang, registry) {
   res.fileId = file.id;
   return res;
 }
+/* Decision 23: the prev. host helper, emitted only into a file
+   that reads prev. (or calls a pipp that does, so the instance
+   path can be keyed). Target-native name in every target, never
+   a CShort namespace identifier. It owns artifact-history
+   persistence for generated code: read the previous snapshot at
+   run start (frozen for the run), write this run's at the end,
+   keyed by instance path (call path + step segment). Plain
+   mapps and pipps emit exactly as before — no host, no wrap. */
+var PREV_HELP = {
+  js: [
+    "var _prevStack = globalThis.__tlrmPrevStack || (globalThis.__tlrmPrevStack = []);",
+    "var _prevPendingBox = globalThis.__tlrmPrevPending || (globalThis.__tlrmPrevPending = { value: null });",
+    "function _prevStore() {",
+    "  try { if (typeof require === 'function') { const fs = require('fs'); const f = '.tlrm-prev.json'; return { load: () => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return {}; } }, save: (d) => fs.writeFileSync(f, JSON.stringify(d)) }; } } catch (e) {}",
+    "  try { if (typeof localStorage !== 'undefined') return { load: () => { try { return JSON.parse(localStorage.getItem('tlrm.prev') || '{}'); } catch (e) { return {}; } }, save: (d) => localStorage.setItem('tlrm.prev', JSON.stringify(d)) }; } catch (e) {}",
+    "  const g = typeof globalThis !== 'undefined' ? globalThis : {};",
+    "  if (!g.__tlrmPrev) g.__tlrmPrev = {};",
+    "  return { load: () => g.__tlrmPrev, save: (d) => { g.__tlrmPrev = d; } };",
+    "}",
+    "function prevHostNext(step) { _prevPendingBox.value = step; }",
+    "function prevHostEnter(id) {",
+    "  const seg = _prevPendingBox.value; _prevPendingBox.value = null;",
+    "  const parent = _prevStack.length ? _prevStack[_prevStack.length - 1] : null;",
+    "  const path = parent ? parent.concat(seg ? [seg, id] : [id]) : [id];",
+    "  _prevStack.push(path);",
+    "  return path.join('/');",
+    "}",
+    "function prevHostExit() { _prevStack.pop(); }",
+    "function prevHostRead(key) { const d = _prevStore().load(); return (d && d[key]) || {}; }",
+    "function prevHostWrite(key, snapshot) { const st = _prevStore(); const d = st.load() || {}; d[key] = snapshot; st.save(d); }",
+    "function prevHostGet(prev, ...parts) {",
+    "  let cur = prev;",
+    "  for (const p of parts) {",
+    "    if (cur === null || cur === undefined) return null;",
+    "    if (Array.isArray(cur)) { if (typeof p !== 'number' || p < 0 || p >= cur.length) return null; cur = cur[p]; continue; }",
+    "    if (typeof cur === 'object') { cur = Object.prototype.hasOwnProperty.call(cur, p) ? cur[p] : null; continue; }",
+    "    return null;",
+    "  }",
+    "  return cur === undefined ? null : cur;",
+    "}"
+  ],
+  py: [
+    "import json as _prev_json, os as _prev_os",
+    "_prev_stack = []",
+    "_prev_pending = [None]",
+    "def _prev_load():",
+    "    try:",
+    "        with open('.tlrm-prev.json', 'r', encoding='utf-8') as _f:",
+    "            return _prev_json.load(_f)",
+    "    except Exception:",
+    "        return {}",
+    "def _prev_save(data):",
+    "    with open('.tlrm-prev.json', 'w', encoding='utf-8') as _f:",
+    "        _prev_json.dump(data, _f)",
+    "def prev_host_next(step):",
+    "    _prev_pending[0] = step",
+    "def prev_host_enter(pid):",
+    "    seg = _prev_pending[0]",
+    "    _prev_pending[0] = None",
+    "    parent = _prev_stack[-1] if _prev_stack else None",
+    "    path = parent + ([seg, pid] if seg else [pid]) if parent else [pid]",
+    "    _prev_stack.append(path)",
+    "    return '/'.join(path)",
+    "def prev_host_exit():",
+    "    _prev_stack.pop()",
+    "def prev_host_read(key):",
+    "    return _prev_load().get(key) or {}",
+    "def prev_host_write(key, snapshot):",
+    "    data = _prev_load()",
+    "    data[key] = snapshot",
+    "    _prev_save(data)",
+    "def prev_host_get(prev, *parts):",
+    "    cur = prev",
+    "    for p in parts:",
+    "        if cur is None:",
+    "            return None",
+    "        if isinstance(cur, list):",
+    "            if not isinstance(p, int) or p < 0 or p >= len(cur):",
+    "                return None",
+    "            cur = cur[p]",
+    "        elif isinstance(cur, dict):",
+    "            cur = cur.get(p)",
+    "        else:",
+    "            return None",
+    "    return cur"
+  ],
+  java: [
+    "class PrevHost {",
+    "  static final java.util.List<java.util.List<String>> stack = new java.util.ArrayList<>();",
+    "  static String pending = null;",
+    "  static final String FILE = \".tlrm-prev.ser\";",
+    "  @SuppressWarnings(\"unchecked\")",
+    "  static java.util.Map<String, Object> load() {",
+    "    try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.FileInputStream(FILE))) {",
+    "      return (java.util.Map<String, Object>) in.readObject();",
+    "    } catch (Exception e) { return new java.util.HashMap<>(); }",
+    "  }",
+    "  static void save(java.util.Map<String, Object> data) {",
+    "    try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(new java.io.FileOutputStream(FILE))) {",
+    "      out.writeObject(new java.util.HashMap<>(data));",
+    "    } catch (Exception e) { throw new RuntimeException(\"prev. history could not be written: \" + e.getMessage()); }",
+    "  }",
+    "  public static void next(String step) { pending = step; }",
+    "  public static String enter(String id) {",
+    "    String seg = pending; pending = null;",
+    "    java.util.List<String> path = new java.util.ArrayList<>();",
+    "    if (!stack.isEmpty()) { path.addAll(stack.get(stack.size() - 1)); if (seg != null) path.add(seg); }",
+    "    path.add(id);",
+    "    stack.add(path);",
+    "    return String.join(\"/\", path);",
+    "  }",
+    "  public static void exit() { stack.remove(stack.size() - 1); }",
+    "  @SuppressWarnings(\"unchecked\")",
+    "  public static java.util.Map<String, Object> read(String key) {",
+    "    Object v = load().get(key);",
+    "    return v instanceof java.util.Map ? (java.util.Map<String, Object>) v : new java.util.HashMap<>();",
+    "  }",
+    "  public static void write(String key, java.util.Map<String, Object> snapshot) {",
+    "    java.util.Map<String, Object> data = load();",
+    "    data.put(key, snapshot);",
+    "    save(data);",
+    "  }",
+    "  public static java.util.Map<String, Object> map(Object... kv) {",
+    "    java.util.Map<String, Object> m = new java.util.HashMap<>();",
+    "    for (int i = 0; i + 1 < kv.length; i += 2) m.put(String.valueOf(kv[i]), kv[i + 1]);",
+    "    return m;",
+    "  }",
+    "  public static Object get(java.util.Map<String, Object> prev, Object... parts) {",
+    "    Object cur = prev;",
+    "    for (Object p : parts) {",
+    "      if (cur == null) return null;",
+    "      if (cur instanceof java.util.List) {",
+    "        java.util.List<?> l = (java.util.List<?>) cur;",
+    "        if (!(p instanceof Number)) return null;",
+    "        int i = ((Number) p).intValue();",
+    "        if (i < 0 || i >= l.size()) return null;",
+    "        cur = l.get(i);",
+    "      } else if (cur instanceof java.util.Map) {",
+    "        cur = ((java.util.Map<?, ?>) cur).get(p);",
+    "      } else return null;",
+    "    }",
+    "    return cur;",
+    "  }",
+    "  public static Integer getInt(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : ((Number) v).intValue(); }",
+    "  public static Long getLong(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : ((Number) v).longValue(); }",
+    "  public static Double getNum(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : ((Number) v).doubleValue(); }",
+    "  public static String getStr(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : String.valueOf(v); }",
+    "  public static Boolean getBool(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : (Boolean) v; }",
+    "  @SuppressWarnings(\"unchecked\")",
+    "  public static java.util.Map<String, Object> getMap(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : (java.util.Map<String, Object>) v; }",
+    "  @SuppressWarnings(\"unchecked\")",
+    "  public static java.util.List<Object> getList(java.util.Map<String, Object> prev, Object... parts) { Object v = get(prev, parts); return v == null ? null : (java.util.List<Object>) v; }",
+    "}"
+  ],
+  cs: [
+    "static class PrevHost {",
+    "  static readonly System.Collections.Generic.List<System.Collections.Generic.List<string>> Stack = new System.Collections.Generic.List<System.Collections.Generic.List<string>>();",
+    "  static string Pending = null;",
+    "  const string FilePath = \".tlrm-prev.json\";",
+    "  static System.Collections.Generic.Dictionary<string, dynamic> Load() {",
+    "    try {",
+    "      if (!System.IO.File.Exists(FilePath)) return new System.Collections.Generic.Dictionary<string, dynamic>();",
+    "      using var doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(FilePath));",
+    "      return (System.Collections.Generic.Dictionary<string, dynamic>)Convert(doc.RootElement);",
+    "    } catch { return new System.Collections.Generic.Dictionary<string, dynamic>(); }",
+    "  }",
+    "  static dynamic Convert(System.Text.Json.JsonElement e) {",
+    "    switch (e.ValueKind) {",
+    "      case System.Text.Json.JsonValueKind.Object:",
+    "        var d = new System.Collections.Generic.Dictionary<string, dynamic>();",
+    "        foreach (var p in e.EnumerateObject()) d[p.Name] = Convert(p.Value);",
+    "        return d;",
+    "      case System.Text.Json.JsonValueKind.Array:",
+    "        var l = new System.Collections.Generic.List<dynamic>();",
+    "        foreach (var item in e.EnumerateArray()) l.Add(Convert(item));",
+    "        return l;",
+    "      case System.Text.Json.JsonValueKind.String: return e.GetString();",
+    "      case System.Text.Json.JsonValueKind.Number:",
+    "        if (e.TryGetInt64(out var n)) return n;",
+    "        return e.GetDouble();",
+    "      case System.Text.Json.JsonValueKind.True: return true;",
+    "      case System.Text.Json.JsonValueKind.False: return false;",
+    "      default: return null;",
+    "    }",
+    "  }",
+    "  static void Save(System.Collections.Generic.Dictionary<string, dynamic> data) {",
+    "    System.IO.File.WriteAllText(FilePath, System.Text.Json.JsonSerializer.Serialize(data));",
+    "  }",
+    "  public static void Next(string step) { Pending = step; }",
+    "  public static string Enter(string id) {",
+    "    string seg = Pending; Pending = null;",
+    "    var path = new System.Collections.Generic.List<string>();",
+    "    if (Stack.Count > 0) { path.AddRange(Stack[Stack.Count - 1]); if (seg != null) path.Add(seg); }",
+    "    path.Add(id);",
+    "    Stack.Add(path);",
+    "    return string.Join(\"/\", path);",
+    "  }",
+    "  public static void Exit() { Stack.RemoveAt(Stack.Count - 1); }",
+    "  public static System.Collections.Generic.Dictionary<string, dynamic> Read(string key) {",
+    "    var data = Load();",
+    "    return data.ContainsKey(key) && data[key] is System.Collections.Generic.Dictionary<string, dynamic> d ? d : new System.Collections.Generic.Dictionary<string, dynamic>();",
+    "  }",
+    "  public static void Write(string key, System.Collections.Generic.Dictionary<string, dynamic> snapshot) {",
+    "    var data = Load();",
+    "    data[key] = snapshot;",
+    "    Save(data);",
+    "  }",
+    "  public static dynamic Get(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) {",
+    "    dynamic cur = prev;",
+    "    foreach (var p in parts) {",
+    "      if (cur == null) return null;",
+    "      if (cur is System.Collections.IList list) {",
+    "        if (!(p is int) && !(p is long)) return null;",
+    "        int i = System.Convert.ToInt32(p);",
+    "        if (i < 0 || i >= list.Count) return null;",
+    "        cur = list[i];",
+    "      } else if (cur is System.Collections.IDictionary dict) {",
+    "        cur = dict.Contains(p) ? dict[p] : null;",
+    "      } else return null;",
+    "    }",
+    "    return cur;",
+    "  }",
+    "  public static int? GetInt(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? (int?)null : System.Convert.ToInt32(v); }",
+    "  public static long? GetLong(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? (long?)null : System.Convert.ToInt64(v); }",
+    "  public static double? GetNum(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? (double?)null : System.Convert.ToDouble(v); }",
+    "  public static string GetStr(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? null : System.Convert.ToString(v); }",
+    "  public static bool? GetBool(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? (bool?)null : (bool)v; }",
+    "  public static System.Collections.Generic.Dictionary<string, dynamic> GetMap(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? null : (System.Collections.Generic.Dictionary<string, dynamic>)v; }",
+    "  public static System.Collections.Generic.List<dynamic> GetList(System.Collections.Generic.Dictionary<string, dynamic> prev, params object[] parts) { dynamic v = Get(prev, parts); return v == null ? null : (System.Collections.Generic.List<dynamic>)v; }",
+    "}"
+  ]
+};
+function scanPrevUse(node) {
+  var found = false;
+  (function walk(n) {
+    if (found || !n || typeof n !== "object") return;
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    if ((n.t === "member" || n.t === "index") && prevChainParts(n)) { found = true; return; }
+    Object.keys(n).forEach(function (k) { walk(n[k]); });
+  })(node);
+  return found;
+}
+function entryUsesPrev(entry) {
+  return !!(entry && entry.kind === "pipp" && scanPrevUse(entry.body));
+}
+function scanPrevCallees(stmts, ctx) {
+  var found = [];
+  (function walk(n) {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    if (n.t === "call") {
+      var en = null;
+      try { en = findEntry(flattenCallee(n.callee), ctx); } catch (e) { en = null; }
+      if (en && entryUsesPrev(en)) found.push(en);
+    }
+    Object.keys(n).forEach(function (k) { walk(n[k]); });
+  })(stmts);
+  return found;
+}
+function prevGetEmit(node, ctx) {
+  var parts = prevChainParts(node);
+  var lang = ctx.lang;
+  var args = parts.map(function (pt) {
+    return pt.kind === "member" ? JSON.stringify(pt.name) : emitE(pt.expr, ctx);
+  }).join(", ");
+  var type = ctx.prevCatalog ? prevRefType(parts, ctx.prevCatalog, ctx.registry) : "any";
+  if (lang === "py") return "prev_host_get(prev, " + args + ")";
+  if (lang === "js") return "prevHostGet(prev, " + args + ")";
+  if (lang === "java") {
+    var jm = type === "str" || type === "chr" ? "getStr"
+      : type === "bln" ? "getBool"
+      : type === "lng" || type === "ulg" ? "getLong"
+      : type === "num" || type === "dbl" || type === "flt" || type === "dec" ? "getNum"
+      : type.indexOf("lst ") === 0 ? "getList"
+      : (type === "row" || type === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "getMap"
+      : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(type) >= 0 ? "getInt" : "get";
+    return "PrevHost." + jm + "(prev, " + args + ")";
+  }
+  var cm = type === "str" || type === "chr" ? "GetStr"
+    : type === "bln" ? "GetBool"
+    : type === "lng" || type === "ulg" ? "GetLong"
+    : type === "num" || type === "dbl" || type === "flt" || type === "dec" ? "GetNum"
+    : type.indexOf("lst ") === 0 ? "GetList"
+    : (type === "row" || type === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "GetMap"
+    : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(type) >= 0 ? "GetInt" : "Get";
+  return "PrevHost." + cm + "(prev, " + args + ")";
+}
+function mapLiteralEmit(entries, ctx) {
+  var lang = ctx.lang;
+  if (lang === "js") return "{ " + entries.map(function (e) { return JSON.stringify(e.name) + ": " + e.expr; }).join(", ") + " }";
+  if (lang === "py") return "{" + entries.map(function (e) { return JSON.stringify(e.name) + ": " + e.expr; }).join(", ") + "}";
+  if (lang === "cs") return "new Dictionary<string, dynamic> { " + entries.map(function (e) { return "[" + JSON.stringify(e.name) + "] = " + e.expr; }).join(", ") + " }";
+  if (ctx.prevHost) return "PrevHost.map(" + entries.map(function (e) { return JSON.stringify(e.name) + ", " + e.expr; }).join(", ") + ")";
+  return "new HashMap<String, Object>() {{ " + entries.map(function (e) { return "put(" + JSON.stringify(e.name) + ", " + e.expr + ");"; }).join(" ") + " }}";
+}
+function bundleMapEmit(varName, entry, all, ctx) {
+  var lang = ctx.lang, v = safeName(varName, lang);
+  if (!entry) return v;
+  var entries = entry.outPorts.map(function (p) {
+    var acc;
+    if (entry.outPorts.length === 1 && !all) acc = v;
+    else if (lang === "java") acc = v + "." + safeName(p.name, lang) + "()";
+    else if (lang === "cs" && entry.outPorts.length === 1 && all) acc = v;
+    else acc = v + "." + p.name;
+    return { name: p.name, expr: acc };
+  });
+  return mapLiteralEmit(entries, ctx);
+}
+function snapshotEntriesEmit(ctx) {
+  var byName = {}, order = [];
+  function put(name, expr) { if (!byName[name]) order.push(name); byName[name] = expr; }
+  function walk(stmts) {
+    (stmts || []).forEach(function (st) {
+      if (!st) return;
+      if (st.t === "assign" && st.expr && st.expr.t === "call") {
+        var en = null;
+        try { en = findEntry(flattenCallee(st.expr.callee), ctx); } catch (e) { en = null; }
+        if (!en && st.expr.callee.t === "member" && st.expr.callee.obj.t === "ident") {
+          var rk = (ctx.varTypes || {})[st.expr.callee.obj.name] || null;
+          if (rk && rk.indexOf(".") > 0 && rk.indexOf(" ") < 0) en = ctx.registry[rk + "." + st.expr.callee.name] || null;
+        }
+        put(st.name, bundleMapEmit(st.name, en, !!st.expr.all, ctx));
+        return;
+      }
+      if ((st.t === "whl" || st.t === "feh" || st.t === "for") && st.loopName) {
+        put(st.loopName, safeName(st.loopName, ctx.lang));
+        return;
+      }
+      if (st.t === "if") { st.arms.forEach(function (a) { walk(a.block); }); walk(st.elseBlock); }
+      if (st.t === "try") { walk(st.block); walk(st.catchBlock); }
+    });
+  }
+  walk(ctx.file.body);
+  ctx.file.outPorts.forEach(function (p) { put(p.name, safeName(p.name, ctx.lang)); });
+  return order.map(function (n) { return { name: n, expr: byName[n] }; });
+}
+function prevWriteEmit(ctx) {
+  var snap = mapLiteralEmit(snapshotEntriesEmit(ctx), ctx);
+  if (ctx.lang === "py") return "prev_host_write(_prev_key, " + snap + ")";
+  if (ctx.lang === "js") return "prevHostWrite(_prevKey, " + snap + ");";
+  if (ctx.lang === "java") return "PrevHost.write(_prevKey, " + snap + ");";
+  return "PrevHost.Write(_prevKey, " + snap + ");";
+}
+function iterationEntriesEmit(stmt, ctx) {
+  var byName = {}, order = [];
+  function put(name, expr) { if (!byName[name]) order.push(name); byName[name] = expr; }
+  if (stmt.t === "feh") put(stmt.varName, safeName(stmt.varName, ctx.lang));
+  if (stmt.t === "for" && stmt.init && stmt.init.t === "assign") put(stmt.init.name, safeName(stmt.init.name, ctx.lang));
+  (stmt.block || []).forEach(function (st) {
+    if (!st) return;
+    if (st.t === "assign") {
+      if (st.expr && st.expr.t === "call") {
+        var en = null;
+        try { en = findEntry(flattenCallee(st.expr.callee), ctx); } catch (e) { en = null; }
+        if (!en && st.expr.callee.t === "member" && st.expr.callee.obj.t === "ident") {
+          var rk = (ctx.varTypes || {})[st.expr.callee.obj.name] || null;
+          if (rk && rk.indexOf(".") > 0 && rk.indexOf(" ") < 0) en = ctx.registry[rk + "." + st.expr.callee.name] || null;
+        }
+        put(st.name, bundleMapEmit(st.name, en, !!st.expr.all, ctx));
+      } else put(st.name, safeName(st.name, ctx.lang));
+      return;
+    }
+    if ((st.t === "whl" || st.t === "feh" || st.t === "for") && st.loopName) put(st.loopName, safeName(st.loopName, ctx.lang));
+    if (st.t === "listop" || st.t === "dynassign") put(st.name, safeName(st.name, ctx.lang));
+  });
+  return order.map(function (n) { return { name: n, expr: byName[n] }; });
+}
 function transpileFile(file, lang, registry) {
   if (file.kind === "parm") throw CSError("A parm is a run configuration, not code — transpile the mapp or pipp it runs instead", 1);
   if (file.kind === "cls") return transpileClass(file, lang, registry);
@@ -2344,7 +2852,15 @@ function transpileFile(file, lang, registry) {
   var srcText = srcEntry ? (sessionOverrides[file.id] || srcEntry.source) : "";
   if (/\b(asy|awt)\b/.test(srcText)) throw CSError("asy / awt are outside the supported subset for now — the transpiler rejects them plainly rather than emulating them", null);
   var em = new Em(lang);
-  var ctx = { lang: lang, registry: registry, file: file, env: {}, declared: {} };
+  var ctx = { lang: lang, registry: registry, file: file, env: {}, declared: {}, loopSeq: 0 };
+  /* Decisions 14, 21, 23: prev. catalog + host need. The host
+     is emitted only when this pipp reads prev. or calls a pipp
+     that does (so the instance path keys by call path); plain
+     files emit exactly as before. */
+  ctx.prevCatalog = file.kind === "pipp" ? buildPrevCatalog(file, registry) : null;
+  ctx.usesPrev = entryUsesPrev(file);
+  ctx.prevHost = ctx.usesPrev || (file.kind === "pipp" && scanPrevCallees(file.body, ctx).length > 0);
+  if (ctx.prevHost) { ctx.declared.prev = true; ctx.env.prev = { kind: "row" }; }
   if (file.className) {
     /* A primitive receiver (sys.str → str) types ths as the
        primitive kind, not a class instance, so member reads,
@@ -2402,6 +2918,49 @@ function transpileFile(file, lang, registry) {
   ctx.listElems = varTypes.elems;
   var hoisted = lang === "py" ? [] : collectHoisted(file, ctx);
   hoisted.forEach(function (h) { ctx.declared[h.name] = true; });
+  function emitBody(ind) {
+    if (!ctx.prevHost) { emitBlock(file.body, em, ctx, ind); return; }
+    /* The fall-off snapshot write is skipped when the body ends
+       in a bare ret (that ret writes before returning) — an
+       unreachable write after it would not compile in Java/C#. */
+    var lastStmt = file.body[file.body.length - 1];
+    var fallOffWrite = ctx.usesPrev && !(lastStmt && lastStmt.t === "ret");
+    var idLit = JSON.stringify(file.id);
+    if (lang === "py") {
+      em.add("_prev_key = prev_host_enter(" + idLit + ")", sigLine, ind);
+      if (ctx.usesPrev) em.add("prev = prev_host_read(_prev_key)", sigLine, ind);
+      em.add("try:", sigLine, ind);
+      emitBlock(file.body, em, ctx, ind + 1);
+      if (fallOffWrite) em.add(prevWriteEmit(ctx), sigLine, ind + 1);
+      em.add("finally:", sigLine, ind);
+      em.add("prev_host_exit()", sigLine, ind + 1);
+      return;
+    }
+    if (lang === "js") {
+      em.add("const _prevKey = prevHostEnter(" + idLit + ");", sigLine, ind);
+      if (ctx.usesPrev) em.add("const prev = prevHostRead(_prevKey);", sigLine, ind);
+      em.add("try {", sigLine, ind);
+      emitBlock(file.body, em, ctx, ind + 1);
+      if (fallOffWrite) em.add(prevWriteEmit(ctx), sigLine, ind + 1);
+      em.add("} finally { prevHostExit(); }", sigLine, ind);
+      return;
+    }
+    if (lang === "java") {
+      em.add("String _prevKey = PrevHost.enter(" + idLit + ");", sigLine, ind);
+      if (ctx.usesPrev) em.add("Map<String, Object> prev = PrevHost.read(_prevKey);", sigLine, ind);
+      em.add("try {", sigLine, ind);
+      emitBlock(file.body, em, ctx, ind + 1);
+      if (fallOffWrite) em.add(prevWriteEmit(ctx), sigLine, ind + 1);
+      em.add("} finally { PrevHost.exit(); }", sigLine, ind);
+      return;
+    }
+    em.add("var _prevKey = PrevHost.Enter(" + idLit + ");", sigLine, ind);
+    if (ctx.usesPrev) em.add("var prev = PrevHost.Read(_prevKey);", sigLine, ind);
+    em.add("try {", sigLine, ind);
+    emitBlock(file.body, em, ctx, ind + 1);
+    if (fallOffWrite) em.add(prevWriteEmit(ctx), sigLine, ind + 1);
+    em.add("} finally { PrevHost.Exit(); }", sigLine, ind);
+  }
   var multi = file.outPorts.length > 1;
   var resultName = file.name + "Result";
   var sigLine = 2;
@@ -2412,6 +2971,7 @@ function transpileFile(file, lang, registry) {
     em.add("using System.Dynamic;", null, 0);
     em.add("", null, 0);
     HELP.cs.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.prevHost) PREV_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     em.add("public static class " + wrapperClassOf(file) + " {", 1, 0);
     var ret = file.outPorts.length === 0 ? "void" : multi ? "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ")" : tType(file.outPorts[0].type, lang);
@@ -2422,7 +2982,7 @@ function transpileFile(file, lang, registry) {
     ctx.csRetListElem = collectRetListElems(file);
     hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
     outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
-    emitBlock(file.body, em, ctx, 2);
+    emitBody(2);
     em.add("}", sigLine, 1);
     em.add("}", null, 0);
   } else if (lang === "py") {
@@ -2432,6 +2992,7 @@ function transpileFile(file, lang, registry) {
     em.add("from decimal import Decimal", null, 0);
     em.add("", null, 0);
     HELP.py.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.prevHost) PREV_HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (multi) {
       em.add("class " + resultName + "(NamedTuple):", sigLine, 0);
       file.outPorts.forEach(function (p) { em.add(p.name + ": " + tType(p.type, lang), sigLine, 1); });
@@ -2453,15 +3014,16 @@ function transpileFile(file, lang, registry) {
     em.add("def " + defName(file, lang) + "(" + pparams + ") -> " + retA + ":", sigLine, 0);
     outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 1); });
     if (!file.body.length && !outDecls.length) em.add("pass", sigLine, 1);
-    emitBlock(file.body, em, ctx, 1);
+    emitBody(1);
   } else if (lang === "java") {
     em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     em.add("import java.util.*;", null, 0);
     em.add("", null, 0);
     HELP.java.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.prevHost) PREV_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     em.add("public class " + wrapperClassOf(file) + " {", 1, 0);
-    if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + p.name; }).join(", ") + ") {}", sigLine, 1);
+    if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ") {}", sigLine, 1);
     /* Phase 3, piece 1: one batch record per distinct `all` callee in
        this file. Each out port is widened by exactly one list level
        (spec §13: lst int -> List<Integer>, lst row -> List<List<Row>>),
@@ -2482,19 +3044,20 @@ function transpileFile(file, lang, registry) {
     em.add("public static " + jret + " " + defName(file, lang) + "(" + jparams + ") {", sigLine, 1);
     hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
     outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
-    emitBlock(file.body, em, ctx, 2);
+    emitBody(2);
     em.add("}", sigLine, 1);
     em.add("}", null, 0);
   } else {
     em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     HELP.js.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.prevHost) PREV_HELP.js.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     var jsparams = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
     if (file.className) jsparams = "ths" + (jsparams ? ", " + jsparams : "");
     em.add("function " + defName(file, lang) + "(" + jsparams + ") {", sigLine, 0);
     hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 1); });
     outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 1); });
-    emitBlock(file.body, em, ctx, 1);
+    emitBody(1);
     em.add("}", sigLine, 0);
   }
   var res = em.result();

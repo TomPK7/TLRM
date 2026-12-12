@@ -41,6 +41,26 @@ optional `max` argument (Decision 21); and the example files,
 autostyle bracket conversion, and Fresh run / Clear history
 placement as proposed (Decision 19).
 
+Built: 2026-12-12. Decisions 12–17, 19, 21, and the `prev.` half
+of Decision 23 are built (Tom approved Dec 12, 2026): `prev.`
+short and fully qualified forms with run-start snapshot, instance
+identity as workbench + call path, history in the workspace
+manifest (`pippInstances`) mirrored on the bench artifacts,
+Fresh run next to Run, Clear history per labelled instance in
+Artifacts, shipped `demo.Counter` / `demo.Counter.add` /
+`demo.play` / `demo.play_game`, named and unnamed pipp loops
+(`whl` / `feh` / `for`, bracket and indented bodies) with body
+scope, per-iteration recording, `prev.turns[3].move.step`, and
+the threshold pause (Stop / Continue; generated code throws at
+the threshold instead). As built, two notes: a failed run does
+not advance `prev.` (state changes only on success), and
+`ask.` inside a loop body is a check error — per-turn input is a
+list or a generated value, as Decision 21 requires. The ask
+connector (18b), general pause-on-exception UI (18a), and the
+ask host class remain later pieces. A class method's single out
+still reads through its bundle (`s.add(step: m).next`), as
+everywhere else in the language.
+
 Refinement: 2026-12-11. Tom refined Decision 18 later the same day:
 pause-on-exception and the ask connector were conflated and are now
 split into Decision 18a (pause-on-exception: runner error handling)

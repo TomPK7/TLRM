@@ -35,7 +35,7 @@
     return e ? e.source : "";
   }
 
-  var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick"];
+  var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick", "demo.Counter.add", "demo.play", "demo.play_game"];
 
   /* Step 12 (§5e): the alpha fixture's appends are written with
      the alpha append statement (valid app r) — the alpha spelling
@@ -244,7 +244,7 @@
     },
     {
       name: "transpiler: every starter mapp/pipp transpiles to C#, Python, Java, and JavaScript",
-      expected: "48 transpilations, each with non-empty code and a non-empty line map",
+      expected: "60 transpilations, each with non-empty code and a non-empty line map",
       run: function (reg) {
         var langs = ["cs", "py", "java", "js"];
         var okCount = 0, total = 0, failures = [];
@@ -2412,7 +2412,362 @@
         } catch (e) { fails.push("outer probe threw: " + e.message); }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "declared signature omitting an uncoverable class field errors naming 'inner' + demo.Inner (construct + transpile) · inferred parameterless same error · full construction works · explicit field default covers it · Outer cls emits full factory only, with the reason" };
       }
+    }    ,
+    {
+      name: "prev. fallback: demo.play advances turn by turn, Fresh run restarts, Clear history forgets",
+      expected: "step 3 → total 3/turns 1, step 4 → total 7/turns 2 (prev.next), Fresh run step 9 → total 9/turns 1 with history intact, cleared store step 1 → total 1/turns 1",
+      run: function (reg) {
+        var fails = [];
+        function ctx(store, extra) {
+          var c = gtCtx(reg); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          if (extra) Object.keys(extra).forEach(function (k) { c[k] = extra[k]; });
+          return c;
+        }
+        var store = makeMemoryPrevStore();
+        var b1 = invoke(reg["demo.play"], named({ step: 3 }), ctx(store), 1);
+        if (!(b1.next.total === 3 && b1.next.turns === 1)) fails.push("run1 " + JSON.stringify(b1.next));
+        var b2 = invoke(reg["demo.play"], named({ step: 4 }), ctx(store), 1);
+        if (!(b2.next.total === 7 && b2.next.turns === 2)) fails.push("run2 " + JSON.stringify(b2.next));
+        var bf = invoke(reg["demo.play"], named({ step: 9 }), ctx(store, { freshPrev: true }), 1);
+        if (!(bf.next.total === 9 && bf.next.turns === 1)) fails.push("fresh " + JSON.stringify(bf.next));
+        var keys = Object.keys(store.data);
+        if (keys.length !== 1 || keys[0] !== "wb-test|demo.play") fails.push("instance keys " + keys.join(","));
+        if (!store.data[keys[0]] || store.data[keys[0]].label !== "Test bench · demo.play") fails.push("instance label " + JSON.stringify(store.data[keys[0]] && store.data[keys[0]].label));
+        store.clear(keys[0]);
+        var b3 = invoke(reg["demo.play"], named({ step: 1 }), ctx(store), 1);
+        if (!(b3.next.total === 1 && b3.next.turns === 1)) fails.push("after clear " + JSON.stringify(b3.next));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "3/1 → 7/2 via prev.next ?? new demo.Counter() · Fresh run 9/1 · instance wb-test|demo.play labelled 'Test bench · demo.play' · clear → 1/1" };
+      }
+    },
+    {
+      name: "prev. snapshot is frozen at run start (prev.checked.bad vs this run's checked.bad)",
+      expected: "run 1: prev bad = -1 (nul fallback), this run bad = 2; run 2 with a clean deck: prev bad = 2 (frozen), this run bad = 0",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.frozen_probe"] = parseFile(
+          "ns demo\npipp frozen_probe\n  in str deck\n  out int prev_bad, int bad_now\n" +
+          "  prev_bad = prev.checked.bad.len ?? 0 - 1\n" +
+          "  checked = cards.validate_cards(csv: deck)\n" +
+          "  bad_now = checked.bad.len\n  ret\n");
+        function ctx(store) {
+          var c = gtCtx(reg2); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          return c;
+        }
+        var store = makeMemoryPrevStore();
+        var b1 = invoke(reg2["demo.frozen_probe"], named({ deck: SAMPLE_CSV }), ctx(store), 1);
+        if (!(b1.prev_bad === -1 && b1.bad_now === 2)) fails.push("run1 " + JSON.stringify(b1));
+        var b2 = invoke(reg2["demo.frozen_probe"], named({ deck: "name,cost,text,art\nEmber,3,x,e.png\n" }), ctx(store), 1);
+        if (!(b2.prev_bad === 2 && b2.bad_now === 0)) fails.push("run2 " + JSON.stringify(b2));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "prev.checked.bad.len ?? -1: -1 then frozen 2 while checked.bad reruns to 0" };
+      }
+    },
+    {
+      name: "instance separation: two steps calling demo.play, and two workbenches, keep separate prev.",
+      expected: "parent run 1: a total 3, b total 4; run 2: a total 6, b total 8; same pipp in another workbench starts at total 3",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.two_games"] = parseFile(
+          "ns demo\npipp two_games\n  out int a_total, int b_total\n" +
+          "  a = demo.play(step: 3)\n  b = demo.play(step: 4)\n" +
+          "  a_total = a.next.total\n  b_total = b.next.total\n  ret\n");
+        function ctx(store, wb) {
+          var c = gtCtx(reg2); c.warnings = []; c.workbenchId = wb; c.workbenchName = wb;
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          return c;
+        }
+        var store = makeMemoryPrevStore();
+        var b1 = invoke(reg2["demo.two_games"], [], ctx(store, "wb1"), 1);
+        if (!(b1.a_total === 3 && b1.b_total === 4)) fails.push("run1 " + JSON.stringify(b1));
+        var b2 = invoke(reg2["demo.two_games"], [], ctx(store, "wb1"), 1);
+        if (!(b2.a_total === 6 && b2.b_total === 8)) fails.push("run2 " + JSON.stringify(b2));
+        var b3 = invoke(reg2["demo.play"], named({ step: 3 }), ctx(store, "wb2"), 1);
+        if (!(b3.next.total === 3 && b3.next.turns === 1)) fails.push("wb2 play " + JSON.stringify(b3.next));
+        var keys = Object.keys(store.data).sort();
+        ["wb1|demo.two_games", "wb1|demo.two_games/a/demo.play", "wb1|demo.two_games/b/demo.play", "wb2|demo.play"].forEach(function (k) {
+          if (keys.indexOf(k) < 0) fails.push("missing instance " + k + " in " + keys.join(","));
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "a 3→6, b 4→8 (call path a/b separates instances) · wb2 demo.play fresh 3/1 · keys " + keys.join(", ") };
+      }
+    },
+    {
+      name: "prev. checker: nonexistent, ambiguous, forward reference, prev. in a mapp, positional loop reference",
+      expected: "each is a check error naming the problem; the unnamed-loop reference tells the user to name the loop",
+      run: function (reg) {
+        var fails = [];
+        function err(src) {
+          try {
+            var c = gtCtx(reg); c.warnings = [];
+            invoke(parseFile(src), src.indexOf("lst int moves") >= 0 ? named({ moves: [1] }) : [], c, 1);
+            return null;
+          } catch (e) { return e; }
+        }
+        var cases = [
+          ["ns demo\npipp p1\n  out int x\n  x = prev.nope ?? 0\n  ret\n", "prev.nope does not exist"],
+          ["ns demo\npipp p2\n  out int x\n  checked = cards.validate_cards(csv: \"a\")\n  x = prev.checked.nope ?? 0\n  ret\n", "prev.checked.nope does not exist"],
+          ["ns demo\npipp p3\n  out any next, int x\n  next = demo.count_words(txt: \"a b\")\n  x = prev.next ?? 0\n  ret\n", "ambiguous"],
+          ["ns demo\npipp p4\n  out int x\n  x = checked.bad.len\n  checked = cards.validate_cards(csv: \"a\")\n  ret\n", "not produced yet"],
+          ["ns demo\nmapp p5\n  out int x\n  x = prev.x ?? 0\n  ret\n", "only available in a pipp"],
+          ["ns demo\npipp p6\n  out int x\n  x = prev[0] ?? 0\n  ret\n", "name the loop"],
+          ["ns demo\npipp p7\n  in lst int moves\n  out int x\n  feh(move in moves)\n    y = move\n  x = prev.y ?? 0\n  ret\n", "name the loop"]
+        ];
+        cases.forEach(function (cs, i) {
+          var e = err(cs[0]);
+          if (!e) fails.push("case " + (i + 1) + " did not error");
+          else if (e.message.indexOf(cs[1]) < 0 && e.message.indexOf("must be named") < 0 && e.message.indexOf("Name the loop") < 0)
+            fails.push("case " + (i + 1) + ": " + e.message);
+          else if (e.stage !== "check") fails.push("case " + (i + 1) + " stage " + e.stage + ": " + e.message);
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "7 check errors: nonexistent out/step artifact, ambiguous prev.next, forward reference, prev. in mapp, positional prev[0], unnamed-loop body reference" };
+      }
+    },
+    {
+      name: "pipp loops: whl / feh / for, named and unnamed, bracket and indented and alpha bodies, nesting",
+      expected: "whl until is_done: total 12 in 4 turns; feh moves: 12; for sum 0..4 = 10; bracket + alpha forms agree; nested loops count 6",
+      run: function (reg) {
+        var fails = [];
+        function ctx(store) {
+          var c = gtCtx(reg); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          return c;
+        }
+        function run(src, args) {
+          return invoke(parseFile(src), named(args || {}), ctx(makeMemoryPrevStore()), 1);
+        }
+        try {
+          var bWhl = run("ns demo\npipp g1\n  out int total, int played\n  demo.Counter s as new demo.Counter()\n  turns = whl(s.is_done eq fal)\n    s = s.add(step: 3).next\n  total = s.total\n  played = turns.len\n  ret\n");
+          if (!(bWhl.total === 12 && bWhl.played === 4)) fails.push("whl " + JSON.stringify(bWhl));
+          var bFeh = run("ns demo\npipp g2\n  in lst int moves\n  out int total\n  demo.Counter s as new demo.Counter()\n  feh(move in moves) {\n    s = s.add(step: move).next\n  }\n  total = s.total\n  ret\n", { moves: [3, 4, 5] });
+          if (bFeh.total !== 12) fails.push("feh bracket " + JSON.stringify(bFeh));
+          var bFor = run("ns demo\npipp g3\n  out int total\n  int total2 as 0\n  turns = for(i as 0, i lt 5, i inc)\n    total2 = total2 + i\n  total = total2\n  ret\n");
+          if (bFor.total !== 10) fails.push("for " + JSON.stringify(bFor));
+          var bAlpha = run("ns demo\npipp g4\n  out int total\n  int acc as 0\n  turns as for q i as 0 cm i lt 5 cm i inc p d\n    acc as acc ad i\n  b\n  total as acc\n  ret\n");
+          if (bAlpha.total !== 10) fails.push("alpha for " + JSON.stringify(bAlpha));
+          var bNest = run("ns demo\npipp g5\n  out int total\n  int acc as 0\n  outer = for(i as 0, i lt 3, i inc)\n    inner = for(j as 0, j lt 2, j inc)\n      acc = acc + 1\n  total = acc\n  ret\n");
+          if (bNest.total !== 6) fails.push("nested " + JSON.stringify(bNest));
+          var bGame = invoke(reg["demo.play_game"], named({ moves: [3, 4, 5] }), ctx(makeMemoryPrevStore()), 1);
+          if (!(bGame.final.total === 12 && bGame.turns_played === 3)) fails.push("play_game " + JSON.stringify(bGame));
+        } catch (e) { fails.push("threw: " + e.message); }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "whl 12/4 turns · feh bracket 12 · for 10 · alpha for d…b 10 · nested 6 · demo.play_game 12/3" };
+      }
+    },
+    {
+      name: "loop body scope: reuse inside/outside, body-only name after loop, brk, ask. in a loop",
+      expected: "outer x survives a typed shadow inside the body; body-only reference, brk, and ask. in a loop are check errors",
+      run: function (reg) {
+        var fails = [];
+        function ctx() {
+          var c = gtCtx(reg); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          var store = makeMemoryPrevStore(); c.getPrev = store.get; c.putPrev = store.put;
+          c.instances = []; c.instancePath = []; c.loopAllowance = {}; c.ask = { who: "Ada" };
+          return c;
+        }
+        try {
+          var b = invoke(parseFile(
+            "ns demo\npipp scope_probe\n  out int x, int seen\n  int x2 as 7\n  int seen2 as 0\n" +
+            "  turns = for(i as 0, i lt 2, i inc)\n    int x2 as 99\n    seen2 = x2\n" +
+            "  x = x2\n  seen = seen2\n  ret\n"), [], ctx(), 1);
+          if (!(b.x === 7 && b.seen === 99)) fails.push("shadow " + JSON.stringify(b));
+        } catch (e) { fails.push("shadow threw: " + e.message); }
+        var cases = [
+          ["ns demo\npipp s1\n  out int x\n  turns = for(i as 0, i lt 2, i inc)\n    y = i\n  x = y\n  ret\n", "only inside the loop body"],
+          ["ns demo\npipp s2\n  out int x\n  int x2 as 0\n  turns = whl(x2 lt 3)\n    x2 = x2 + 1\n    brk\n  x = x2\n  ret\n", "only exit"],
+          ["ns demo\npipp s3\n  in lst int moves\n  out int x\n  int x2 as 0\n  turns = feh(move in moves)\n    x2 = move\n    y = ask.who\n  x = x2\n  ret\n", "fresh prompt per iteration"]
+        ];
+        cases.forEach(function (cs, i) {
+          try {
+            invoke(parseFile(cs[0]), i === 2 ? named({ moves: [1] }) : [], ctx(), 1);
+            fails.push("case " + (i + 1) + " did not error");
+          } catch (e) {
+            if (e.message.indexOf(cs[1]) < 0) fails.push("case " + (i + 1) + ": " + e.message);
+          }
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "typed shadow inside body leaves outer x = 7, seen = 99 · body-only / brk / ask-in-loop check errors" };
+      }
+    },
+    {
+      name: "per-iteration recording: trace iterations with vars and steps, failed iteration named",
+      expected: "play_game trace: loop turns, 3 iterations, s totals 3/7/12; a failing body step errors naming loop, iteration 1, step, and state",
+      run: function (reg) {
+        var fails = [];
+        function ctx(reg2, store) {
+          var c = gtCtx(reg2); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          return c;
+        }
+        var c1 = ctx(reg, makeMemoryPrevStore());
+        invoke(reg["demo.play_game"], named({ moves: [3, 4, 5] }), c1, 1);
+        var loopRec = c1.trace.filter(function (r) { return r.target === "loop"; })[0];
+        if (!loopRec) fails.push("no loop trace record");
+        else {
+          if (loopRec.loopName !== "turns" || loopRec.iterations.length !== 3) fails.push("loop rec " + loopRec.loopName + "/" + (loopRec.iterations || []).length);
+          var totals = loopRec.iterations.map(function (it) { return it.vars.s && it.vars.s.total; });
+          if (!eq(totals, [3, 7, 12])) fails.push("iteration totals " + JSON.stringify(totals));
+          if (!loopRec.iterations[0].steps.length) fails.push("iteration 0 has no body steps");
+        }
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.boom"] = parseFile("ns demo\nmapp boom\n  in int x\n  out int y\n  y = 10 / x\n  ret\n");
+        try {
+          invoke(parseFile(
+            "ns demo\npipp fail_probe\n  in lst int moves\n  out int total\n  int acc as 0\n" +
+            "  turns = feh(move in moves)\n    step = demo.boom(x: move)\n    acc = acc + step.y\n" +
+            "  total = acc\n  ret\n"), named({ moves: [2, 0, 5] }), ctx(reg2, makeMemoryPrevStore()), 1);
+          fails.push("failing loop did not error");
+        } catch (e) {
+          if (e.loopIteration !== 1) fails.push("loopIteration " + e.loopIteration);
+          if (e.message.indexOf("iteration 1") < 0 || e.message.indexOf("step step") < 0) fails.push("error text: " + e.message);
+          var fr = (e.trace || []).filter(function (r) { return r.target === "loop"; })[0];
+          if (!fr || fr.iterations[1].status !== "failed") fails.push("failed iteration not recorded");
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "turns trace 3 iterations, s totals 3/7/12 with body steps · failure at iteration 1, step step, state in the error" };
+      }
+    },
+    {
+      name: "prev.turns[3].move.step next run, missing iteration is nul",
+      expected: "run 1 records 4 turns; run 2 reads prev.turns[3].move.step = 6 and prev.turns[9].move.step ?? -1 = -1",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.next_move"] = parseFile("ns demo\nmapp next_move\n  in int move\n  out int step\n  step = move\n  ret\n");
+        reg2["demo.turn_probe"] = parseFile(
+          "ns demo\npipp turn_probe\n  in lst int moves\n  out int third, int missing, int played\n" +
+          "  demo.Counter s as prev.final ?? new demo.Counter()\n" +
+          "  third = prev.turns[3].move.step ?? 0 - 1\n" +
+          "  missing = prev.turns[9].move.step ?? 0 - 1\n" +
+          "  turns = feh(m in moves)\n    move = demo.next_move(move: m)\n    s = s.add(step: move.step).next\n" +
+          "  final2 = s\n  played = turns.len\n  ret\n");
+        /* final is read via prev.final, so it must be an out port */
+        reg2["demo.turn_probe"] = parseFile(
+          "ns demo\npipp turn_probe\n  in lst int moves\n  out demo.Counter final, int third, int missing, int played\n" +
+          "  demo.Counter s as prev.final ?? new demo.Counter()\n" +
+          "  third = prev.turns[3].move.step ?? 0 - 1\n" +
+          "  missing = prev.turns[9].move.step ?? 0 - 1\n" +
+          "  turns = feh(m in moves)\n    move = demo.next_move(move: m)\n    s = s.add(step: move.step).next\n" +
+          "  final = s\n  played = turns.len\n  ret\n");
+        function ctx(store) {
+          var c = gtCtx(reg2); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          c.getPrev = store.get; c.putPrev = store.put; c.instances = []; c.instancePath = []; c.loopAllowance = {};
+          return c;
+        }
+        var store = makeMemoryPrevStore();
+        var b1 = invoke(reg2["demo.turn_probe"], named({ moves: [3, 4, 5, 6] }), ctx(store), 1);
+        if (!(b1.third === -1 && b1.missing === -1 && b1.played === 4 && b1.final.total === 18)) fails.push("run1 " + JSON.stringify(b1));
+        var b2 = invoke(reg2["demo.turn_probe"], named({ moves: [1] }), ctx(store), 1);
+        if (!(b2.third === 6 && b2.missing === -1 && b2.final.total === 19)) fails.push("run2 " + JSON.stringify(b2));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "prev.turns[3].move.step = 6 next run · prev.turns[9]… ?? -1 = -1 · final carries 18 → 19" };
+      }
+    },
+    {
+      name: "loop threshold pause and continue (small max)",
+      expected: "max 3 pauses after 3 iterations; Continue allowance completes 5; a second pause is possible at the next threshold",
+      run: function (reg) {
+        var fails = [];
+        var src = "ns demo\npipp thresh_probe\n  out int total\n  int acc as 0\n" +
+          "  turns = for(i as 0, i lt 5, i inc, max 3)\n    acc = acc + 1\n  total = acc\n  ret\n";
+        function ctx(allowance) {
+          var c = gtCtx(reg); c.warnings = []; c.workbenchId = "wb-test"; c.workbenchName = "Test bench";
+          var store = makeMemoryPrevStore(); c.getPrev = store.get; c.putPrev = store.put;
+          c.instances = []; c.instancePath = []; c.loopAllowance = allowance || {};
+          return c;
+        }
+        var pause = null;
+        try { invoke(parseFile(src), [], ctx(), 1); fails.push("did not pause"); }
+        catch (e) { pause = e; }
+        if (pause) {
+          if (!pause.isLoopThreshold) fails.push("not a threshold pause: " + pause.message);
+          if (pause.threshold !== 3 || pause.iterationsDone !== 3) fails.push("pause fields " + pause.threshold + "/" + pause.iterationsDone);
+          var allowance = {}; allowance[pause.loopAllowanceKey] = 1;
+          try {
+            var b = invoke(parseFile(src), [], ctx(allowance), 1);
+            if (b.total !== 5) fails.push("after continue total " + b.total);
+          } catch (e2) { fails.push("continue threw: " + e2.message); }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "paused at threshold 3 (3 done) · Continue allowance → total 5" };
+      }
+    },
+    {
+      name: "transpiled prev. host and loops: host only when used, loop spellings, no standalone sys",
+      expected: "demo.play / demo.play_game carry the native prev host in all four targets; cards.check_deck carries none; while/for-each/for spellings present; sys scan clean",
+      run: function (reg) {
+        var fails = [];
+        ["demo.play", "demo.play_game", "demo.Counter", "demo.Counter.add"].forEach(function (id) {
+          var scanFail = sysScan(reg, id);
+          if (scanFail) fails.push(scanFail);
+        });
+        var hostNeedle = { js: "prevHostEnter", py: "prev_host_enter", java: "class PrevHost", cs: "class PrevHost" };
+        ["demo.play", "demo.play_game"].forEach(function (id) {
+          ["js", "py", "java", "cs"].forEach(function (lang) {
+            var code = transpileFile(reg[id], lang, reg).code;
+            if (code.indexOf(hostNeedle[lang]) < 0) fails.push(id + " " + lang + " has no prev host");
+          });
+        });
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(reg["cards.check_deck"], lang, reg).code;
+          if (/PrevHost|prevHost|prev_host/.test(code)) fails.push("cards.check_deck " + lang + " gained a prev host");
+        });
+        var gameJs = transpileFile(reg["demo.play_game"], "js", reg).code;
+        if (gameJs.indexOf("for (const move of moves)") < 0) fails.push("js feh spelling missing");
+        if (gameJs.indexOf("turns.push(") < 0) fails.push("js iteration recording missing");
+        var gamePy = transpileFile(reg["demo.play_game"], "py", reg).code;
+        if (gamePy.indexOf("for move in moves:") < 0) fails.push("py feh spelling missing");
+        if (gamePy.indexOf("_cs_nco := prev_host_get") < 0) fails.push("py prev ?? walrus (single evaluation) missing");
+        var gameJava = transpileFile(reg["demo.play_game"], "java", reg).code;
+        if (gameJava.indexOf("for (var move : moves)") < 0) fails.push("java feh spelling missing");
+        var gameCs = transpileFile(reg["demo.play_game"], "cs", reg).code;
+        if (gameCs.indexOf("foreach (var move in moves)") < 0) fails.push("cs feh spelling missing");
+        var whlSrc = parseFile("ns demo\npipp whl_probe\n  out int total\n  demo.Counter s as prev.final ?? new demo.Counter()\n  turns = whl(s.is_done eq fal, max 5000)\n    s = s.add(step: 3).next\n  total = s.total\n  ret\n");
+        /* whl_probe reads prev.final but final is not an out — fix the probe to a real out */
+        whlSrc = parseFile("ns demo\npipp whl_probe\n  out demo.Counter final, int total\n  demo.Counter s as prev.final ?? new demo.Counter()\n  turns = whl(s.is_done eq fal, max 5000)\n    s = s.add(step: 3).next\n  final = s\n  total = s.total\n  ret\n");
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; }); reg2[whlSrc.id] = whlSrc;
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(whlSrc, lang, reg2).code;
+          if (code.indexOf("while") < 0) fails.push("whl " + lang + " spelling missing");
+          if (code.indexOf("5000") < 0) fails.push("whl " + lang + " threshold missing");
+          if (/\bsys\b/.test(code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n")))
+            fails.push("whl " + lang + " standalone sys");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "prev host in demo.play/play_game ×4 targets, none in cards.check_deck · feh/whl spellings + threshold guard · sys scan clean (incl. demo.Counter)" };
+      }
+    },
+    {
+      name: "manifest round-trip: pipp instance history rides the workspace manifest; shipped seed has the new files",
+      expected: "buildAutosaveManifest carries pippInstances; applyAutosaveManifest restores it; Clear history removes the labelled instance; seed includes demo.Counter/play/play_game",
+      run: function (reg) {
+        var fails = [];
+        var savedInstances = (typeof pippInstances !== "undefined") ? pippInstances : null;
+        try {
+          pippInstances = {};
+          putPrevSnapshot("wb-test|demo.play", {
+            key: "wb-test|demo.play", workbenchId: "wb-test", workbenchName: "Test bench",
+            path: ["demo.play"], pippId: "demo.play", label: "Test bench · demo.play",
+            snapshot: { next: { __cls: "demo.Counter", __v: 1, total: 3, turns: 1 } }
+          });
+          var manifest = buildAutosaveManifest().manifest;
+          if (!manifest.pippInstances || !manifest.pippInstances["wb-test|demo.play"])
+            fails.push("manifest has no pippInstances entry");
+          pippInstances = {};
+          applyAutosaveManifest(JSON.parse(JSON.stringify(manifest)));
+          var restored = getPrevSnapshot("wb-test|demo.play");
+          if (!restored || !restored.next || restored.next.total !== 3)
+            fails.push("restored snapshot " + JSON.stringify(restored));
+          if (!clearPippHistory("wb-test|demo.play")) fails.push("clearPippHistory returned false");
+          if (getPrevSnapshot("wb-test|demo.play") !== null) fails.push("history still present after clear");
+        } catch (e) { fails.push("threw: " + e.message); }
+        if (savedInstances) pippInstances = savedInstances;
+        if (typeof renderArtifacts === "function") renderArtifacts();
+        if (typeof renderManifest === "function") renderManifest();
+        ["demo.Counter", "demo.Counter.add", "demo.play", "demo.play_game"].forEach(function (id) {
+          if (!LIBRARY.some(function (x) { return x.id === id; })) fails.push(id + " not in LIBRARY");
+          if (typeof shippedLibrarySeed !== "undefined" && !shippedLibrarySeed.some(function (x) { return x.id === id; }))
+            fails.push(id + " not in shipped seed (re-import would miss it)");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "manifest.pippInstances round-trips · Clear history removes the labelled instance · shipped seed carries demo.Counter/add/play/play_game for re-import" };
+      }
     }
+
   ];
 
   function runGoldenTests() {

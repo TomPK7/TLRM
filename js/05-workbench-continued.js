@@ -17,6 +17,50 @@ var benchArtifacts = [];
 var runRecords = [];
 var runSeq = 0;
 
+/* ---------------- pipp instance history (Decisions 14, 16, 19) ----------------
+   prev. history lives in the workspace manifest
+   (manifest.pippInstances), keyed by instance identity —
+   workbench + call path — so it rides everywhere the manifest
+   already goes (bundle, sync, sharing) under the existing
+   rules. There is no separate prev. store or view: the latest
+   snapshot is mirrored onto the bench artifacts under the
+   instance's label, and Clear history lives with the artifacts.
+   Fresh run reads an empty snapshot and leaves this untouched;
+   the run's artifacts then become the new prev. */
+var pippInstances = {};
+function getPrevSnapshot(key) {
+  var rec = pippInstances[key];
+  return rec ? JSON.parse(JSON.stringify(rec.snapshot || {})) : null;
+}
+function putPrevSnapshot(key, record) {
+  var nowIso = new Date().toISOString();
+  var prev = pippInstances[key];
+  var runs = prev && Array.isArray(prev.runs) ? prev.runs : [];
+  runs.push({ time: nowIso, snapshot: JSON.parse(JSON.stringify(record.snapshot || {})) });
+  pippInstances[key] = {
+    key: key, workbenchId: record.workbenchId, workbenchName: record.workbenchName,
+    path: record.path, pippId: record.pippId, label: record.label,
+    snapshot: record.snapshot, runs: runs, updated: nowIso
+  };
+  Object.keys(record.snapshot || {}).forEach(function (name) {
+    putArtifact(record.label, "prev." + name, record.snapshot[name], runSeq + 1);
+  });
+  if (typeof scheduleAutosave === "function") scheduleAutosave();
+}
+function clearPippHistory(key) {
+  var rec = pippInstances[key];
+  if (!rec) return false;
+  delete pippInstances[key];
+  benchArtifacts = benchArtifacts.filter(function (a) { return a.producer !== rec.label; });
+  renderArtifacts();
+  renderManifest();
+  if (typeof scheduleAutosave === "function") scheduleAutosave();
+  return true;
+}
+function pippHistoryList() {
+  return Object.keys(pippInstances).sort().map(function (k) { return pippInstances[k]; });
+}
+
 /* ---------------- tabs ---------------- */
 function renderTabs() {
   var tabsEl = $wb("tabs");
@@ -409,14 +453,20 @@ function recordRun(status, outcome, err) {
   runSeq++;
   var fileLabel = currentFile ? (currentFile.kind === "parm" ? currentFile.name : currentFile.id) : (currentId || "—");
   var versionsUsed = (typeof collectRunVersions === "function") ? collectRunVersions(outcome, err) : [];
-  runRecords.unshift({ n: runSeq, time: new Date(), file: fileLabel, status: status, note: err ? err.message : "", warnings: (outcome && outcome.warnings) ? outcome.warnings.slice() : [], libraryVersions: versionsUsed });
+  var instanceLabels = ((outcome && outcome.instances) || (err && err.instances) || []).map(function (r) { return r.label; });
+  runRecords.unshift({ n: runSeq, time: new Date(), file: fileLabel, status: status, note: err ? err.message : "", warnings: (outcome && outcome.warnings) ? outcome.warnings.slice() : [], libraryVersions: versionsUsed, instances: instanceLabels });
   if (status === "done" && outcome) {
     var registry = buildRegistry();
     (outcome.trace || []).forEach(function (tr) {
-      if (tr.status !== "done" || !tr.outputs || typeof tr.outputs !== "object" || Array.isArray(tr.outputs)) return;
+      if (tr.status !== "done") return;
+      if (tr.target === "loop") {
+        if (tr.loopName) putArtifact((tr.instanceLabel || fileLabel) + " · loop " + tr.loopName, "prev." + tr.loopName, tr.iterationData || [], runSeq);
+        return;
+      }
+      if (!tr.outputs || typeof tr.outputs !== "object" || Array.isArray(tr.outputs)) return;
       var entry = registry[tr.target];
       var ports = entry ? entry.outPorts : Object.keys(tr.outputs).map(function (k) { return { name: k }; });
-      ports.forEach(function (p) { putArtifact(fileLabel + " · step " + tr.step, tr.target + "." + p.name, tr.outputs[p.name], runSeq); });
+      ports.forEach(function (p) { putArtifact((tr.instanceLabel || fileLabel) + " · step " + tr.step, tr.target + "." + p.name, tr.outputs[p.name], runSeq); });
     });
     outcome.results.forEach(function (r) {
       r.outPorts.forEach(function (p) { putArtifact(fileLabel, r.target + "." + p.name, r.bundle[p.name], runSeq); });
@@ -449,6 +499,38 @@ function renderArtifacts() {
     });
     actions.appendChild(viewBtn); actions.appendChild(dlBtn);
     item.appendChild(nm); item.appendChild(meta); item.appendChild(actions);
+    wrap.appendChild(item);
+  });
+  /* Pipp instance history (Decisions 16, 19): each instance is
+     labelled by workbench + call path; Clear history is tucked
+     here, destructive and confirmed inline, and clears the
+     whole history for that labelled instance only. */
+  pippHistoryList().forEach(function (rec) {
+    var item = document.createElement("div");
+    item.className = "art-item pipp-instance";
+    var nm = document.createElement("div"); nm.className = "nm"; nm.textContent = rec.label;
+    var meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = "prev. history · " + (rec.runs ? rec.runs.length : 0) + " run(s) · artifacts: " +
+      Object.keys(rec.snapshot || {}).map(function (k) { return "prev." + k; }).join(", ");
+    var actions = document.createElement("div"); actions.className = "lib-actions";
+    var clearBtn = document.createElement("button");
+    clearBtn.type = "button"; clearBtn.className = "btn small"; clearBtn.textContent = "Clear history";
+    clearBtn.title = "Clear the whole prev. history for " + rec.label;
+    var confirm = document.createElement("div");
+    confirm.className = "meta clear-history-confirm";
+    confirm.hidden = true;
+    var confirmText = document.createElement("span");
+    confirmText.textContent = "Clear the whole history for " + rec.label + "? Its next run starts from prev. = nul. ";
+    var yesBtn = document.createElement("button");
+    yesBtn.type = "button"; yesBtn.className = "btn small"; yesBtn.textContent = "Clear history";
+    yesBtn.addEventListener("click", function () { clearPippHistory(rec.key); });
+    var noBtn = document.createElement("button");
+    noBtn.type = "button"; noBtn.className = "btn small"; noBtn.textContent = "Keep";
+    noBtn.addEventListener("click", function () { confirm.hidden = true; clearBtn.hidden = false; });
+    confirm.appendChild(confirmText); confirm.appendChild(yesBtn); confirm.appendChild(noBtn);
+    clearBtn.addEventListener("click", function () { confirm.hidden = false; clearBtn.hidden = true; });
+    actions.appendChild(clearBtn);
+    item.appendChild(nm); item.appendChild(meta); item.appendChild(actions); item.appendChild(confirm);
     wrap.appendChild(item);
   });
 }
@@ -500,6 +582,13 @@ function renderManifest() {
   if (!benchArtifacts.length) item(artUl, "No artifacts on the bench yet.");
   benchArtifacts.forEach(function (a) {
     item(artUl, "<span class='mono'>" + esc(a.name) + "</span> · from " + esc(a.producer) + " · run #" + a.runN);
+  });
+  var prevUl = section("Pipp instances — prev. history");
+  var prevList = pippHistoryList();
+  if (!prevList.length) item(prevUl, "No pipp instance history yet — run a pipp that reads prev. (demo.play) and its artifacts land here.");
+  prevList.forEach(function (rec) {
+    item(prevUl, "<span class='mono'>" + esc(rec.label) + "</span> · " + (rec.runs ? rec.runs.length : 0) + " run(s) · " +
+      Object.keys(rec.snapshot || {}).map(function (k) { return "<span class='mono'>prev." + esc(k) + "</span>"; }).join(", "));
   });
   var asUl = section("Autosave — local working cache");
   item(asUl, "<span class='mono'>workspace-manifest</span> · formatVersion 1 · storage key <span class='mono'>" + esc(AUTOSAVE_KEY) + "</span> · layer local");
@@ -1607,6 +1696,7 @@ function buildAutosaveManifest() {
       active: !!viewingTranspiled, cursor: null, scroll: 0, generated: true, readOnly: true, dirty: false
     });
   }
+  manifest.pippInstances = JSON.parse(JSON.stringify(pippInstances || {}));
   if (!Array.isArray(manifest.snapshots)) manifest.snapshots = [];
   manifest.storage = { layer: "local", sizeBytes: 0 };
   /* Two passes so storage.sizeBytes matches the stored string as closely as it can. */
@@ -1770,6 +1860,8 @@ function applyAutosaveManifest(m) {
     };
   });
   runSeq = runRecords.reduce(function (mx, r) { return Math.max(mx, r.n || 0); }, 0);
+  pippInstances = (m.pippInstances && typeof m.pippInstances === "object" && !Array.isArray(m.pippInstances))
+    ? JSON.parse(JSON.stringify(m.pippInstances)) : {};
   /* Editor session: open tabs, active tab, cursors. */
   tabCursors = {};
   var restoredTabs = [];
@@ -2149,6 +2241,7 @@ function switchWorkspace(id, opts) {
   benchArtifacts = [];
   runRecords = [];
   runSeq = 0;
+  pippInstances = {};
   lastExport = null;
   viewingTranspiled = false;
   editorEl.readOnly = false;

@@ -558,6 +558,50 @@
 "  report = sys.str.format(\"Deck has {0} cards\", listed.count)\n" +
 "  names = listed.names\n" +
 "  ret\n" },
+      { id: "demo.Counter", kind: "cls", group: "Class files",
+        desc: "State as a value: a running total and turn count. demo.play threads it through prev.; demo.play_game loops it.",
+        source:
+"ns demo\n" +
+"cls Counter\n" +
+"  in int total = 0\n" +
+"  in int turns = 0\n" +
+"  use mapp add\n" +
+"  get is_done\n" +
+"    ret total gte 10\n" },
+      { id: "demo.Counter.add", kind: "mapp", group: "Mapp files",
+        desc: "Advance a Counter by one step — a new Counter out, the old one untouched (wth).",
+        source:
+"ns demo Counter\n" +
+"mapp add\n" +
+"  in int step\n" +
+"  out demo.Counter next\n" +
+"  next = ths wth total as ths.total + step\n" +
+"  next = next wth turns as ths.turns + 1\n" +
+"  ret\n" },
+      { id: "demo.play", kind: "pipp", group: "Pipp files",
+        desc: "One turn per Run: prev.next is last run's Counter (nul first run, so ?? starts a new one). Run again to advance; Fresh run starts over.",
+        source:
+"ns demo\n" +
+"pipp play\n" +
+"  in int step\n" +
+"  out demo.Counter next\n" +
+"  demo.Counter s as prev.next ?? new demo.Counter()\n" +
+"  advanced = s.add(step: step)\n" +
+"  next = advanced.next\n" +
+"  ret\n" },
+      { id: "demo.play_game", kind: "pipp", group: "Pipp files",
+        desc: "A named loop over the moves: turns = feh(…) records every turn; prev.final carries the Counter between runs. Fresh run starts over.",
+        source:
+"ns demo\n" +
+"pipp play_game\n" +
+"  in lst int moves\n" +
+"  out demo.Counter final, int turns_played\n" +
+"  demo.Counter s as prev.final ?? new demo.Counter()\n" +
+"  turns = feh(move in moves)\n" +
+"    s = s.add(step: move).next\n" +
+"  final = s\n" +
+"  turns_played = turns.len\n" +
+"  ret\n" },
       { id: "deck_check", kind: "parm", group: "Parm files",
         desc: "A saved run: imports cards.csv, pins the mode, and runs validate_cards by name.",
         source:
@@ -590,7 +634,10 @@
       "cards.Card.label": { ths: { name: "Glass Knight", cost: 150 } },
       "demo.celsius_to_fahrenheit": { celsius: 100 },
       "demo.pick": { x: 5 },
-      "cards.deck_names": { csv: SAMPLE_CSV }
+      "cards.deck_names": { csv: SAMPLE_CSV },
+      "demo.Counter.add": { ths: { total: 4, turns: 2 }, step: 3 },
+      "demo.play": { step: 3 },
+      "demo.play_game": { moves: "3\n4\n5" }
     };
 
     /* ---------------- UI ---------------- */
@@ -1522,7 +1569,14 @@
       parmBox.value = generateParm() || "";
     }
 
-    function doRun(useParmText) {
+    /* Decisions 14, 16, 19, 21: every run carries the workbench
+       identity and the manifest-backed prev. store, so a pipp
+       instance is workbench + call path and prev. reads its
+       previous run. Fresh run passes an empty snapshot (history
+       intact); a loop-threshold Continue re-runs with one more
+       threshold's worth allowed for that loop. */
+    function doRun(useParmText, opts) {
+      opts = opts || {};
       /* Commit any pending library edit first, so the run uses the
          current saved library and its record can note the exact
          library versions that ran. */
@@ -1533,7 +1587,12 @@
         return;
       }
       var registry = buildRegistry();
-      var src, overrides = { asks: {}, imports: {} };
+      var src, overrides = { asks: {}, imports: {},
+        workbenchId: (typeof activeWorkspaceId !== "undefined" && activeWorkspaceId) || (typeof autosaveWorkspaceId !== "undefined" && autosaveWorkspaceId) || "local",
+        workbenchName: (typeof workspaceName !== "undefined" && workspaceName) || "Local workspace",
+        getPrev: (typeof getPrevSnapshot === "function") ? getPrevSnapshot : null,
+        putPrev: (typeof putPrevSnapshot === "function") ? putPrevSnapshot : null,
+        freshPrev: !!opts.freshPrev, loopAllowance: opts.loopAllowance || {} };
       if (useParmText) {
         src = parmBox.value;
       } else if (currentFile && currentFile.kind === "parm") {
@@ -1551,6 +1610,46 @@
         outcome = runParmSource(src, overrides, registry);
       } catch (err) {
         if (err && err.trace && err.trace.length) renderTrace(err.trace);
+        if (err && err.isLoopThreshold) {
+          /* Decision 21 threshold pause: Stop ends the run;
+             Continue re-runs the same inputs with another
+             threshold's worth allowed for this loop (pipps are
+             pure and prev. is frozen, so the re-run reaches the
+             same state and goes further). */
+          var pauseBox = document.createElement("div");
+          pauseBox.className = "err-box loop-pause";
+          var pm = document.createElement("div");
+          pm.className = "emsg";
+          pm.textContent = "Paused — loop " + err.loopLabel + " hit its threshold of " +
+            err.threshold.toLocaleString("en-US") + " iterations (" + err.iterationsDone + " done).";
+          pauseBox.appendChild(pm);
+          var stopBtn = document.createElement("button");
+          stopBtn.type = "button"; stopBtn.className = "btn small"; stopBtn.textContent = "Stop";
+          stopBtn.addEventListener("click", function () {
+            pauseBox.remove();
+            var stopped = document.createElement("p");
+            stopped.className = "status-line";
+            stopped.textContent = "Stopped at the loop threshold — iterations so far are in the step trace above.";
+            outEl.appendChild(stopped);
+          });
+          var contBtn = document.createElement("button");
+          contBtn.type = "button"; contBtn.className = "btn small primary"; contBtn.textContent = "Continue";
+          contBtn.title = "Run another " + err.threshold.toLocaleString("en-US") + " iterations";
+          contBtn.addEventListener("click", function () {
+            var allowance = {};
+            Object.keys(opts.loopAllowance || {}).forEach(function (k) { allowance[k] = opts.loopAllowance[k]; });
+            allowance[err.loopAllowanceKey] = (allowance[err.loopAllowanceKey] || 0) + 1;
+            doRun(useParmText, { freshPrev: opts.freshPrev, loopAllowance: allowance });
+          });
+          var pauseActions = document.createElement("div");
+          pauseActions.className = "lib-actions";
+          pauseActions.appendChild(stopBtn); pauseActions.appendChild(contBtn);
+          pauseBox.appendChild(pauseActions);
+          outEl.appendChild(pauseBox);
+          if (typeof recordRun === "function") recordRun("paused", null, err);
+          renderLibrary();
+          return;
+        }
         showError(err, src);
         if (typeof recordRun === "function") recordRun("failed", null, err);
         renderLibrary();
@@ -1688,38 +1787,86 @@
       });
     }
 
+    /* Step trace, with Decision 21 loops: a loop is one trace
+       entry, collapsed, expanding to its turn-by-turn iteration
+       list; each iteration expands to its variables and body
+       steps (nested loops recurse). A failed iteration is
+       highlighted and open. Instance labels (Decision 16) show
+       which pipp instance a step belongs to. */
     function renderTrace(trace) {
         var h = document.createElement("div");
         h.className = "run-target";
         h.textContent = "Steps";
         outEl.appendChild(h);
+        outEl.appendChild(traceList(trace));
+    }
+    function traceList(records) {
         var ul = document.createElement("ul");
         ul.className = "step-list";
-        trace.forEach(function (rec) {
+        (records || []).forEach(function (rec) { ul.appendChild(traceItem(rec)); });
+        return ul;
+    }
+    function traceItem(rec) {
           var li = document.createElement("li");
+          if (rec.target === "loop") li.className = "loop-trace";
           var dot = document.createElement("span");
           dot.className = "sdot " + rec.status;
           dot.setAttribute("aria-hidden", "true");
-          var nm = document.createElement("span"); nm.className = "sname"; nm.textContent = rec.step;
-          var tg = document.createElement("span"); tg.className = "starget"; tg.textContent = "→ " + rec.target;
+          var nm = document.createElement("span"); nm.className = "sname";
+          nm.textContent = rec.target === "loop" ? (rec.label || rec.step) : rec.step;
+          var tg = document.createElement("span"); tg.className = "starget";
+          tg.textContent = rec.target === "loop"
+            ? "loop · " + (rec.iterations ? rec.iterations.length : 0) + " iteration" + ((rec.iterations || []).length === 1 ? "" : "s")
+            : rec.target ? "→ " + rec.target : "assigned";
           var stTxt = document.createElement("span"); stTxt.className = "step-status-text";
-          stTxt.textContent = rec.status === "done" ? "Done" : rec.status === "failed" ? "Failed" : "Skipped";
+          stTxt.textContent = rec.status === "done" ? "Done" : rec.status === "failed" ? "Failed" : rec.status === "paused" ? "Paused" : "Skipped";
           li.appendChild(dot); li.appendChild(nm); li.appendChild(tg); li.appendChild(stTxt);
-          if (rec.status === "failed" && rec.error) {
+          if (rec.instanceLabel && rec.target !== "loop") {
+            var inst = document.createElement("span"); inst.className = "starget";
+            inst.textContent = rec.instanceLabel;
+            li.appendChild(inst);
+          }
+          if (rec.target === "loop" && rec.iterations) {
             var det = document.createElement("details");
+            det.className = "loop-iterations";
+            if (rec.status === "failed" || rec.status === "paused") det.open = true;
             var sum = document.createElement("summary");
-            sum.textContent = rec.error.message;
+            sum.textContent = (rec.loopName ? "prev." + rec.loopName + "[i] · " : "") + "turn by turn";
+            det.appendChild(sum);
+            var iul = document.createElement("ul");
+            iul.className = "step-list iteration-list";
+            rec.iterations.forEach(function (it) {
+              var ili = document.createElement("li");
+              if (it.status === "failed") ili.className = "iteration-failed";
+              var idet = document.createElement("details");
+              if (it.status === "failed") idet.open = true;
+              var isum = document.createElement("summary");
+              var varText = Object.keys(it.vars || {}).map(function (k) {
+                var v = it.vars[k];
+                return k + " = " + (v && typeof v === "object" ? JSON.stringify(v) : display(v));
+              }).join(", ");
+              isum.textContent = "Iteration " + it.index + (it.status === "failed" ? " — failed" : "") + (varText ? " · " + varText : "");
+              idet.appendChild(isum);
+              if (it.steps && it.steps.length) idet.appendChild(traceList(it.steps));
+              ili.appendChild(idet);
+              iul.appendChild(ili);
+            });
+            det.appendChild(iul);
+            li.appendChild(det);
+          }
+          if (rec.status === "failed" && rec.error && rec.target !== "loop") {
+            var det2 = document.createElement("details");
+            var sum2 = document.createElement("summary");
+            sum2.textContent = rec.error.message;
             var detBody = document.createElement("div");
             detBody.textContent = "Failed in " + rec.target + (rec.error.csLine ? ", line " + rec.error.csLine + " of that file" : "") +
               (rec.error.stage ? " (" + rec.error.stage + " error)" : "") +
               (rec.error.hint ? " Likely fix: " + rec.error.hint : "") +
               ". Fix the mapp and re-run — steps before this one don't need to change.";
-            det.appendChild(sum); det.appendChild(detBody);
-            li.appendChild(det);
+            det2.appendChild(sum2); det2.appendChild(detBody);
+            li.appendChild(det2);
           }
-          ul.appendChild(li);
-        });
-        outEl.appendChild(ul);
+          return li;
     }
 
     function renderValue(v) {
@@ -1801,6 +1948,7 @@
       }
     });
     $("runBtn").addEventListener("click", function () { doRun(false); });
+    if ($("freshRunBtn")) $("freshRunBtn").addEventListener("click", function () { doRun(false, { freshPrev: true }); });
     $("runParmBtn").addEventListener("click", function () { doRun(true); });
     parmBox.addEventListener("input", function () {
       if (currentFile && currentFile.kind === "parm") { /* parm box mirrors editor; leave */ }

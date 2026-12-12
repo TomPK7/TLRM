@@ -174,7 +174,25 @@
     { key: "exec_ctor_declared", id: "demo.exec_ctor_declared", name: "exec_ctor_declared: declared subset constructors default omitted fields", args: { x: 5 },
       extra: ["ns demo\ncls ExecThing\n  in int a\n  in str b\n  in int c = 7\n  new ExecThing(int a)\n  new ExecThing(int a, str b)\n"],
       probe: "ns demo\nmapp exec_ctor_declared\n  in int x\n  out int a, str b, int c, str b2\n  t1 = new demo.ExecThing(x)\n  a = t1.a\n  b = t1.b\n  c = t1.c\n  t2 = new demo.ExecThing(x, \"hi\")\n  b2 = t2.b\n  ret\n",
-      short: function (v) { return "a = " + v.a + ", b = " + JSON.stringify(v.b) + ", c = " + v.c + ", b2 = " + JSON.stringify(v.b2); } }
+      short: function (v) { return "a = " + v.a + ", b = " + JSON.stringify(v.b) + ", c = " + v.c + ", b2 = " + JSON.stringify(v.b2); } },
+    /* Decision 21, executed: pipp loops — feh over the moves,
+       a for counter, and a whl — in the interpreter and in the
+       executed JavaScript alike. */
+    { key: "exec_loop_sum", id: "demo.exec_loop_sum", name: "exec_loop_sum: feh + for + whl pipp loops agree", args: { moves: [3, 4, 5] },
+      probe: "ns demo\npipp exec_loop_sum\n  in lst int moves\n  out int feh_total, int for_total, int whl_total\n  int acc as 0\n  turns = feh(move in moves)\n    acc = acc + move\n  feh_total = acc\n  int acc2 as 0\n  counts = for(i as 0, i lt 5, i inc)\n    acc2 = acc2 + i\n  for_total = acc2\n  int acc3 as 0\n  spins = whl(acc3 lt 12, max 100)\n    acc3 = acc3 + 3\n  whl_total = acc3\n  ret\n",
+      short: function (v) { return "feh = " + v.feh_total + ", for = " + v.for_total + ", whl = " + v.whl_total; } },
+    /* Decisions 14 + 23, executed: prev.next ?? 0 on a first run
+       (the harness clears this instance's host entry before the
+       JavaScript call, so the case is deterministic on re-run). */
+    { key: "exec_prev_next", id: "demo.exec_prev_next", name: "exec_prev_next: prev.next ?? 0 first-run fallback agrees", args: { step: 3 }, single: "next", prevKey: "demo.exec_prev_next",
+      probe: "ns demo\npipp exec_prev_next\n  in int step\n  out int next\n  int s as prev.next ?? 0\n  next = s + step\n  ret\n",
+      short: function (v) { return "next = " + v; } },
+    /* The shipped demo.play_game, executed: named feh loop over
+       the moves, prev.final fallback, Counter threaded through.
+       demo.Counter.add rides along as an extra bundle file. */
+    { key: "demo_play_game", id: "demo.play_game", name: "demo_play_game: shipped named-loop game returns total 12 in 3 turns", args: { moves: [3, 4, 5] }, prevKey: "demo.play_game",
+      extra: ["ns demo Counter\nmapp add\n  in int step\n  out demo.Counter next\n  next = ths wth total as ths.total + step\n  next = next wth turns as ths.turns + 1\n  ret\n"],
+      short: function (v) { return "final total = " + v.final.total + ", turns_played = " + v.turns_played; } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",
@@ -210,6 +228,10 @@
         if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg2).code);
       });
       CASES.forEach(function (c) {
+        (c.extra || []).forEach(function (src) {
+          var e3 = parseFile(src);
+          if (e3.kind !== "cls") parts.push(transpileFile(reg2[e3.id] || e3, "js", reg2).code);
+        });
         var entry = reg2[c.id];
         if (!entry) throw new Error(c.id + " is not in the registry");
         parts.push(transpileFile(entry, "js", reg2).code);
@@ -253,6 +275,13 @@
             if (jsError) { rows.push({ label: label, text: "executed \u2014 failed to build the JavaScript bundle: " + jsError, fail: true }); return; }
             if (!jsFns || !jsFns[c.key]) { rows.push({ label: label, text: "executed \u2014 no entry function in the bundle", fail: true }); return; }
             try {
+              if (c.prevKey) {
+                try {
+                  var prevData = JSON.parse(localStorage.getItem("tlrm.prev") || "{}");
+                  delete prevData[c.prevKey];
+                  localStorage.setItem("tlrm.prev", JSON.stringify(prevData));
+                } catch (ePrev) { /* no storage: the host falls back to memory */ }
+              }
               var posArgs = entry.inPorts.map(function (p) { return c.args[p.name]; });
               var actual = jsFns[c.key].apply(null, posArgs);
               jsPass = eq(actual, expected);

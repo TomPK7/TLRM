@@ -479,4 +479,11 @@
         .chip { font-size: 11.5px; }
         .lib-meta, .status-text, .golden-detail { font-size: 12.5px; }
       }
-    
+          /* Decision 21 loop trace: collapsed turn-by-turn iterations,
+         failed iteration highlighted; threshold pause actions. */
+      .loop-iterations { margin: 4px 0 4px 18px; font-size: 13px; }
+      .loop-iterations summary { cursor: pointer; font-weight: 600; }
+      .iteration-list { margin-top: 4px; }
+      .iteration-failed { background: var(--err-bg); border: 1px solid var(--err-line); border-radius: 6px; padding: 2px 6px; }
+      .loop-pause .lib-actions { margin-top: 8px; display: flex; gap: 8px; }
+      .clear-history-confirm { margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

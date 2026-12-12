@@ -58,7 +58,7 @@
        txt.Len reads the length; library method names (split,
        parse, …) are names, not syntax, and stay case-sensitive. */
     var CS_SYNTAX_WORDS = {};
-    ("ns mapp pipp cls parm imp run sav ask in out use get " +
+    ("ns mapp pipp cls parm imp run sav ask prev in out use get " +
      "pub pri pro itl ret thr brk ctn if els feh for whl try cth fin swi cas def " +
      "new row d b q p u n cm dt at where wth inc dec app prp pop pul all not as is to opt " +
      "or and nco eq neq lt gt lte gte ad sb mu dv mod ada sba mua dva mda " +
@@ -358,6 +358,9 @@
         if (!seg) startSeg(p);
         t.bracketRole = role || null;
         if (!seg.toks.length && t.type === "word" && HEADERS[t.value]) seg.headerWord = t.value;
+        if (seg.toks.length === 2 && t.type === "word" && (t.value === "whl" || t.value === "feh" || t.value === "for") &&
+            seg.toks[0].type === "word" && ((seg.toks[1].type === "sym" && seg.toks[1].value === "=") || (seg.toks[1].type === "word" && seg.toks[1].value === "as")))
+          seg.headerWord = t.value;
         seg.toks.push(t);
       }
       /* Is this { / d in block position? The segment is a block
@@ -367,7 +370,15 @@
          plain els). `if d` / `feh x in d` / `cas d` keep their
          d as the condition / list / value name — an operand
          stands before it, so it is not a block opener. */
+      function isLoopStepSeg() {
+        if (!seg || seg.toks.length < 5) return false;
+        var t = seg.toks;
+        return t[0].type === "word" && ((t[1].type === "sym" && t[1].value === "=") || (t[1].type === "word" && t[1].value === "as")) &&
+          t[2].type === "word" && (t[2].value === "whl" || t[2].value === "feh" || t[2].value === "for") &&
+          ((t[3].type === "sym" && t[3].value === "(") || (t[3].type === "word" && t[3].value === "q"));
+      }
       function blockPosition(prev) {
+        if (isLoopStepSeg() && !inExpression() && valueBefore(prev)) return true;
         if (!seg || !seg.headerWord || inExpression()) return false;
         if (valueBefore(prev)) return true;
         return seg.toks.length === 1 &&
@@ -949,6 +960,71 @@
           { stage: "parse", token: stray.value, col: stray.col, expected: "a statement, or a block header",
             found: "'" + stray.value + "' on its own",
             hint: "Check the header above line " + L.lineNo + ": its block is either indented one level or wrapped in { … } / d … b." });
+      }
+      /* Decision 21: pipp loops mirror the mapp loop types with
+         the condition/parts in parens like call arguments —
+         turns = whl(cond), turns = feh(move in moves),
+         turns = for(i as 0, i lt n, i inc), each with an optional
+         last max argument (turns = whl(cond, max 5000)); the name
+         is optional to run and view (whl(cond) alone), required
+         to reference the loop via prev. Alpha: turns as whl q
+         cond p. The body is an indented block or a bracket block
+         (Decision 22), exactly as for the plain loop forms below,
+         which mapps keep. One AST: the whl / feh / for node plus
+         loopName (null when unnamed), pippLoop, and maxExpr. */
+      var loopForm = null;
+      function loopParenEnd(tk, openIdx) {
+        var depth = 0;
+        for (var li3 = openIdx; li3 < tk.length; li3++) {
+          var lt3 = tk[li3];
+          if ("bracketRole" in lt3 ? lt3.bracketRole === "open"
+              : (lt3.type === "sym" && (lt3.value === "(" || lt3.value === "[")) || (lt3.type === "word" && (lt3.value === "q" || lt3.value === "u"))) depth++;
+          else if ("bracketRole" in lt3 ? lt3.bracketRole === "close"
+              : (lt3.type === "sym" && (lt3.value === ")" || lt3.value === "]")) || (lt3.type === "word" && (lt3.value === "p" || lt3.value === "n"))) {
+            depth--;
+            if (depth === 0) return li3;
+          }
+        }
+        return -1;
+      }
+      function isLoopWord(tk) { return !!tk && tk.type === "word" && (tk.value === "whl" || tk.value === "feh" || tk.value === "for"); }
+      function isOpenParen(tk) { return !!tk && ((tk.type === "sym" && tk.value === "(") || (tk.type === "word" && tk.value === "q")); }
+      if (isLoopWord(toks[0]) && isOpenParen(toks[1]) && loopParenEnd(toks, 1) === toks.length - 1)
+        loopForm = { name: null, kind: toks[0].value, inner: toks.slice(2, toks.length - 1) };
+      else if (toks.length >= 5 && toks[0].type === "word" &&
+               ((toks[1].type === "sym" && toks[1].value === "=") || (toks[1].type === "word" && toks[1].value === "as")) &&
+               isLoopWord(toks[2]) && isOpenParen(toks[3]) && loopParenEnd(toks, 3) === toks.length - 1)
+        loopForm = { name: toks[0].value, kind: toks[2].value, inner: toks.slice(4, toks.length - 1) };
+      if (loopForm) {
+        var lgroups = splitTopLevel(loopForm.inner), maxExpr = null;
+        var minGroups = loopForm.kind === "for" ? 3 : 1;
+        if (lgroups.length === minGroups + 1) {
+          var mg = lgroups[lgroups.length - 1];
+          if (mg.length >= 2 && mg[0].type === "word" && mg[0].value.toLowerCase() === "max") {
+            maxExpr = parseExprFrom(mg.slice(1), L.lineNo);
+            lgroups = lgroups.slice(0, minGroups);
+          }
+        }
+        var loopStmt = null;
+        if (loopForm.kind === "whl") {
+          if (lgroups.length !== 1) throw CSError("A pipp while loop reads: turns = whl(condition) — or turns = whl(condition, max 5000) to set the iteration threshold (Decision 21)", L.lineNo);
+          loopStmt = { t: "whl", cond: parseExprFrom(lgroups[0], L.lineNo), line: L.lineNo };
+        } else if (loopForm.kind === "feh") {
+          if (lgroups.length !== 1 || !lgroups[0][0] || lgroups[0][0].type !== "word" || !lgroups[0][1] || lgroups[0][1].value !== "in")
+            throw CSError("A pipp for-each loop reads: turns = feh(move in moves) — the loop variable, in, then the list (Decision 21)", L.lineNo);
+          loopStmt = { t: "feh", varName: lgroups[0][0].value, list: parseExprFrom(lgroups[0].slice(2), L.lineNo), line: L.lineNo };
+        } else {
+          if (lgroups.length !== 3) throw CSError("A pipp counted loop reads: turns = for(i as 0, i lt n, i inc) — counter, condition, manipulation, with an optional last max argument (Decision 21)", L.lineNo);
+          loopStmt = { t: "for", init: parseStatementFromToks(lgroups[0], L.lineNo),
+                       cond: parseExprFrom(lgroups[1], L.lineNo),
+                       step: parseStatementFromToks(lgroups[2], L.lineNo), line: L.lineNo };
+        }
+        loopStmt.loopName = loopForm.name;
+        loopStmt.pippLoop = true;
+        loopStmt.maxExpr = maxExpr;
+        var lb = parseBlockAfterHeader(lines, idx, indent);
+        loopStmt.block = lb.stmts;
+        return { stmt: loopStmt, next: lb.next };
       }
       if (w0 === "if") {
         var arms = [], elseBlock = null;
@@ -2260,6 +2336,39 @@
     }
 
     function evalExpr(node, env, ctx) {
+      /* prev. chain (Decisions 14, 21): reads the frozen run-start
+         snapshot. Anything missing — first run, a step that did
+         not run last time, an iteration that did not happen —
+         reads nul, never an error, so prev.x ?? <default> is the
+         fallback everywhere. */
+      if (node.t === "member" || node.t === "index") {
+        var pparts = prevChainParts(node);
+        if (pparts) {
+          var cur = env.prev || {};
+          for (var pi2 = 0; pi2 < pparts.length; pi2++) {
+            if (cur === null || cur === undefined) return null;
+            var part = pparts[pi2];
+            if (part.kind === "member") {
+              if (Array.isArray(cur)) { if (part.name === "len") { cur = cur.length; continue; } return null; }
+              if (typeof cur === "object" && Object.prototype.hasOwnProperty.call(cur, part.name)) { cur = cur[part.name]; continue; }
+              if (isInstance(cur) || typeof cur === "string") { cur = getMember(cur, part.name, node.line, ctx); continue; }
+              return null;
+            }
+            var ix2 = evalExpr(part.expr, env, ctx);
+            if (Array.isArray(cur) || typeof cur === "string") {
+              var seq = typeof cur === "string" ? cpChars(cur) : cur;
+              if (typeof ix2 !== "number" || ix2 < 0 || ix2 >= seq.length) return null;
+              cur = seq[ix2]; continue;
+            }
+            if (cur && typeof cur === "object") {
+              cur = Object.prototype.hasOwnProperty.call(cur, String(ix2)) ? cur[String(ix2)] : null;
+              continue;
+            }
+            return null;
+          }
+          return cur === undefined ? null : cur;
+        }
+      }
       switch (node.t) {
         case "num": case "str": case "bool": return node.value;
         case "nul": return null;
@@ -2766,6 +2875,13 @@
     }
     function inferCheckType(e, T, entry, registry) {
       if (!e || typeof e !== "object") return "any";
+      /* prev. references type from the catalog (Decisions 14, 21):
+         prev.next is the out port's type, prev.checked.bad the
+         step artifact's, prev.turns[3].move.step the body step's. */
+      if ((e.t === "member" || e.t === "index") && T && T.catalog) {
+        var pp = prevChainParts(e);
+        if (pp) return prevRefType(pp, T.catalog, registry);
+      }
       switch (e.t) {
         case "str": return "str";
         case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
@@ -2845,9 +2961,133 @@
       }
       return "any";
     }
+    /* Decisions 14–15, 21: the prev. catalog of a pipp — its out
+       ports (the short form prev.<out>), its top-level steps
+       (prev.<step>.<artifact>), and its named loops with their
+       body steps (prev.<loop>[i].<step>.<artifact>). Built from
+       the whole body, because prev. reads the previous run: a
+       step may be referenced through prev. before it runs this
+       run. Unnamed loops are catalogued only so the checker can
+       tell the user to name the loop instead of guessing a
+       position. */
+    function prevChainParts(e) {
+      var parts = [], cur = e;
+      while (cur && (cur.t === "member" || cur.t === "index")) {
+        if (cur.t === "member") parts.unshift({ kind: "member", name: cur.name, line: cur.line });
+        else parts.unshift({ kind: "index", expr: cur.idx, line: cur.line });
+        cur = cur.obj;
+      }
+      if (cur && cur.t === "ident" && cur.name === "prev") return parts;
+      return null;
+    }
+    function buildPrevCatalog(entry, registry) {
+      var catalog = { outs: {}, steps: {}, loops: {}, unnamedBodySteps: {} };
+      entry.outPorts.forEach(function (p) { catalog.outs[p.name] = p.type; });
+      var T2 = { types: {}, bundles: {}, declared: {}, catalog: catalog };
+      entry.inPorts.forEach(function (p) { T2.types[p.name] = p.type; });
+      entry.outPorts.forEach(function (p) { T2.types[p.name] = p.type; });
+      function collect(stmts, container, Tx) {
+        (stmts || []).forEach(function (st) {
+          if (!st) return;
+          if (st.t === "assign") {
+            if (st.expr && st.expr.t === "call") {
+              var ce = resolveCheckCall(st.expr, Tx, entry, registry);
+              var ports = ce ? (st.expr.all ? ce.outPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; }) : ce.outPorts) : null;
+              var prevStep = container.steps[st.name];
+              container.steps[st.name] = { ports: ports, count: (prevStep ? prevStep.count : 0) + 1 };
+              if (ports) Tx.bundles[st.name] = ports;
+            } else if (container !== catalog) {
+              container.vars[st.name] = st.declType || inferCheckType(st.expr, Tx, entry, registry);
+            }
+            if (st.declType) Tx.types[st.name] = st.declType;
+            else if (!Tx.types[st.name]) Tx.types[st.name] = inferCheckType(st.expr, Tx, entry, registry);
+            return;
+          }
+          if (st.t === "whl" || st.t === "feh" || st.t === "for") {
+            var info = { name: st.loopName || null, steps: {}, vars: {}, loops: {}, unnamedBodySteps: {} };
+            if (st.loopName) container.loops[st.loopName] = info;
+            else Object.keys(info.unnamedBodySteps);
+            var bodyT = { types: {}, bundles: {}, declared: {}, catalog: catalog };
+            Object.keys(Tx.types).forEach(function (k) { bodyT.types[k] = Tx.types[k]; });
+            Object.keys(Tx.bundles).forEach(function (k) { bodyT.bundles[k] = Tx.bundles[k]; });
+            if (st.t === "feh") {
+              var lt = inferCheckType(st.list, Tx, entry, registry);
+              bodyT.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any";
+              info.vars[st.varName] = bodyT.types[st.varName];
+            }
+            collect(st.block, info, bodyT);
+            if (!st.loopName) {
+              Object.keys(info.steps).forEach(function (k) { container.unnamedBodySteps[k] = true; });
+              Object.keys(info.vars).forEach(function (k) { container.unnamedBodySteps[k] = true; });
+              Object.keys(info.unnamedBodySteps).forEach(function (k) { container.unnamedBodySteps[k] = true; });
+            }
+            return;
+          }
+          if (st.t === "if") { st.arms.forEach(function (a) { collect(a.block, container, Tx); }); collect(st.elseBlock, container, Tx); return; }
+          if (st.t === "try") { collect(st.block, container, Tx); collect(st.catchBlock, container, Tx); collect(st.finBlock, container, Tx); return; }
+          if (st.t === "swi") { st.cases.forEach(function (c) { collect(c.block, container, Tx); }); collect(st.defBlock, container, Tx); return; }
+        });
+      }
+      collect(entry.body, catalog, T2);
+      return catalog;
+    }
+    function prevFieldType(type, name, registry) {
+      if (!type) return "any";
+      if (name === "len") return "int";
+      if (type.indexOf(".") > 0 && type.indexOf(" ") < 0) {
+        var cls = registry[type];
+        if (cls && cls.kind === "cls") {
+          var fld = null;
+          cls.fields.forEach(function (x) { if (x.name === name) fld = x; });
+          if (fld) return fld.type;
+        }
+      }
+      return "any";
+    }
+    function prevRefType(parts, catalog, registry) {
+      if (!parts || !parts.length || parts[0].kind !== "member") return "any";
+      var first = parts[0].name, type = null, i = 1;
+      if (catalog.outs[first]) type = catalog.outs[first];
+      else if (catalog.steps[first]) {
+        if (parts.length === 1) return "bundle";
+        if (parts[1].kind === "member" && catalog.steps[first].ports) {
+          var bp = null;
+          catalog.steps[first].ports.forEach(function (p) { if (p.name === parts[1].name) bp = p; });
+          type = bp ? bp.type : "any"; i = 2;
+        } else return "any";
+      } else if (catalog.loops[first]) {
+        var info = catalog.loops[first];
+        if (parts.length === 1) return "lst any";
+        if (parts[1].kind !== "index") return "any";
+        if (parts.length === 2) return "row";
+        if (parts[2].kind !== "member") return "any";
+        var inner = parts[2].name;
+        if (info.steps[inner]) {
+          if (parts.length === 3) return "bundle";
+          if (parts[3].kind === "member" && info.steps[inner].ports) {
+            var bp2 = null;
+            info.steps[inner].ports.forEach(function (p) { if (p.name === parts[3].name) bp2 = p; });
+            type = bp2 ? bp2.type : "any"; i = 4;
+          } else return "any";
+        } else if (info.loops[inner]) {
+          var sub = [{ kind: "member", name: inner }].concat(parts.slice(3));
+          var subCat = { outs: {}, steps: {}, loops: info.loops, unnamedBodySteps: {} };
+          return prevRefType(sub, subCat, registry);
+        } else if (info.vars[inner]) { type = info.vars[inner]; i = 3; }
+        else return "any";
+      } else return "any";
+      for (; i < parts.length; i++) {
+        if (parts[i].kind === "member") type = prevFieldType(type, parts[i].name, registry);
+        else type = (type && type.indexOf("lst ") === 0) ? type.slice(4) : "any";
+      }
+      return type || "any";
+    }
+
     function checkDeclaredTypes(entry, registry) {
       if (!entry || entry.kind === "cls" || entry.kind === "parm" || !registry) return;
-      var T = { types: {}, bundles: {}, declared: {} };
+      var isPipp = entry.kind === "pipp";
+      var catalog = isPipp ? buildPrevCatalog(entry, registry) : null;
+      var T = { types: {}, bundles: {}, declared: {}, catalog: catalog, bodyOnly: {} };
       entry.inPorts.forEach(function (p) { T.types[p.name] = p.type; T.declared[p.name] = p.type; });
       entry.outPorts.forEach(function (p) { T.types[p.name] = p.type; T.declared[p.name] = p.type; });
       if (entry.className) { var prt = primReceiverType(entry, { registry: registry }); T.types.ths = prt || entry.clsId || "any"; }
@@ -2856,38 +3096,193 @@
           { stage: "check", token: name, fileId: entry.id, expected: declared + " for '" + name + "'", found: actual,
             hint: "Change the value to a " + declared + ", cast it (`value as " + checkTypeBase(declared) + "`), or change the declared type of '" + name + "'." });
       }
-      /* Decision 20: every construction in the body is checked
-         against the constructors its class offers — the same
-         selectCtor the interpreter runs, fed with inferred
-         argument types instead of values. Calling a constructor
-         the class does not offer, an ambiguous construction, and
-         an omitted field no default can cover are check-time
-         errors here, before the body runs and before any code is
-         emitted (the transpiler runs this same check). A class
-         that is not in the registry is left to the interpreter /
-         transpiler error that already names it. */
-      function scanExpr(e) {
-        if (!e || typeof e !== "object") return;
-        if (Array.isArray(e)) { e.forEach(scanExpr); return; }
-        if (e.t === "new") {
-          e.args.forEach(function (a) { scanExpr(a.value); });
-          var cls = registry[e.classId];
-          if (cls && cls.kind === "cls") {
-            validateDeclaredCtors(cls, registry);
-            var picked = selectCtor(cls, e.args.map(function (a) {
-              return { name: a.name, type: inferCheckType(a.value, T, entry, registry) };
-            }), e.line);
-            checkCtorOmitted(cls, picked.ctor, registry, e.line);
+      function checkFail(message, line, token, hint) {
+        throw CSError(message, line, { stage: "check", token: token || null, fileId: entry.id, hint: hint || null });
+      }
+      /* Decision 14/15/21: validate one prev. reference against
+         the catalog. A nonexistent step or artifact is a check
+         error with a hint naming what does exist; a name that is
+         both an out port and a step (or loop) is ambiguous and
+         errors naming the candidates — never a guess. A missing
+         iteration that did happen is not an error: it reads nul
+         at run time, so the ?? fallback works. */
+      function catalogNames() {
+        var names = [];
+        Object.keys(catalog.outs).forEach(function (k) { names.push("prev." + k); });
+        Object.keys(catalog.steps).forEach(function (k) { names.push("prev." + k + ".<artifact>"); });
+        Object.keys(catalog.loops).forEach(function (k) { names.push("prev." + k + "[i].<step>.<artifact>"); });
+        return names.length ? names.join(", ") : "(this pipp has no out ports, steps, or named loops yet)";
+      }
+      function validatePrevRef(e, parts) {
+        var line = e.line;
+        if (!isPipp)
+          checkFail("prev. is only available in a pipp — mapps stay pure (Decision 12), so a mapp cannot read the previous run. Thread the state through a port instead, or move this into the pipp that calls the mapp.", line, "prev",
+            "prev.<artifact> reads the previous run of the same pipp instance (Decision 14); a mapp receives everything through its in ports.");
+        if (!parts.length)
+          checkFail("prev. needs an artifact — prev.<out> for this pipp's own out port, prev.<step>.<artifact> for a step's artifact, or prev.<loop>[i].<step>.<artifact> for a loop iteration (Decisions 14, 21).", line, "prev");
+        if (parts[0].kind === "index")
+          checkFail("prev. references name their step or loop — a positional prev.[…] is rejected, because inserting a loop would renumber it and the reference would silently point elsewhere (Decision 21). Name the loop (turns = whl(…)) and write prev.turns[i].…", line, "prev",
+            "Give the loop a name with ordinary step syntax: turns = whl(condition), then prev.turns[3].move.step.");
+        var first = parts[0].name;
+        var kinds = [];
+        if (catalog.outs[first]) kinds.push("the out port prev." + first);
+        if (catalog.steps[first]) kinds.push("the step prev." + first + ".<artifact>");
+        if (catalog.loops[first]) kinds.push("the named loop prev." + first + "[i].…");
+        if (kinds.length > 1)
+          checkFail("prev." + first + " is ambiguous — it could mean " + kinds.join(" or ") + ". Rename one of them so prev." + first + " means one thing (Decision 15: ambiguity is a check-time error, never a guess).", line, first,
+            "Candidates: " + kinds.join("; ") + ".");
+        if (!kinds.length) {
+          if (catalog.unnamedBodySteps[first])
+            checkFail("prev." + first + " would need an unnamed loop — '" + first + "' is a step inside a loop with no name, and a loop must be named to be referenced via prev. (Decision 21). Name the loop: turns = whl(…), then write prev.turns[i]." + first + ".<artifact>.", line, first,
+              "The name is optional to run and view a loop, but required to reference it — positional references are rejected so inserting a loop cannot renumber them.");
+          checkFail("prev." + first + " does not exist — this pipp has no out port, step, or named loop called '" + first + "'. Available: " + catalogNames() + ".", line, first,
+            "prev. reads the previous run of this same pipp instance (Decision 14); on the first run it is nul, so prev." + first + " ?? <default> is the first-run fallback once the name exists.");
+        }
+        if (catalog.steps[first]) {
+          if (catalog.steps[first].count > 1)
+            checkFail("prev." + first + " is ambiguous — step '" + first + "' is assigned " + catalog.steps[first].count + " times in this pipp, so the previous run's '" + first + "' could mean any of them. Rename the steps so each name is one step (Decision 15).", line, first);
+          if (parts.length >= 2 && parts[1].kind === "member" && catalog.steps[first].ports) {
+            var art = parts[1].name, found = false;
+            catalog.steps[first].ports.forEach(function (p) { if (p.name === art) found = true; });
+            if (!found)
+              checkFail("prev." + first + "." + art + " does not exist — step '" + first + "' produces " +
+                catalog.steps[first].ports.map(function (p) { return p.name; }).join(", ") + ", not '" + art + "'.", line, art,
+                "Write prev." + first + "." + (catalog.steps[first].ports[0] ? catalog.steps[first].ports[0].name : "<artifact>") + " for one of its artifacts.");
           }
+        }
+        if (catalog.loops[first]) {
+          var info = catalog.loops[first];
+          if (parts.length >= 2 && parts[1].kind === "member")
+            checkFail("prev." + first + "." + parts[1].name + " needs an iteration — a named loop's artifacts are per iteration: prev." + first + "[3].<step>.<artifact> (0-based; an iteration that did not happen reads nul).", line, parts[1].name,
+              "Write prev." + first + "[0]." + parts[1].name + " for the first iteration, or prev." + first + " for the whole turn-by-turn record.");
+          if (parts.length >= 3 && parts[2].kind === "member") {
+            var inner = parts[2].name;
+            if (!info.steps[inner] && !info.vars[inner] && !info.loops[inner]) {
+              if (info.unnamedBodySteps[inner])
+                checkFail("prev." + first + "[i]." + inner + " would need an unnamed inner loop — name the inner loop (inner = whl(…)) and write prev." + first + "[i].inner[j]." + inner + ".<artifact> (Decision 21).", line, inner);
+              var innerNames = Object.keys(info.steps).concat(Object.keys(info.vars)).concat(Object.keys(info.loops));
+              checkFail("prev." + first + "[i]." + inner + " does not exist — loop '" + first + "' has no body step, variable, or named inner loop called '" + inner + "'" +
+                (innerNames.length ? ". Its body has: " + innerNames.join(", ") + "." : "."), line, inner);
+            }
+            if (info.steps[inner] && parts.length >= 4 && parts[3].kind === "member" && info.steps[inner].ports) {
+              var art2 = parts[3].name, found2 = false;
+              info.steps[inner].ports.forEach(function (p) { if (p.name === art2) found2 = true; });
+              if (!found2)
+                checkFail("prev." + first + "[i]." + inner + "." + art2 + " does not exist — body step '" + inner + "' produces " +
+                  info.steps[inner].ports.map(function (p) { return p.name; }).join(", ") + ", not '" + art2 + "'.", line, art2);
+            }
+          }
+        }
+      }
+      /* Scope-aware expression check (pipps): prev. validation,
+         ask. inside a loop body, and name resolution in the
+         Decision 15 order — earlier steps and variables, then
+         prev., then in ports. A body-only name referenced after
+         its loop, and a forward reference to a later step, are
+         check errors. Mapps keep their existing checking except
+         prev. (rejected above) and named loops. */
+      function isDeclared(scopes, name) {
+        for (var i = scopes.length - 1; i >= 0; i--) if (scopes[i][name]) return true;
+        return false;
+      }
+      function checkIdent(name, line, scopes) {
+        if (!isPipp) return;
+        if (name === "ask" || name === "parm" || name === "in" || name === "prev" || name === "ths") return;
+        if (isDeclared(scopes, name)) return;
+        if (T.bodyOnly[name])
+          checkFail("'" + name + "' is only inside the loop body — body names are not referenceable after the loop in the same run (that would mean the last iteration's value, ambiguous if the loop ran zero times). Assign it to a variable declared before the loop, or read it next run via prev.<loop>[i]." + name + " (Decision 21).", line, name,
+            "Declare the variable before the loop (type-first, like int " + name + " as 0) and assign to it inside the body — only variables declared before the loop carry values out.");
+        if (catalog.steps[name] || catalog.loops[name])
+          checkFail("'" + name + "' is not produced yet at this point — a step may reference only earlier steps, the prev. snapshot, and the in ports (Decision 15). For the previous run's value write prev." + name + (catalog.loops[name] ? "[i].<step>.<artifact>" : ".<artifact>") + ".", line, name,
+            "Forward references are rejected: steps run in order, once. prev. is how a later step's previous-run artifact is read.");
+        checkFail("Unknown name '" + name + "' — it is not an in port, an earlier step, or a variable declared before this point (Decision 15). Declare it first: a typed variable like `str " + name + " as …`, or read the previous run with prev." + name + " if it is an out port or step.", line, name);
+      }
+      function checkExpr(e, scopes, inLoop) {
+        if (!e || typeof e !== "object") return;
+        if (Array.isArray(e)) { e.forEach(function (x) { checkExpr(x, scopes, inLoop); }); return; }
+        var parts = prevChainParts(e);
+        if (parts) {
+          validatePrevRef(e, parts);
+          parts.forEach(function (pt) { if (pt.kind === "index") checkExpr(pt.expr, scopes, inLoop); });
           return;
         }
-        Object.keys(e).forEach(function (k) { if (k !== "line") scanExpr(e[k]); });
+        switch (e.t) {
+          case "ident":
+            if (e.name === "prev") validatePrevRef(e, []);
+            else checkIdent(e.name, e.line, scopes);
+            return;
+          case "member": {
+            var root = e, chain = [];
+            while (root && root.t === "member") { chain.unshift(root.name); root = root.obj; }
+            if (root && root.t === "ident") {
+              if (root.name === "ask" && inLoop && isPipp)
+                checkFail("ask." + chain[0] + " inside a loop body would need a fresh prompt per iteration — loops do not prompt per turn (Decisions 18, 21). Supply the per-turn values up front as a list (feh), generate them with a pure mapp, or collect the ask before the loop.", e.line, "ask",
+                  "Per-turn input in a loop is a list or a generated value; interactive turns are prev. with one Run per turn.");
+              if (root.name !== "ask" && root.name !== "parm" && root.name !== "in" && root.name !== "ths" && !isDeclared(scopes, root.name)) {
+                /* A dotted name that is not a declared variable is
+                   a namespace / class / sys path (demo.count_words,
+                   cards.Card.label) — the call checker resolves it. */
+                if (!isPipp) return;
+                if (catalog.steps[root.name] || catalog.loops[root.name] || T.bodyOnly[root.name]) checkIdent(root.name, e.line, scopes);
+                return;
+              }
+              return;
+            }
+            checkExpr(e.obj, scopes, inLoop);
+            return;
+          }
+          case "index": checkExpr(e.obj, scopes, inLoop); checkExpr(e.idx, scopes, inLoop); return;
+          case "call":
+            checkExpr(e.callee, scopes, inLoop);
+            e.args.forEach(function (a) { checkExpr(a.value, scopes, inLoop); });
+            return;
+          case "new": {
+            e.args.forEach(function (a) { checkExpr(a.value, scopes, inLoop); });
+            var cls = registry[e.classId];
+            if (cls && cls.kind === "cls") {
+              validateDeclaredCtors(cls, registry);
+              var picked = selectCtor(cls, e.args.map(function (a) {
+                return { name: a.name, type: inferCheckType(a.value, T, entry, registry) };
+              }), e.line);
+              checkCtorOmitted(cls, picked.ctor, registry, e.line);
+            }
+            return;
+          }
+          case "rowlit": e.fields.forEach(function (f) { checkExpr(f.value, scopes, inLoop); }); return;
+          case "wth": checkExpr(e.obj, scopes, inLoop); e.changes.forEach(function (c) { checkExpr(c.value, scopes, inLoop); }); return;
+          case "list": e.items.forEach(function (x) { checkExpr(x, scopes, inLoop); }); return;
+          case "cast": case "not": case "neg": case "postinc": case "listpop": checkExpr(e.expr || e.e || e.obj, scopes, inLoop); return;
+          case "where": checkExpr(e.obj, scopes, inLoop); checkExpr(e.value, scopes, inLoop); return;
+          case "bin":
+            checkExpr(e.l, scopes, inLoop);
+            if (e.op !== "is" && e.op !== "as") checkExpr(e.r, scopes, inLoop);
+            return;
+          default: return;
+        }
       }
-      function walk(stmts) {
+      function snapshotT() {
+        var snap = { types: {}, bundles: {}, declared: {} };
+        ["types", "bundles", "declared"].forEach(function (k) {
+          Object.keys(T[k]).forEach(function (n) { snap[k][n] = T[k][n]; });
+        });
+        return snap;
+      }
+      function restoreT(snap, keepNames) {
+        ["types", "bundles", "declared"].forEach(function (k) {
+          var kept = {};
+          (keepNames || []).forEach(function (n) { if (T[k][n] !== undefined) kept[n] = T[k][n]; });
+          T[k] = {};
+          Object.keys(snap[k]).forEach(function (n) { T[k][n] = snap[k][n]; });
+          Object.keys(kept).forEach(function (n) { T[k][n] = kept[n]; });
+        });
+      }
+      function walk(stmts, scopes, inLoop) {
         (stmts || []).forEach(function (st) {
           if (!st) return;
           if (st.t === "assign") {
-            scanExpr(st.expr);
+            if (st.name === "prev" || st.name === "ask" || st.name === "parm" || st.name === "in")
+              checkFail("'" + st.name + "' is a source, not a variable — it cannot be assigned to. prev. reads the previous run, ask. / parm. / in. read run inputs (Decision 14).", st.line, st.name);
+            checkExpr(st.expr, scopes, inLoop);
             var rt = inferCheckType(st.expr, T, entry, registry);
             var decl = st.declType || T.declared[st.name] || null;
             if (decl && !st.op && !typesFit(decl, rt)) fail(st, st.name, decl, rt);
@@ -2899,22 +3294,113 @@
                 ? ce.outPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; })
                 : ce.outPorts;
             }
+            if (st.declType || !isDeclared(scopes, st.name)) {
+              scopes[scopes.length - 1][st.name] = true;
+              if (scopes.length === 1) delete T.bodyOnly[st.name];
+            }
             return;
           }
-          if (st.t === "feh") { scanExpr(st.list); var lt = inferCheckType(st.list, T, entry, registry); T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any"; walk(st.block); return; }
-          if (st.t === "for") { if (st.init) walk([st.init]); scanExpr(st.cond); walk(st.block); if (st.step) walk([st.step]); return; }
-          if (st.t === "if") { st.arms.forEach(function (a) { scanExpr(a.cond); walk(a.block); }); walk(st.elseBlock); return; }
-          if (st.t === "whl") { scanExpr(st.cond); walk(st.block); return; }
-          if (st.t === "try") { walk(st.block); walk(st.catchBlock); walk(st.finBlock); return; }
-          if (st.t === "swi") { scanExpr(st.expr); st.cases.forEach(function (c) { scanExpr(c.value); walk(c.block); }); walk(st.defBlock); return; }
-          /* expr / thr / listop / dynassign / ret: scan whatever
-             expression the statement carries. */
-          ["expr", "idx", "values"].forEach(function (k) { if (st[k]) scanExpr(st[k]); });
+          if (st.t === "whl" || st.t === "feh" || st.t === "for") {
+            if (st.loopName && !isPipp)
+              checkFail("A named loop step (turns = " + st.t + "(…)) is a pipp loop (Decision 21) — in a mapp, write the plain loop form (" + st.t + " …) with no step name. Named loops exist so a pipp can reference iterations via prev.turns[i].…", st.line, st.loopName);
+            if (st.maxExpr) checkExpr(st.maxExpr, scopes, inLoop);
+            var outerNames = [];
+            scopes.forEach(function (fr) { Object.keys(fr).forEach(function (n) { if (outerNames.indexOf(n) < 0) outerNames.push(n); }); });
+            var snap = isPipp ? snapshotT() : null;
+            var frame = {};
+            if (st.t === "feh") {
+              checkExpr(st.list, scopes, inLoop);
+              var lt = inferCheckType(st.list, T, entry, registry);
+              T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any";
+              frame[st.varName] = true;
+            }
+            if (st.t === "for") {
+              if (st.init) {
+                if (st.init.t === "assign") {
+                  checkExpr(st.init.expr, scopes, inLoop);
+                  if (!isDeclared(scopes, st.init.name)) frame[st.init.name] = true;
+                  T.types[st.init.name] = st.init.declType || inferCheckType(st.init.expr, T, entry, registry);
+                  if (st.init.declType) T.declared[st.init.name] = st.init.declType;
+                } else checkExpr(st.init.expr, scopes, inLoop);
+              }
+              checkExpr(st.cond, scopes.concat([frame]), true);
+              if (st.step) {
+                if (st.step.t === "assign") checkExpr(st.step.expr, scopes.concat([frame]), true);
+                else checkExpr(st.step.expr, scopes.concat([frame]), true);
+              }
+            }
+            if (st.t === "whl") checkExpr(st.cond, scopes, true);
+            scopes.push(frame);
+            walk(st.block, scopes, true);
+            scopes.pop();
+            if (isPipp) {
+              Object.keys(frame).forEach(function (n) {
+                if (!isDeclared(scopes, n)) T.bodyOnly[n] = st.loopName || "the loop";
+              });
+              restoreT(snap, outerNames);
+            }
+            if (st.loopName) {
+              scopes[scopes.length - 1][st.loopName] = true;
+              delete T.bodyOnly[st.loopName];
+              T.types[st.loopName] = "lst any";
+              delete T.bundles[st.loopName];
+            }
+            return;
+          }
+          if (st.t === "brk" || st.t === "ctn") {
+            if (isPipp)
+              checkFail("'" + st.t + "' is not available in a pipp loop — the loop condition is the only exit (Decision 21). Express the exit in the condition, via the loop variable: turns = whl(s.is_done eq fal and …).", st.line, st.t,
+                "brk / ctn stay available in mapp loops; pipp loops exit by condition so the turn record stays complete.");
+            return;
+          }
+          if (st.t === "if") { st.arms.forEach(function (a) { checkExpr(a.cond, scopes, inLoop); walk(a.block, scopes, inLoop); }); walk(st.elseBlock, scopes, inLoop); return; }
+          if (st.t === "try") {
+            walk(st.block, scopes, inLoop);
+            if (st.catchName) { scopes[scopes.length - 1][st.catchName] = true; T.types[st.catchName] = "str"; }
+            walk(st.catchBlock, scopes, inLoop); walk(st.finBlock, scopes, inLoop); return;
+          }
+          if (st.t === "swi") { checkExpr(st.expr, scopes, inLoop); st.cases.forEach(function (c) { checkExpr(c.value, scopes, inLoop); walk(c.block, scopes, inLoop); }); walk(st.defBlock, scopes, inLoop); return; }
+          if (st.t === "listop" || st.t === "dynassign") {
+            checkIdent(st.name, st.line, scopes);
+            if (st.idx) checkExpr(st.idx, scopes, inLoop);
+            checkExpr(st.expr, scopes, inLoop);
+            return;
+          }
+          ["expr", "idx", "values"].forEach(function (k) { if (st[k]) checkExpr(st[k], scopes, inLoop); });
         });
       }
-      walk(entry.body);
+      var rootFrame = {};
+      entry.inPorts.forEach(function (p) { rootFrame[p.name] = true; });
+      entry.outPorts.forEach(function (p) { rootFrame[p.name] = true; });
+      if (entry.className) rootFrame.ths = true;
+      walk(entry.body, [rootFrame], false);
     }
 
+    /* Decisions 14, 16, 19: prev. snapshot plumbing. A snapshot
+       is a plain JSON-shaped object — out ports by name, step
+       bundles by step name, named-loop iteration records by loop
+       name — cloned at run start (frozen for the whole run) and
+       cloned again when stored, so neither the run nor later
+       mutation can reach back into history. Instance identity is
+       workbench + call path; the store is supplied by the caller
+       (the workbench manifest in the app, a memory store in
+       tests) through ctx.getPrev / ctx.putPrev. */
+    function cloneValue(v) {
+      if (v === null || v === undefined || typeof v !== "object") return v === undefined ? null : v;
+      return JSON.parse(JSON.stringify(v));
+    }
+    function makeMemoryPrevStore() {
+      var data = {};
+      return {
+        data: data,
+        get: function (key) { var r = data[key]; return r ? cloneValue(r.snapshot) : null; },
+        put: function (key, record) { data[key] = cloneValue(record); },
+        clear: function (key) { delete data[key]; }
+      };
+    }
+    function instanceLabel(workbenchName, path) {
+      return (workbenchName || "Local workspace") + " \u00b7 " + (path || []).join(" \u2192 ");
+    }
     function invoke(entry, argVals, ctx, line, receiver) {
       if (ctx.depth > 60) throw CSError("Calls nested too deep — a mapp is probably calling itself", line);
       checkRunDeadline(ctx, line, entry.id);
@@ -2934,9 +3420,37 @@
       }
       Object.keys(bound).forEach(function (k) { env[k] = bound[k]; });
       env.ask = ctx.ask; env.parm = ctx.parm; env["in"] = ctx.imports;
+      /* Decision 16: each pipp call is a fresh instance —
+         identity is workbench + call path (the parent path, the
+         step name that called it, then this pipp). The prev.
+         snapshot is read once, here at run start, and frozen:
+         steps rerunning during the run never change what prev.
+         reads (Decision 14). Fresh run (Decision 19) reads an
+         empty snapshot for the root instance only; history is
+         untouched and this run's artifacts become the new prev. */
+      var isPipp = entry.kind === "pipp";
+      var parentPath = ctx.instancePath || [];
+      var instancePath = parentPath;
+      var instanceKey = ctx.pippInstanceKey || null;
+      var prevSnapshot = {};
+      if (isPipp) {
+        instancePath = parentPath.length && ctx.currentStepName
+          ? parentPath.concat([ctx.currentStepName, entry.id])
+          : parentPath.concat([entry.id]);
+        instanceKey = (ctx.workbenchId || "local") + "|" + instancePath.join("/");
+        if (ctx.freshPrev) prevSnapshot = {};
+        else if (typeof ctx.getPrev === "function") prevSnapshot = cloneValue(ctx.getPrev(instanceKey)) || {};
+        env.prev = prevSnapshot;
+      }
       var sub = { registry: ctx.registry, ask: ctx.ask, parm: ctx.parm, imports: ctx.imports,
                   depth: ctx.depth + 1, currentNs: entry.ns, trace: ctx.trace, topLevel: entry.kind === "pipp", lastValue: undefined,
                   runDeadline: ctx.runDeadline, entryId: entry.id, warnings: ctx.warnings,
+                  entryKind: entry.kind, workbenchId: ctx.workbenchId, workbenchName: ctx.workbenchName,
+                  instancePath: instancePath, pippInstanceKey: instanceKey,
+                  getPrev: ctx.getPrev, putPrev: ctx.putPrev,
+                  freshPrev: false, loopAllowance: ctx.loopAllowance || {},
+                  instances: ctx.instances || (ctx.instances = []),
+                  currentStepName: null, iterationRecord: null, loopLabelStack: [], loopSeq: 0,
                   /* For "did you mean…?" suggestions: the names this
                      entry declares, including out ports env does not
                      hold until they are assigned. */
@@ -2979,11 +3493,208 @@
         if (Array.isArray(v) && v.length > RUN_LIMITS.maxOutputRows)
           throw CSError("Stopped in " + entry.id + " -- its output \"" + p.name + "\" has " + v.length + " rows, over the " + RUN_LIMITS.maxOutputRows + "-row output limit for one run (product plan p. 12). Nothing was saved from this step.", line);
       });
+      if (isPipp) {
+        /* The run succeeded: its artifacts become this instance's
+           new prev. (Decision 14). Steps and named loops first,
+           out ports last so the short form prev.<out> wins a name
+           collision the checker would have flagged ambiguous. A
+           failed run records nothing — state does not advance on
+           a failure. */
+        var snapshot = {};
+        (ctx.trace || []).forEach(function (rec) {
+          if (!rec || rec.instanceKey !== instanceKey || rec.status !== "done") return;
+          if (rec.loopName) snapshot[rec.loopName] = cloneValue(rec.iterationData || []);
+          else if (rec.outputs && typeof rec.outputs === "object") snapshot[rec.step] = cloneValue(rec.outputs);
+        });
+        entry.outPorts.forEach(function (p) { snapshot[p.name] = cloneValue(bundle[p.name]); });
+        var record = { key: instanceKey, workbenchId: ctx.workbenchId || "local",
+          workbenchName: ctx.workbenchName || "Local workspace",
+          path: instancePath.slice(), pippId: entry.id,
+          label: instanceLabel(ctx.workbenchName, instancePath), snapshot: snapshot };
+        sub.instances.push(record);
+        if (typeof ctx.putPrev === "function") ctx.putPrev(instanceKey, cloneValue(record));
+      }
       return bundle;
     }
 
     function execBlock(stmts, env, ctx) {
       for (var i = 0; i < stmts.length; i++) execStmt(stmts[i], env, ctx);
+    }
+
+    /* Decision 21: pipp loop execution. The body is its own
+       scope: it reads outer names, assignments to variables
+       declared before the loop carry out (that is how state
+       escapes, rebound each iteration), and names created inside
+       stay inside. Every iteration is recorded — loop-variable
+       state plus body-step artifacts — collapsed in the UI as a
+       turn-by-turn list, referenceable next run as
+       prev.<loop>[i].<step>.<artifact>. The threshold (default
+       1,000,000, or the loop's max argument) pauses the run:
+       the pause error carries the allowance key, and continuing
+       re-runs with one more threshold's worth allowed — pipps
+       are pure and prev. is frozen, so the re-run reaches the
+       same state deterministically and goes further. */
+    function execPippLoop(stmt, env, ctx) {
+      var parentLabel = (ctx.loopLabelStack || []).length ? ctx.loopLabelStack[ctx.loopLabelStack.length - 1] : null;
+      var label = stmt.loopName || (parentLabel ? parentLabel + " \u00b7 inner " + (++ctx.loopSeq) : "Loop " + (++ctx.loopSeq));
+      var rec = { step: stmt.loopName || label, loopName: stmt.loopName || null, label: label,
+                  target: "loop", status: "running", error: null, line: stmt.line,
+                  iterations: [], iterationData: [],
+                  instanceKey: ctx.pippInstanceKey || null,
+                  instancePath: (ctx.instancePath || []).slice(),
+                  instanceLabel: instanceLabel(ctx.workbenchName, ctx.instancePath || []) };
+      if (ctx.iterationRecord) ctx.iterationRecord.steps.push(rec);
+      else ctx.trace.push(rec);
+      var threshold = 1000000;
+      if (stmt.maxExpr) {
+        var mv = evalExpr(stmt.maxExpr, env, ctx);
+        if (typeof mv !== "number" || !(mv > 0))
+          throw CSError("A loop max threshold needs a positive number — got " + display(mv) + " (turns = whl(condition, max 5000))", stmt.line);
+        threshold = Math.floor(mv);
+      }
+      var allowanceKey = (ctx.pippInstanceKey || ctx.entryId || "") + "|" + label + "|" + stmt.line;
+      var allowed = threshold * (1 + ((ctx.loopAllowance && ctx.loopAllowance[allowanceKey]) || 0));
+      var outerKeys = Object.keys(env);
+      var shadowNames = {};
+      (stmt.block || []).forEach(function (bs) {
+        if (bs.t === "assign" && bs.declType && outerKeys.indexOf(bs.name) >= 0) shadowNames[bs.name] = true;
+      });
+      var count = 0;
+      function pauseError() {
+        rec.status = "paused";
+        var e = CSError("Loop " + label + " paused at its threshold of " + threshold.toLocaleString("en-US") +
+          " iteration" + (threshold === 1 ? "" : "s") + " (" + count + " done) — stop here, or continue for another " +
+          threshold.toLocaleString("en-US") + ". Raise it in the loop header with max if this simulation legitimately needs more turns (Decision 21).", stmt.line,
+          { hint: "Continue runs another threshold's worth of iterations; Stop ends the run with the iterations recorded so far in the step trace." });
+        e.isLoopThreshold = true;
+        e.loopAllowanceKey = allowanceKey;
+        e.loopLabel = label;
+        e.threshold = threshold;
+        e.iterationsDone = count;
+        e.trace = ctx.trace;
+        return e;
+      }
+      function runIteration(setup) {
+        if (count >= allowed) throw pauseError();
+        if ((count & 255) === 0) checkRunDeadline(ctx, stmt.line, ctx.entryId);
+        var index = count;
+        var bodyEnv = {};
+        Object.keys(env).forEach(function (k) { bodyEnv[k] = env[k]; });
+        if (setup) setup(bodyEnv);
+        var iterRec = { index: index, status: "running", steps: [], vars: {}, error: null };
+        var bodyCtx = childCtx(ctx);
+        bodyCtx.iterationRecord = iterRec;
+        bodyCtx.loopLabelStack = (ctx.loopLabelStack || []).concat([label]);
+        bodyCtx.loopSeq = 0;
+        var before = {};
+        outerKeys.forEach(function (k) { before[k] = env[k]; });
+        function copyBack(extra) {
+          outerKeys.concat(extra || []).forEach(function (k) {
+            if (k === "prev" || k === "ask" || k === "parm" || k === "in") return;
+            if (shadowNames[k] && !(extra && extra.indexOf(k) >= 0)) return;
+            if (Object.prototype.hasOwnProperty.call(bodyEnv, k)) env[k] = bodyEnv[k];
+          });
+        }
+        function finishVars(extra) {
+          var vars = {};
+          outerKeys.concat(extra || []).forEach(function (k) {
+            if (k === "prev" || k === "ask" || k === "parm" || k === "in") return;
+            if (shadowNames[k]) return;
+            var assigned = iterRec.steps.some(function (sr) { return sr.step === k && sr.status === "done"; });
+            if (bodyEnv[k] !== before[k] || assigned || (extra && extra.indexOf(k) >= 0))
+              vars[k] = cloneValue(bodyEnv[k]);
+          });
+          iterRec.vars = vars;
+          var data = {};
+          Object.keys(vars).forEach(function (k) { data[k] = cloneValue(vars[k]); });
+          iterRec.steps.forEach(function (sr) {
+            if (sr.status !== "done") return;
+            if (sr.target === "loop" && sr.loopName) data[sr.loopName] = cloneValue(sr.iterationData || []);
+            else if (sr.outputs !== undefined) data[sr.step] = cloneValue(sr.outputs);
+          });
+          return data;
+        }
+        try {
+          execBlock(stmt.block, bodyEnv, bodyCtx);
+        } catch (e) {
+          if (e instanceof RetSignal) {
+            copyBack(setup && setup.extra);
+            iterRec.status = "done";
+            rec.iterations.push(iterRec);
+            rec.iterationData.push(finishVars(setup && setup.extra));
+            count++;
+            rec.status = "done";
+            if (stmt.loopName) env[stmt.loopName] = rec.iterationData;
+            throw e;
+          }
+          if (e instanceof BrkSignal || e instanceof CtnSignal)
+            throw CSError("'" + (e instanceof BrkSignal ? "brk" : "ctn") + "' is not available in a pipp loop — the loop condition is the only exit (Decision 21)", stmt.line, { stage: "check" });
+          iterRec.status = "failed";
+          iterRec.error = e;
+          var dataF = finishVars(setup && setup.extra);
+          rec.iterations.push(iterRec);
+          rec.iterationData.push(dataF);
+          rec.status = "failed";
+          rec.error = e;
+          if (e && e.isCSError && !e.loopIteration && e.loopIteration !== 0) {
+            var failedStep = null;
+            iterRec.steps.forEach(function (sr) { if (sr.status === "failed") failedStep = sr.step; });
+            e.loopLabel = label;
+            e.loopIteration = index;
+            e.stateSummary = Object.keys(iterRec.vars).map(function (k) {
+              var v = iterRec.vars[k];
+              return k + " = " + (v && typeof v === "object" ? JSON.stringify(v) : display(v));
+            }).join(", ");
+            e.message = "Loop " + label + " iteration " + index +
+              (failedStep ? ", step " + failedStep : "") + " failed: " + e.message +
+              (e.stateSummary ? " State at iteration " + index + ": " + e.stateSummary + "." : "");
+            e.trace = ctx.trace;
+          }
+          throw e;
+        }
+        copyBack(setup && setup.extra);
+        iterRec.status = "done";
+        rec.iterations.push(iterRec);
+        rec.iterationData.push(finishVars(setup && setup.extra));
+        count++;
+      }
+      try {
+        if (stmt.t === "whl") {
+          while (truthy(evalExpr(stmt.cond, env, ctx))) runIteration(null);
+        } else if (stmt.t === "feh") {
+          var list = evalExpr(stmt.list, env, ctx);
+          if (!Array.isArray(list)) throw CSError("feh loops over a list — got a " + typeName(list), stmt.line);
+          var items = list.slice();
+          for (var fi = 0; fi < items.length; fi++) {
+            (function (item) {
+              var setup = function (bodyEnv) { bodyEnv[stmt.varName] = item; };
+              setup.extra = [stmt.varName];
+              runIteration(setup);
+            })(items[fi]);
+          }
+        } else if (stmt.t === "for") {
+          var counterName = stmt.init && stmt.init.t === "assign" ? stmt.init.name : null;
+          var counterOuter = counterName && outerKeys.indexOf(counterName) >= 0;
+          if (stmt.init) execStmt(stmt.init, env, ctx);
+          try {
+            while (truthy(evalExpr(stmt.cond, env, ctx))) {
+              var setup2 = function () {};
+              setup2.extra = counterName ? [counterName] : [];
+              runIteration(setup2);
+              if (stmt.step) execStmt(stmt.step, env, ctx);
+            }
+          } finally {
+            if (counterName && !counterOuter) delete env[counterName];
+          }
+        }
+      } catch (e) {
+        if (e instanceof RetSignal) throw e;
+        if (rec.status === "running") { rec.status = e && e.isLoopThreshold ? "paused" : "failed"; rec.error = e; }
+        throw e;
+      }
+      rec.status = "done";
+      if (stmt.loopName) env[stmt.loopName] = rec.iterationData;
+      return;
     }
 
     function execStmt(stmt, env, ctx) {
@@ -3002,11 +3713,34 @@
               var uqStep = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
               if (uqStep.id) stepTarget = uqStep.id;
             }
-            rec = { step: stmt.name, target: stepTarget, status: "running", error: null, line: stmt.line };
+            rec = { step: stmt.name, target: stepTarget, status: "running", error: null, line: stmt.line,
+                    instanceKey: ctx.pippInstanceKey || null,
+                    instancePath: (ctx.instancePath || []).slice(),
+                    instanceLabel: instanceLabel(ctx.workbenchName, ctx.instancePath || []) };
             ctx.trace.push(rec);
           }
+          /* Decision 21: every body assignment is recorded in its
+             iteration — call steps with their bundle, plain
+             assignments with their value — so the turn-by-turn
+             record is complete and prev.<loop>[i].<step> can read
+             it next run. */
+          var iterRec = null;
+          if (ctx.iterationRecord) {
+            iterRec = { step: stmt.name, target: stmt.expr.t === "call" ? (function () {
+                          var pp3 = flattenCallee(stmt.expr.callee);
+                          return pp3 ? pp3.slice(-2).join(".") : "call";
+                        })() : null,
+                        status: "running", error: null, line: stmt.line, declType: stmt.declType || null };
+            ctx.iterationRecord.steps.push(iterRec);
+          }
           try {
-            var v = evalExpr(stmt.expr, env, ctx);
+            var stepCtx = ctx;
+            if (stmt.expr.t === "call") {
+              stepCtx = {};
+              Object.keys(ctx).forEach(function (k) { stepCtx[k] = ctx[k]; });
+              stepCtx.currentStepName = stmt.name;
+            }
+            var v = evalExpr(stmt.expr, env, stepCtx);
             /* The += trap (sys-migration v2 §3.3/§5a.1): a bare
                `list += value` used to fall into compoundApply's
                string branch and silently turn the list into text
@@ -3021,8 +3755,10 @@
             if (stmt.op) v = compoundApply(stmt.op, env[stmt.name], v, stmt.line);
             env[stmt.name] = v;
             if (rec) { rec.status = "done"; rec.outputs = v; }
+            if (iterRec) { iterRec.status = "done"; iterRec.outputs = cloneValue(v); }
           } catch (e) {
             if (rec) { rec.status = "failed"; rec.error = e; }
+            if (iterRec) { iterRec.status = "failed"; iterRec.error = e; }
             throw e;
           }
           return;
@@ -3081,6 +3817,7 @@
           return;
         }
         case "feh": {
+          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
           var list = evalExpr(stmt.list, env, ctx);
           if (!Array.isArray(list)) throw CSError("feh loops over a list — got a " + typeName(list), stmt.line);
           var had = Object.prototype.hasOwnProperty.call(env, stmt.varName), old = env[stmt.varName];
@@ -3094,10 +3831,11 @@
           return;
         }
         case "for": {
+          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
           execStmt(stmt.init, env, ctx);
           var guard = 0;
           while (truthy(evalExpr(stmt.cond, env, ctx))) {
-            if (++guard > 200000) throw CSError("Loop ran 200,000 times — stopped it", stmt.line);
+            if (++guard > (stmt.maxExpr ? Math.max(1, Math.floor(evalExpr(stmt.maxExpr, env, ctx)) || 200000) : 200000)) throw CSError("Loop ran " + guard.toLocaleString("en-US") + " times — stopped it at its limit", stmt.line);
             checkRunDeadline(ctx, stmt.line, ctx.entryId);
             try { execBlock(stmt.block, env, childCtx(ctx)); }
             catch (e) { if (e instanceof BrkSignal) break; if (e instanceof CtnSignal) { /* fall through to step */ } else throw e; }
@@ -3106,9 +3844,10 @@
           return;
         }
         case "whl": {
+          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
           var g2 = 0;
           while (truthy(evalExpr(stmt.cond, env, ctx))) {
-            if (++g2 > 200000) throw CSError("Loop ran 200,000 times — stopped it", stmt.line);
+            if (++g2 > (stmt.maxExpr ? Math.max(1, Math.floor(evalExpr(stmt.maxExpr, env, ctx)) || 200000) : 200000)) throw CSError("Loop ran " + g2.toLocaleString("en-US") + " times — stopped it at its limit", stmt.line);
             checkRunDeadline(ctx, stmt.line, ctx.entryId);
             try { execBlock(stmt.block, env, childCtx(ctx)); }
             catch (e) { if (e instanceof BrkSignal) break; if (e instanceof CtnSignal) continue; throw e; }
@@ -3179,7 +3918,18 @@
         imports[imp.name] = content;
       }
       var baseEnv = function () { var e = {}; Object.keys(values).forEach(function (k) { e[k] = values[k]; }); e.ask = asks; e.parm = values; e["in"] = imports; return e; };
-      var ctx = { registry: registry, ask: asks, parm: values, imports: imports, depth: 0, currentNs: null, trace: [], topLevel: false, lastValue: undefined, runDeadline: Date.now() + RUN_LIMITS.maxRunMs, warnings: [] };
+      /* Decisions 14, 16, 19, 21: the caller supplies the prev.
+         store (workbench manifest in the app), the workbench
+         identity that keys instances, a Fresh run flag (empty
+         snapshot for the first pipp run, history intact), and
+         loop-threshold allowances granted by Continue. */
+      var prevStore = overrides.prevStore || null;
+      var ctx = { registry: registry, ask: asks, parm: values, imports: imports, depth: 0, currentNs: null, trace: [], topLevel: false, lastValue: undefined, runDeadline: Date.now() + RUN_LIMITS.maxRunMs, warnings: [],
+                  workbenchId: overrides.workbenchId || "local", workbenchName: overrides.workbenchName || "Local workspace",
+                  getPrev: overrides.getPrev || (prevStore ? prevStore.get : null),
+                  putPrev: overrides.putPrev || (prevStore ? prevStore.put : null),
+                  freshPrev: !!overrides.freshPrev, loopAllowance: overrides.loopAllowance || {},
+                  instances: [], instancePath: [], pippInstanceKey: null, currentStepName: null };
       for (i = 0; i < parm.values.length; i++) {
         values[parm.values[i].name] = evalExpr(parm.values[i].expr, baseEnv(), ctx);
       }
@@ -3204,9 +3954,10 @@
         }
         var out;
         try { out = evalExpr(runLine.call, baseEnv(), ctx); }
-        catch (e) { e.trace = ctx.trace; throw e; }
+        catch (e) { e.trace = ctx.trace; e.instances = ctx.instances; throw e; }
+        ctx.freshPrev = false;
         var entry = registry[target];
         results.push({ target: target, outPorts: entry ? entry.outPorts : Object.keys(out).map(function (k) { return { name: k, type: "any" }; }), bundle: out });
       }
-      return { results: results, trace: ctx.trace, savs: parm.savs, parmName: parm.name, warnings: ctx.warnings };
+      return { results: results, trace: ctx.trace, savs: parm.savs, parmName: parm.name, warnings: ctx.warnings, instances: ctx.instances };
     }

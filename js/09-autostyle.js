@@ -173,7 +173,7 @@ function applyAutostyleToSource(src, settings) {
     var len = (e - s) / 2 + 1, pos = (i - s) / 2;
     if (len >= 2) {
       var first = T[s].value;
-      if (first === "ask" || first === "parm" || first === "in") return pos === 0 ? "syntax" : "variable";
+      if (first === "ask" || first === "parm" || first === "in" || first === "prev") return pos === 0 ? "syntax" : "variable";
       if (len >= 3) return ["ns", "cls", "mapp"][Math.min(pos, 2)];
       var before = T[s - 1];
       if (before && before.type === "word" && before.value === "new") return pos === 0 ? "ns" : "cls";
@@ -188,6 +188,10 @@ function applyAutostyleToSource(src, settings) {
     if (next && next.type === "sym" && next.value === "=") return "variable";
     if (knownVars[t.value]) return "variable";
     if (CS_SYNTAX_WORDS[t.value]) return "syntax";
+    /* Decision 21: max is loop-header syntax, not a variable —
+       but only there; a variable named max elsewhere styles as
+       a variable (knownVars above wins). */
+    if (t.value.toLowerCase() === "max" && T.some(function (x) { return x.type === "word" && (x.value === "whl" || x.value === "feh" || x.value === "for"); })) return "syntax";
     if (next && ((next.type === "sym" && next.value === "(") || (next.type === "word" && next.value === "q"))) return "mapp";
     return null;
   }
