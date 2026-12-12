@@ -69,12 +69,13 @@
     /* The one name rule (Decision 8), shared identically by
        create (+ New), rename, the checkers, and sync import:
        a name part starts with a letter and uses only letters,
-       digits, and underscores — mixed case allowed. A mapp /
-       pipp / cls name is two such parts (ns.name). */
+       digits, and underscores — mixed case allowed. A full name
+       is such parts joined by dots: ns.name, a.b.name (nested
+       namespace a.b), a.b.Class, a.b.Class.method. */
     var CS_NAME_PART = /^[A-Za-z][A-Za-z0-9_]*$/;
     function csNamePartOk(s) { return typeof s === "string" && CS_NAME_PART.test(s); }
 
-    /* ---------------- Decision 9: default namespace ----------------
+    /* ---------------- Decision 9 + nested namespaces ----------------
        The default namespace is "user". A mapp / pipp / cls file
        with no ns line is in the default namespace: its internal
        identity is still the full ns.name (a file whose header is
@@ -83,28 +84,70 @@
        the short name is only how it is shown and how it can be
        called. parseFile records nsImplicit on such a file so the
        UI can say it is in the default namespace.
-       An unqualified call (a call written with no namespace,
-       like count_words(...)) resolves in the calling file's own
-       namespace first, then the default namespace. Fully
-       qualified calls work from anywhere, as before. If neither
-       step resolves and library files with that short name exist
-       elsewhere, the call is an error naming the candidates —
-       never a guess. resolveUnqualified is the one rule, shared
-       by the interpreter (evalCall), the transpiler (findEntry),
-       the parm runner, and the Library dependency checkers. */
+       Nested namespaces (Decision 4, built Dec 12, 2026): the ns
+       line joins namespace segments with dt (alpha) or dots —
+       ns a dt b is namespace a.b, ns a dt b dt c is a.b.c, any
+       depth. A method mapp's ns line then states its class as a
+       separate space-separated word: ns a dt b Card is a method
+       on a.b.Card, full name a.b.Card.<mapp>. The dt/space
+       distinction is the whole disambiguation: ns a dt b + mapp
+       foo is the plain mapp a.b.foo, while ns a Card + mapp label
+       is the method a.Card.label. A cls file's ns line is the
+       namespace only (ns a dt b + cls Card = a.b.Card).
+       Resolution order for an unqualified call (Tom, Dec 12,
+       2026 — exactly this): the calling file's own namespace
+       first, then its parent, up the chain, then the default
+       namespace "user" last. In a.b.c: a.b.c.name, then a.b.name,
+       then a.name, then user.name. Each level is checked in
+       turn, so the nearest definition shadows the rest — there
+       is no same-level ambiguity to break (one file per full
+       name). If no level has it but library files with that
+       short name exist elsewhere, the call is an error naming
+       the candidates — never a guess. A partially qualified
+       call (b.foo from inside a) first tries the name exactly
+       as written (b.foo, the pre-nesting meaning), then relative
+       to the calling namespace chain (a.b.foo, then parents),
+       then under user. Fully qualified calls work from anywhere,
+       unchanged. resolveUnqualified / resolveCallParts are the
+       one rule, shared by the interpreter (evalCall), the
+       transpiler (findEntry), the checker, the parm runner, and
+       the Library dependency checkers. */
     var DEFAULT_NS = "user";
+    function nsChainOf(ns) {
+      /* [own, parent, ..., root] — the outward walk. */
+      if (!ns || typeof ns !== "string") return [];
+      var parts = ns.split("."), out = [];
+      for (var i = parts.length; i >= 1; i--) out.push(parts.slice(0, i).join("."));
+      return out;
+    }
     function namespaceOfId(id) {
+      /* Root segment only — an id alone cannot say where the
+         namespace ends and the class/name begins (a.b.foo is a
+         plain mapp in a.b or a method on a.b). Callers that need
+         the real namespace parse the file and read entry.ns. */
       if (!id || typeof id !== "string") return null;
       var i = id.indexOf(".");
       return i < 0 ? null : id.slice(0, i);
     }
-    function shortNameFor(id) {
+    function shortNameFor(id, parsed) {
       if (!id || typeof id !== "string") return id;
-      return id.indexOf(DEFAULT_NS + ".") === 0 ? id.slice(DEFAULT_NS.length + 1) : id;
+      if (parsed && parsed.ns === DEFAULT_NS && parsed.name)
+        return parsed.className ? parsed.className + "." + parsed.name : parsed.name;
+      if (!parsed && id.indexOf(DEFAULT_NS + ".") === 0 && id.split(".").length === 2)
+        return id.slice(DEFAULT_NS.length + 1);
+      return id;
     }
-    function displayNameFor(id) {
-      var ns = namespaceOfId(id);
-      return { full: id, short: shortNameFor(id), ns: ns, isDefault: ns === DEFAULT_NS };
+    function displayNameFor(id, parsed) {
+      var ns = parsed && parsed.ns ? parsed.ns : namespaceOfId(id);
+      var isDefault = parsed ? parsed.ns === DEFAULT_NS
+        : (ns === DEFAULT_NS && String(id).split(".").length === 2);
+      return { full: id, short: shortNameFor(id, parsed), ns: ns, isDefault: isDefault };
+    }
+    /* The ns line that states a class, for error hints:
+       a.b.Card -> "ns a dt b Card", cards.Card -> "ns cards Card". */
+    function nsLineForClassId(clsId) {
+      var parts = String(clsId).split(".");
+      return "ns " + parts.slice(0, -1).join(" dt ") + " " + parts[parts.length - 1];
     }
     /* Callable entries with this short name: plain mapp / pipp
        files only — not classes (not callable) and not class
@@ -120,22 +163,56 @@
       out.sort();
       return out;
     }
+    function callableEntry(registry, id) {
+      var e = registry ? registry[id] : null;
+      return (e && e.kind !== "cls") ? e : null;
+    }
     function resolveUnqualified(registry, name, callerNs) {
       if (registry) {
-        if (callerNs) {
-          var own = registry[callerNs + "." + name];
-          if (own && own.kind !== "cls" && !own.className) return { id: callerNs + "." + name, candidates: [callerNs + "." + name] };
+        var chain = nsChainOf(callerNs);
+        if (chain.indexOf(DEFAULT_NS) < 0) chain.push(DEFAULT_NS);
+        for (var i = 0; i < chain.length; i++) {
+          var id = chain[i] + "." + name;
+          var e = callableEntry(registry, id);
+          if (e && !e.className) return { id: id, candidates: [id] };
         }
-        var def = registry[DEFAULT_NS + "." + name];
-        if (def && def.kind !== "cls" && !def.className) return { id: DEFAULT_NS + "." + name, candidates: [DEFAULT_NS + "." + name] };
       }
       return { id: null, candidates: unqualifiedCandidates(registry, name) };
+    }
+    /* One call-resolution rule for every dotted spelling.
+       parts is the callee chain split on dots. Returns
+       { id, entry } or { id: null, candidates } (candidates only
+       meaningful for a bare name). No suffix guessing: x.demo.foo
+       no longer means demo.foo — with nested namespaces the
+       suffix could be a different file (b.c.foo vs a.b.c.foo),
+       so a dotted call means its full name, a relative name
+       under the caller's chain, or nothing. */
+    function resolveCallParts(registry, parts, callerNs) {
+      if (!registry || !parts || !parts.length) return { id: null, entry: null, candidates: [] };
+      if (parts.length === 1) {
+        var uq = resolveUnqualified(registry, parts[0], callerNs);
+        return { id: uq.id, entry: uq.id ? registry[uq.id] : null, candidates: uq.candidates };
+      }
+      var written = parts.join(".");
+      var exact = callableEntry(registry, written);
+      if (exact) return { id: written, entry: exact, candidates: [written] };
+      var chain = nsChainOf(callerNs);
+      if (chain.indexOf(DEFAULT_NS) < 0) chain.push(DEFAULT_NS);
+      for (var i = 0; i < chain.length; i++) {
+        var id = chain[i] + "." + written;
+        var e = callableEntry(registry, id);
+        if (e) return { id: id, entry: e, candidates: [id] };
+      }
+      return { id: null, entry: null, candidates: [] };
     }
     function unqualifiedProblemText(name, callerNs, candidates) {
       if (candidates.length > 1)
         return "'" + name + "' is ambiguous — it could mean " + candidates.join(" or ") + ". Write the full name to say which one you mean.";
+      var chain = nsChainOf(callerNs);
+      if (chain.indexOf(DEFAULT_NS) < 0) chain.push(DEFAULT_NS);
+      var looked = chain.map(function (n) { return "'" + n + "'"; }).join(", then ");
       if (candidates.length === 1)
-        return "'" + name + "' is not in " + (callerNs ? "namespace '" + callerNs + "' or the default namespace '" + DEFAULT_NS + "'" : "the default namespace '" + DEFAULT_NS + "'") + " — it exists as " + candidates[0] + "; write " + candidates[0] + "(...) to call it.";
+        return "'" + name + "' is not in " + looked + " — it exists as " + candidates[0] + "; write " + candidates[0] + "(...) to call it.";
       return "'" + name + "' is not a mapp in the library, and not a member call";
     }
 
@@ -1493,29 +1570,55 @@
         if (toks[0].value === "mapp" || toks[0].value === "pipp" || toks[0].value === "cls") return true;
         return !!(ACCESS_MODS0[toks[0].value] && toks[1] && toks[1].type === "word" && toks[1].value === "cls");
       }
-      var nsImplicit = false, headerIdx = 1, segs = [];
+      var nsImplicit = false, headerIdx = 1, segs = [], nsClassTok = null;
       if (hasNsLine) {
-        /* The ns line carries the namespace segments, separated in
-           alpha form by dt (ns a dt b) or by dots. For a method mapp
-           file it also carries the class: ns <namespace> <class> —
-           the last segment is the class, the rest is the namespace
-           (spec amendment, Decision 4). A cls file's ns line is just
-           the namespace; the class name is on the cls line. */
+        /* The ns line (Decision 4, nested namespaces built Dec 12,
+           2026): namespace segments joined by dt (alpha) or dots —
+           ns a dt b, ns a.b, ns a dt b dt c, any depth, segment
+           names case-sensitive (Decision 8), ns / dt themselves
+           case-insensitive syntax. A method mapp file then states
+           its class as one further space-separated word:
+           ns a dt b Card. That space is what tells a method
+           (ns a Card + mapp label = a.Card.label) from a plain
+           nested mapp (ns a dt b + mapp foo = a.b.foo). A cls
+           file's ns line is the namespace only; its class name is
+           on the cls line. sys stays single-level (Decision 2):
+           only the method form ns sys <Class> may use it, so no
+           plain sys.* file can ever make an emitter write a sys
+           identifier. */
+        var expectSeg = true;
         for (var si = 1; si < ft.length; si++) {
           var stk = ft[si];
-          if (stk.type === "word" && stk.value === "dt") continue;
-          if (stk.type === "sym" && stk.value === ".") continue;
-          if (stk.type !== "word") throw CSError("The ns line reads: ns <namespace> — names separated by dt in alpha form", first.lineNo);
-          segs.push(stk.value);
+          var isSep = (stk.type === "word" && stk.value === "dt") || (stk.type === "sym" && stk.value === ".");
+          if (expectSeg) {
+            if (isSep || stk.type !== "word" || !csNamePartOk(stk.value))
+              throw CSError("The ns line reads: ns <namespace> — segments joined by dt in alpha form (ns a dt b), or ns <namespace> <Class> for a method mapp (ns a dt b Card)", first.lineNo,
+                { stage: "parse", token: stk.value, col: stk.col, expected: "a namespace segment", found: "'" + stk.value + "'" });
+            segs.push(stk.value);
+            expectSeg = false;
+          } else if (isSep) {
+            expectSeg = true;
+          } else if (stk.type === "word" && csNamePartOk(stk.value) && !nsClassTok && si === ft.length - 1) {
+            nsClassTok = stk.value;
+          } else {
+            throw CSError("The ns line reads: ns <namespace> — segments joined by dt in alpha form (ns a dt b), or ns <namespace> <Class> for a method mapp (ns a dt b Card). '" + stk.value + "' does not fit: join namespace segments with dt, and state a method's class as the one last word", first.lineNo,
+              { stage: "parse", token: stk.value, col: stk.col, expected: "dt, or the class name as the last word", found: "'" + stk.value + "'",
+                hint: "ns a dt b is the nested namespace a.b; ns a dt b Card is a method on a.b.Card." });
+          }
         }
+        if (expectSeg)
+          throw CSError("The ns line ends with dt — a namespace segment must follow it, like ns a dt b", first.lineNo, { stage: "parse" });
         if (!segs.length) throw CSError("The ns line needs a namespace", first.lineNo);
+        if (segs[0] === "sys" && segs.length > 1)
+          throw CSError("sys is a single-level namespace — there is no ns sys dt " + segs[1] + ". A sys method states its receiver type as the class word: ns sys " + segs[1] + " (Decision 2: no sys identifier is ever emitted)", first.lineNo,
+            { stage: "check", hint: "Write ns sys " + segs[1] + " for a method on " + segs[1] + " values, or pick another namespace for a nested file." });
         if (lines.length < 2) throw CSError("The file needs a mapp, pipp, or cls header line", first.lineNo);
       } else if (looksLikeHeader(ft)) {
         segs = [DEFAULT_NS];
         nsImplicit = true;
         headerIdx = 0;
       } else {
-        throw CSError("A mapp, pipp, or cls file starts with: ns <namespace> (optional — without it the file is in the default '" + DEFAULT_NS + "' namespace), then its mapp, pipp, or cls header line", first.lineNo);
+        throw CSError("A mapp, pipp, or cls file starts with: ns <namespace> (optional — without it the file is in the default '" + DEFAULT_NS + "' namespace), then its mapp, pipp, or cls header line. Nested namespaces join segments with dt: ns a dt b", first.lineNo);
       }
       var second = lines[headerIdx], st = second.toks;
       /* Decision 5 (sys-migration v2 §5f): the cls line may carry an
@@ -1535,7 +1638,12 @@
         else if (ACCESS_MODS[st[0].value] && st[1] && st[1].type === "word" && st[1].value === "cls") { clsAccess = st[0].value; clsNameTok = st[2]; }
         else throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
         if (!clsNameTok || clsNameTok.type !== "word") throw CSError("Second line reads: cls <Name>, optionally with one access modifier before cls — pub cls <Name>, pri cls <Name>, pro cls <Name>, or itl cls <Name> (no modifier means pub)", second.lineNo);
-        var clsFile = { kind: "cls", ns: segs.join("."), name: clsNameTok.value, access: clsAccess, className: null, nsImplicit: nsImplicit,
+        if (nsClassTok)
+          throw CSError("A cls file's ns line is the namespace only — the class name is on the cls line. For a class in a nested namespace join the segments with dt: ns " + segs.concat([nsClassTok]).join(" dt ") + " then cls " + clsNameTok.value, first.lineNo,
+            { stage: "check", hint: "ns a dt b + cls Card declares a.b.Card. The space-separated class word (ns a Card) belongs to a method mapp file." });
+        if (segs[0] === "sys")
+          throw CSError("sys is the framework namespace for primitive-receiver methods (ns sys str + mapp split) — a class cannot be declared in it. Pick another namespace for cls " + clsNameTok.value, first.lineNo, { stage: "check" });
+        var clsFile = { kind: "cls", ns: segs.join("."), nsParts: segs.slice(), name: clsNameTok.value, access: clsAccess, className: null, nsImplicit: nsImplicit,
                         fields: [], methods: [], gets: [], ctors: [], inPorts: [], outPorts: [], body: [], lineMap: {} };
         clsFile.id = clsFile.ns + "." + clsFile.name;
         var ci = headerIdx + 1;
@@ -1630,8 +1738,10 @@
       }
       if (!(st[0].type === "word" && (st[0].value === "mapp" || st[0].value === "pipp")) || !st[1])
         throw CSError("Second line reads: mapp <name>, pipp <name>, or cls <Name> (a class line may start with one access modifier: pub, pri, pro, or itl — as in pri cls <Name>)", second.lineNo);
-      var className = null, ns = segs.join(".");
-      if (segs.length >= 2) { className = segs[segs.length - 1]; ns = segs.slice(0, -1).join("."); }
+      var className = nsClassTok, ns = segs.join(".");
+      if (segs[0] === "sys" && !className)
+        throw CSError("sys is the framework namespace for primitive-receiver methods — a plain mapp cannot live in it. State the receiver type as the class word (ns sys str + mapp split), or pick another namespace", first.lineNo,
+          { stage: "check", hint: "This keeps sys single-level and keeps every emitter free of a sys identifier (Decision 2)." });
       /* One file per mapp name; all of its overloads live in the
          file as repeated mapp blocks with the same name and
          different in ports (Decision 4). The first block is the
@@ -1641,7 +1751,7 @@
         var bl = lines[bidx], bt = bl.toks;
         if (bl.indent !== 0 || !(bt[0].type === "word" && (bt[0].value === "mapp" || bt[0].value === "pipp")) || !bt[1])
           throw CSError("A mapp file holds mapp blocks at the top level — line " + bl.lineNo + " does not start one", bl.lineNo);
-        var entry = { kind: bt[0].value, ns: ns, className: className, name: bt[1].value, nsImplicit: nsImplicit, inPorts: [], outPorts: [], body: [], lineMap: {} };
+        var entry = { kind: bt[0].value, ns: ns, nsParts: segs.slice(), className: className, name: bt[1].value, nsImplicit: nsImplicit, inPorts: [], outPorts: [], body: [], lineMap: {} };
         var pidx = bidx + 1;
         while (pidx < lines.length && lines[pidx].indent === 1 && lines[pidx].toks[0].type === "word" &&
                (lines[pidx].toks[0].value === "in" || lines[pidx].toks[0].value === "out")) {
@@ -2804,24 +2914,14 @@
       }
       var entry = null, targetId = null;
       if (parts) {
-        if (parts.length >= 3) {
-          var cand3 = parts[parts.length - 3] + "." + parts[parts.length - 2] + "." + parts[parts.length - 1];
-          if (ctx.registry[cand3] && ctx.registry[cand3].kind !== "cls") { entry = ctx.registry[cand3]; targetId = cand3; }
-        }
-        if (!entry && parts.length >= 2) {
-          var cand = parts[parts.length - 2] + "." + parts[parts.length - 1];
-          if (ctx.registry[cand] && ctx.registry[cand].kind !== "cls") { entry = ctx.registry[cand]; targetId = cand; }
-        }
-        if (!entry && parts.length === 1) {
-          /* Decision 9: an unqualified call resolves in the
-             calling file's own namespace first, then the default
-             namespace ("user"). If neither has it but library
-             files with that short name exist elsewhere, the call
-             is an error naming the candidates — never a guess. */
-          var uq = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
-          if (uq.id) { targetId = uq.id; entry = ctx.registry[uq.id]; }
-          else if (uq.candidates.length) throw CSError(unqualifiedProblemText(parts[0], ctx.currentNs || null, uq.candidates), node.line);
-        }
+        /* One resolution rule (resolveCallParts): a bare name walks
+           own namespace, then parents, then user last; a dotted
+           name means the full name as written, then relative to
+           the caller's namespace chain. No suffix guessing. */
+        var resolved = resolveCallParts(ctx.registry, parts, ctx.currentNs || null);
+        if (resolved.entry) { entry = resolved.entry; targetId = resolved.id; }
+        else if (parts.length === 1 && resolved.candidates.length)
+          throw CSError(unqualifiedProblemText(parts[0], ctx.currentNs || null, resolved.candidates), node.line);
       }
       if (entry) {
         var argVals = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
@@ -2886,7 +2986,7 @@
           if (!mEntry) {
             if (cls.methods.indexOf(mName) >= 0)
               throw CSError("Class " + clsId + " declares '" + mName + "' (use mapp " + mName + ") but no mapp file '" + clsId + "." + mName + "' is in the library — the declaration points at a mapp that does not exist", node.line);
-            throw CSError("No mapp file '" + clsId + "." + mName + "' is in the library — " + clsId + " is " + classAccess(cls) + ", so no 'use mapp " + mName + "' declaration is the blocker; the method's own mapp file (ns " + clsId.split(".").slice(0, -1).join(" ") + " " + clsId.split(".").slice(-1)[0] + ") must exist", node.line);
+            throw CSError("No mapp file '" + clsId + "." + mName + "' is in the library — " + clsId + " is " + classAccess(cls) + ", so no 'use mapp " + mName + "' declaration is the blocker; the method's own mapp file (" + nsLineForClassId(clsId) + ") must exist", node.line);
           }
           if (node.all) throw CSError("all multi-call does not apply to class methods yet — call " + clsId + "." + mName + " once per instance", node.line);
           var iargs = node.args.map(function (a) { return { name: a.name, value: evalExpr(a.value, env, ctx) }; });
@@ -3092,10 +3192,8 @@
     function resolveCheckCall(node, T, entry, registry) {
       var parts = flattenCallee(node.callee);
       if (parts) {
-        if (parts.length >= 3) { var c3 = registry[parts.slice(-3).join(".")]; if (c3 && c3.kind !== "cls") return c3; }
-        if (parts.length >= 2) { var c2 = registry[parts.slice(-2).join(".")]; if (c2 && c2.kind !== "cls") return c2; }
-        if (parts.length === 1) { var uq = resolveUnqualified(registry, parts[0], entry ? entry.ns : null); if (uq.id) return registry[uq.id] || null; }
-        return null;
+        var rc = resolveCallParts(registry, parts, entry ? entry.ns : null);
+        return rc.entry || null;
       }
       if (node.callee.t === "member") {
         var rt = inferCheckType(node.callee.obj, T, entry, registry), mn = node.callee.name;
@@ -4078,14 +4176,7 @@
     function skippedStepValue(stmt, ctx) {
       if (!stmt.expr || stmt.expr.t !== "call") return null;
       var parts = flattenCallee(stmt.expr.callee), entry = null;
-      if (parts) {
-        if (parts.length >= 3) entry = ctx.registry[parts.slice(-3).join(".")] || null;
-        if (!entry && parts.length >= 2) entry = ctx.registry[parts.slice(-2).join(".")] || null;
-        if (!entry && parts.length === 1) {
-          var uq = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
-          if (uq.id) entry = ctx.registry[uq.id] || null;
-        }
-      }
+      if (parts) entry = resolveCallParts(ctx.registry, parts, ctx.currentNs || null).entry;
       if (!entry || entry.kind === "cls") return null;
       var bundle = {};
       entry.outPorts.forEach(function (p) { bundle[p.name] = stmt.expr.all ? [] : null; });
@@ -4115,12 +4206,12 @@
                with the full name it resolved to (own namespace,
                then the default), so run records and artifacts
                name the file that actually ran. */
-            var stepTarget = parts ? parts.slice(-2).join(".") : isConnector ? "ask" : "call";
-            stepTargetName = stepTarget;
-            if (parts && parts.length === 1) {
-              var uqStep = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
-              if (uqStep.id) stepTarget = uqStep.id;
+            var stepTarget = parts ? parts.join(".") : isConnector ? "ask" : "call";
+            if (parts) {
+              var resStep = resolveCallParts(ctx.registry, parts, ctx.currentNs || null);
+              if (resStep.id) stepTarget = resStep.id;
             }
+            stepTargetName = stepTarget;
             rec = { step: stmt.name, target: stepTarget, status: "running", error: null, line: stmt.line,
                     instanceKey: ctx.pippInstanceKey || null,
                     instancePath: (ctx.instancePath || []).slice(),
@@ -4136,7 +4227,9 @@
           if (ctx.iterationRecord) {
             iterRec = { step: stmt.name, target: stmt.expr.t === "call" ? (function () {
                           var pp3 = flattenCallee(stmt.expr.callee);
-                          return pp3 ? pp3.slice(-2).join(".") : "call";
+                          if (!pp3) return "call";
+                          var resIter = resolveCallParts(ctx.registry, pp3, ctx.currentNs || null);
+                          return resIter.id || pp3.join(".");
                         })() : null,
                         status: "running", error: null, line: stmt.line, declType: stmt.declType || null };
             ctx.iterationRecord.steps.push(iterRec);
@@ -4409,13 +4502,13 @@
       for (i = 0; i < parm.runs.length; i++) {
         var runLine = parm.runs[i];
         var parts = flattenCallee(runLine.call.callee);
-        var target = parts ? parts.slice(-2).join(".") : "call";
+        var target = parts ? parts.join(".") : "call";
         /* Decision 9: a parm has no namespace of its own, so an
            unqualified run line resolves in the default namespace
-           (resolveUnqualified with no caller namespace). */
-        if (parts && parts.length === 1) {
-          var uqRun = resolveUnqualified(registry, parts[0], null);
-          if (uqRun.id) target = uqRun.id;
+           (resolveCallParts with no caller namespace). */
+        if (parts) {
+          var resRun = resolveCallParts(registry, parts, null);
+          if (resRun.id) target = resRun.id;
         }
         var out;
         try { out = evalExpr(runLine.call, baseEnv(), ctx); }

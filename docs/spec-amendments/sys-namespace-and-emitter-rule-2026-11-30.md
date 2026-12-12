@@ -416,3 +416,74 @@ except the overflow sub-point, noted as open with a recommendation.
 - The record/template file-kind name is decided: it is `cls`
   (Decision 3). The line below that said it was undecided is stale
   and superseded — do not re-add it.
+
+## As-built: nested namespaces (Dec 12, 2026)
+
+Decision 4's "nested namespaces later via `dt`" is built. The
+frozen v0.5 baselines are untouched; this note records what
+shipped.
+
+- **Declaration.** `dt` (or a dot) joins namespace segments at
+  any depth: `ns a dt b`, `ns a dt b dt c`, `ns a.b`. A class
+  file is `ns a dt b` + `cls Card` → `a.b.Card`. A method mapp
+  states its class as the one last space-separated word:
+  `ns a dt b Card` + `mapp label` → `a.b.Card.label`. That
+  space/`dt` distinction is the whole disambiguation: `ns a dt b`
+  + `mapp foo` is the plain mapp `a.b.foo`, never a method on a
+  class `b`. A class word on a cls file's `ns` line, a trailing
+  `dt`, and extra space-separated words are check errors naming
+  the rule. Segment names are case-sensitive and may mix case
+  (Decision 8); `ns`/`dt` syntax is case-insensitive.
+- **Resolution (Tom, Dec 12).** An unqualified call checks the
+  calling file's own namespace first, then its parent, up the
+  chain, then `user` last: from `a.b.c`, `a.b.c.name`, then
+  `a.b.name`, then `a.name`, then `user.name`. The nearest
+  definition shadows farther ones. A partially qualified call
+  tries the name exactly as written first (preserving the
+  pre-nesting meaning), then relative to the caller's namespace
+  chain, then under `user` — `b.helper()` inside `a` reaches
+  `a.b.helper` when no exact `b.helper` exists. There is no
+  suffix guessing: `x.a.b.helper()` never means `a.b.helper`.
+  A name found nowhere on the chain is a check error naming the
+  candidates and the namespaces checked. Fully qualified calls,
+  shorthand dispatch, overloads, and constructors are unchanged
+  in form and work nested (`a.b.foo(...)`, `a.b.Card` port
+  types, `new a.b.Card(...)`, `card.label()`).
+- **`sys` stays single-level.** Only the method form
+  `ns sys <Class>` may use it; `ns sys dt x`, a plain mapp/pipp
+  in `sys`, and a cls declared in `sys` are check errors. This
+  protects the emitter non-leak rule above: no generated code
+  carries a standalone `sys` identifier, nested files included
+  (scanned in the golden tests).
+- **Identity and storage.** The internal full name is the dotted
+  path; the file name follows the content (auto-rename on an
+  `ns`/name edit, collision refusal naming the taken full id).
+  Renaming preserves the file's nature — a plain file renamed to
+  `a.b.c` stays plain nested, a method renamed to `a.b.c` keeps
+  class `b` — because the dotted form alone cannot say which it
+  is; converting plain ↔ method is an `ns`-line edit. Paths nest
+  (`library/a/b/foo.mapp`, `library/a/b/Card/label.mapp`), and
+  bundles, sync, library export/import, and sharing carry nested
+  names; sync reads a file's identity from its header (cls files
+  included) with the path as fallback. Shipped-seed auto-merge
+  is unaffected. Existing files, saved libraries, and bundles
+  are unchanged.
+- **Library UI.** Nested files show short name plus an `a.b`
+  badge (full name in the tooltip; search matches the full
+  name). `+ New` accepts `a.b.my_mapp` / `a.b.Card` and writes
+  the `ns a dt b` header. Library export groups by full
+  namespace, so `a.b` and `a.c` are separate checkboxes.
+  Autostyle applies the namespace style per segment, keeps
+  namespace/class roles in dotted chains and port types, and
+  converts the `ns` line between `dt` and dot forms without
+  touching segment names.
+- **Transpiler shape.** The namespace path is the qualifier
+  path. C#: parent segments become the namespace, the last
+  segment the wrapper class (`a.b.foo` → `namespace a { class b
+  { foo } }`, called `a.b.foo`; `a.b.c.foo` → `namespace a.b {
+  class c }`). Java: parent segments become the package, last
+  segment the wrapper class (`package a; public class b`).
+  Python/JS flatten with underscores, as single-level emission
+  already did (`a_b_foo`, `a_b_Card_label`, `a_b_Card_make`).
+  Single-segment namespaces emit exactly as before — no
+  namespace/package line, wrapper class is the segment.

@@ -186,8 +186,16 @@ function buildBundle() {
     usedNames[fname] = true;
     var rel = "artifacts/" + fname;
     entries[rel] = f.text;
+    /* Artifact names are <target full name>.<port>; with nested
+       namespaces the target may be any depth, so take the
+       longest prefix that is a library file. */
     var parts = String(a.name).split(".");
-    var targetId = parts.length >= 3 ? parts[0] + "." + parts[1] : null;
+    var targetId = null;
+    for (var pi = parts.length - 1; pi >= 2; pi--) {
+      var candId = parts.slice(0, pi).join(".");
+      if (libraryEntry(candId)) { targetId = candId; break; }
+    }
+    if (!targetId && parts.length >= 3) targetId = parts.slice(0, -1).join(".");
     var te = targetId ? libraryEntry(targetId) : null;
     var ver = te ? (te.version || 1) : 1;
     var rr = null;

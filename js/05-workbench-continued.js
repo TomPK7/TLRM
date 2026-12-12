@@ -72,9 +72,15 @@ function renderTabs() {
     b.type = "button";
     b.className = "tab" + (id === currentId && !viewingTranspiled ? " active" : "");
     /* Decision 9: a default-namespace tab shows the short name;
-       the full name stays in the tooltip and the close label. */
-    var tabDisp = (typeof displayNameFor === "function") ? displayNameFor(id) : { full: id, short: id, isDefault: false };
-    b.textContent = (tabDisp.isDefault && e && e.kind !== "parm") ? tabDisp.short : id;
+       a nested-namespace tab shows name · a.b. The full name
+       stays in the tooltip and the close label. */
+    var tabParsed = null;
+    try { tabParsed = e ? parseFile(sessionOverrides[id] || e.source) : null; } catch (tabErr) { /* status shown in Library */ }
+    var tabDisp = (typeof displayNameFor === "function") ? displayNameFor(id, tabParsed) : { full: id, short: id, isDefault: false };
+    var tabNested = !!(tabParsed && tabParsed.ns && tabParsed.ns.indexOf(".") >= 0 && e && e.kind !== "parm");
+    b.textContent = (tabDisp.isDefault && e && e.kind !== "parm") ? tabDisp.short
+      : tabNested ? (tabParsed.className ? tabParsed.className + "." + tabParsed.name : tabParsed.name) + " · " + tabParsed.ns
+      : id;
     if (typeof isTabDirty === "function" && isTabDirty(id)) {
       var dirtyDot = document.createElement("span");
       dirtyDot.className = "tab-dirty";
@@ -85,9 +91,9 @@ function renderTabs() {
       dirtyTxt.className = "sr-only";
       dirtyTxt.textContent = "Unsaved changes";
       b.appendChild(dirtyTxt);
-      b.title = (e ? e.kind + " file" : "") + " · unsaved changes" + (tabDisp.isDefault ? " · full name " + id : "");
+      b.title = (e ? e.kind + " file" : "") + " · unsaved changes" + ((tabDisp.isDefault || tabNested) ? " · full name " + id : "");
     } else {
-      b.title = (e ? e.kind + " file" : "") + (tabDisp.isDefault ? " · full name " + id + " (default namespace)" : "");
+      b.title = (e ? e.kind + " file" : "") + (tabDisp.isDefault ? " · full name " + id + " (default namespace)" : tabNested ? " · full name " + id + " (nested namespace " + tabParsed.ns + ")" : "");
     }
     b.setAttribute("role", "tab");
     b.addEventListener("click", function () { openEntry(id); });
@@ -239,39 +245,39 @@ $wb("createBtn").addEventListener("click", function () {
   var msg = $wb("newFormMsg");
   if (typeof libraryStorePaused !== "undefined" && libraryStorePaused) { msg.textContent = "Library saving is paused because the saved library could not be read, so new files cannot be saved yet. See the banner at the top of the Library view to choose what happens next."; return; }
   var source, id;
+  /* Nested namespaces (Dec 12, 2026): + New accepts a.b.mapp /
+     a.b.c.mapp (plain mapp in namespace a.b / a.b.c — template
+     ns a dt b) and a.b.Class for a cls. A bare name still lands
+     in the default user namespace with no ns line. */
+  function nsTemplateLine(nsParts) { return "ns " + nsParts.join(" dt ") + "\n"; }
   if (kind === "cls") {
-    /* Decision 9: a bare class name lands in the default
-       namespace and its template omits the ns line — the file
-       IS user.<Name>, and the editor says so. */
     var cparts = name.split(".");
     if (cparts.length === 1 && csNamePartOk(cparts[0])) cparts = [DEFAULT_NS, cparts[0]];
-    if (cparts.length !== 2 || !csNamePartOk(cparts[0]) || !csNamePartOk(cparts[1])) {
-      msg.textContent = "Class files are named ns.ClassName, like cards.Card — or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."; return;
+    if (cparts.length < 2 || !cparts.every(function (pp) { return csNamePartOk(pp); })) {
+      msg.textContent = "Class files are named ns.ClassName, like cards.Card — a.b.Card for a nested namespace, or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."; return;
     }
     id = cparts.join(".");
-    /* Decision 5: the + New cls template offers the access
-       modifier as a choice (default pub, from #newAccess). */
     var accSel = $wb("newAccess");
     var acc = accSel ? accSel.value : "pub";
     if (["pub", "pri", "pro", "itl"].indexOf(acc) < 0) acc = "pub";
-    source = (cparts[0] === DEFAULT_NS ? "" : "ns " + cparts[0] + "\n") + acc + " cls " + cparts[1] + "\n  in str name\n  use mapp label\n";
+    var cNsParts = cparts.slice(0, -1);
+    source = (cNsParts.join(".") === DEFAULT_NS ? "" : nsTemplateLine(cNsParts)) + acc + " cls " + cparts[cparts.length - 1] + "\n  in str name\n  use mapp label\n";
   } else if (kind === "parm") {
     if (!csNamePartOk(name)) { msg.textContent = "A parm name is one word, like deck_check — it starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
     id = name;
     source = "parm " + name + "\n  run \n";
   } else {
-    /* Decision 9: a bare name lands in the default namespace
-       and its template omits the ns line. */
     var parts = name.split(".");
     if (parts.length === 1 && csNamePartOk(parts[0])) parts = [DEFAULT_NS, parts[0]];
-    if (parts.length !== 2 || !csNamePartOk(parts[0]) || !csNamePartOk(parts[1])) {
-      msg.textContent = "Mapp and pipp files are named ns.name, like demo.my_mapp — or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."; return;
+    if (parts.length < 2 || !parts.every(function (pp) { return csNamePartOk(pp); })) {
+      msg.textContent = "Mapp and pipp files are named ns.name, like demo.my_mapp — a.b.my_mapp for a nested namespace, or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."; return;
     }
     id = parts.join(".");
-    var nsHead = parts[0] === DEFAULT_NS ? "" : "ns " + parts[0] + "\n";
+    var nsPartsNew = parts.slice(0, -1);
+    var nsHead = nsPartsNew.join(".") === DEFAULT_NS ? "" : nsTemplateLine(nsPartsNew);
     source = kind === "mapp"
-      ? nsHead + "mapp " + parts[1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n"
-      : nsHead + "pipp " + parts[1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n";
+      ? nsHead + "mapp " + parts[parts.length - 1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n"
+      : nsHead + "pipp " + parts[parts.length - 1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n";
   }
   if (LIBRARY.some(function (x) { return x.id === id; })) { msg.textContent = id + " is already in the library."; return; }
   if (typeof LIBRARY_TRASH !== "undefined" && LIBRARY_TRASH.some(function (x) { return x.id === id; })) { msg.textContent = id + " is in the Library Trash — restore it from there, or pick a different name."; return; }
@@ -787,71 +793,10 @@ function defaultGroupFor(kind) { return kind === "pipp" ? "Pipp files" : kind ==
 function committedStatus(e) {
   try { parseFile(e.source); }
   catch (err) { return { parseOk: false, parseError: err.message, missingDeps: [] }; }
-  var missing = [], seen = {};
-  if (e.kind === "cls") {
-    /* A class file's dependencies are its declared methods. */
-    try {
-      parseFile(e.source).methods.forEach(function (m) {
-        var mid = e.id + "." + m;
-        var dep = libraryEntry(mid);
-        if (!dep) missing.push(mid + " (declared by 'use mapp " + m + "' in " + e.id + ", but not in the library)");
-        else { try { parseFile(dep.source); } catch (e3) { missing.push(mid + " (doesn't parse)"); } }
-      });
-    } catch (err2) { /* the parse error above is the status */ }
-    return { parseOk: true, parseError: null, missingDeps: missing };
-  }
-  var declared = {};
-  LIBRARY.forEach(function (x) {
-    if (x.kind !== "cls") return;
-    try { parseFile(x.source).methods.forEach(function (mm) { declared[mm] = true; }); } catch (err4) { /* reported on the class itself */ }
-  });
-  /* Decision 5 (twin of declaredMethodNames in the Library list):
-     a method mapp file stating its class also satisfies a
-     shorthand call in this checker — pub classes need nothing
-     more; the pri / pro / itl declaration gate is enforced when
-     the call runs / transpiles, not in this status. */
-  LIBRARY.forEach(function (x) {
-    if (x.kind !== "mapp") return;
-    try { var fx = parseFile(x.source); if (fx.className) declared[fx.name] = true; } catch (err5) { /* reported on the file itself */ }
-  });
-  var nre = /\bnew\s+([A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*)/gi, nm;
-  while ((nm = nre.exec(e.source))) {
-    if (!libraryEntry(nm[1])) missing.push(nm[1] + " (class not in the library)");
-  }
-  var re = /\b([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\s*\(/g, m;
-  while ((m = re.exec(e.source))) {
-    var id = m[1] + "." + m[2];
-    if (id === e.id || seen[id]) continue;
-    seen[id] = true;
-    var dep = libraryEntry(id);
-    if (!dep) {
-      if (FORMER_HOST_METHODS[m[2].toLowerCase()]) {
-        /* §5e checker warning (twin of depStatus): a former
-           built-in call is a warning naming its replacement —
-           except the tail of a sys.* plain-form call
-           (sys.str.split(...) matches as "str.split("), which is
-           the library call itself. */
-        var preH2 = e.source.slice(0, m.index).match(/([A-Za-z][A-Za-z0-9_]*)\.$/);
-        if (preH2 && libraryEntry(preH2[1] + "." + id)) continue;
-        missing.push("Warning: " + formerHostUseText(m[1], m[2].toLowerCase()));
-        continue;
-      }
-      if (declared[m[2]]) continue; /* class shorthand — checked against the receiver's class when it runs */
-      missing.push(id + " (not in the library)");
-    }
-    else {
-      try { parseFile(dep.source); }
-      catch (e2) { missing.push(id + " (doesn't parse)"); }
-    }
-  }
-  /* Decision 9 (twin of depStatus): bare (unqualified) calls,
-     resolved own namespace first, then the default "user". */
-  if (typeof bareCallIssues === "function") {
-    var ownNsC = null;
-    try { var pfC = parseFile(e.source); ownNsC = pfC.kind === "parm" ? null : pfC.ns; } catch (errC) { /* parse status above */ }
-    bareCallIssues(e.source, ownNsC).forEach(function (iss) { if (missing.indexOf(iss) < 0) missing.push(iss); });
-  }
-  return { parseOk: true, parseError: null, missingDeps: missing };
+  /* The same nested-aware checker the Library list runs on live
+     drafts (dependencyIssues in the workbench script), here on
+     saved content. */
+  return { parseOk: true, parseError: null, missingDeps: dependencyIssues(e, e.source, false) };
 }
 function refreshAllStatuses() {
   LIBRARY.forEach(function (e) { e.status = committedStatus(e); });
@@ -1078,11 +1023,16 @@ function collectRunVersions(outcome, err) {
     var e0 = libraryEntry(cur);
     if (!e0) continue;
     var src = e0.source || "";
-    var re = /\b([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\s*\(/g, m;
-    while ((m = re.exec(src))) {
-      var depId = m[1] + "." + m[2];
-      if (!ids[depId] && libraryEntry(depId)) { add(depId); queue.push(depId); }
-    }
+    var ownNsV = null;
+    try { var pfV = parseFile(src); ownNsV = pfV.kind === "parm" ? null : pfV.ns; } catch (errV) { /* status reported elsewhere */ }
+    var regV = (typeof depRegistry === "function") ? depRegistry(false) : {};
+    scanDottedCalls(src).forEach(function (call) {
+      var depId = resolveCallParts(regV, call.parts, ownNsV).id;
+      if (depId && !ids[depId] && libraryEntry(depId)) { add(depId); queue.push(depId); }
+    });
+    scanNewClassIds(src).forEach(function (cid) {
+      if (!ids[cid] && libraryEntry(cid)) { add(cid); queue.push(cid); }
+    });
   }
   var out = [];
   order.forEach(function (id) {
@@ -1093,15 +1043,24 @@ function collectRunVersions(outcome, err) {
 }
 
 /* ---------------- rename ---------------- */
-/* Decision 9: rewriteHeader makes a source's header name
-   newId, where newId is the FULL name (ns.name, ns.Class, or
-   ns.Class.mapp for a method). The ns line follows the same
-   rule as the parser: a file in the default namespace may omit
-   it. So renaming within "user" keeps a no-ns source line-free,
-   renaming a no-ns file to another namespace inserts the ns
-   line, and renaming into "user" from an explicit ns line
-   keeps the explicit line (it names the same namespace — only
-   the name changes). A cls line keeps its access modifier. */
+/* Decision 9 + nested namespaces: rewriteHeader makes a
+   source's header name newId, where newId is the FULL name
+   (ns.name, a.b.name, ns.Class, a.b.Class, ns.Class.mapp, or
+   a.b.Class.mapp). Whether a three-or-more-part name is a plain
+   nested mapp (a.b.foo) or a method (a.Card.label) is decided
+   by the file being renamed: a method file stays a method
+   (second-last part is its class), a plain file stays plain
+   (all but the last part is its namespace) — converting one
+   into the other is an ns-line edit, which auto-rename then
+   follows. The ns line follows the same rule as the parser: a
+   file in the default namespace may omit it, nested segments
+   join with dt, and a method states its class as the last
+   space-separated word. So renaming within "user" keeps a
+   no-ns source line-free, renaming a no-ns file to another
+   namespace inserts the ns line, and renaming into "user"
+   from an explicit ns line keeps the explicit line (it names
+   the same namespace — only the name changes). A cls line
+   keeps its access modifier. */
 function rewriteHeader(source, kind, newId) {
   var lines = String(source).split("\n");
   if (kind === "parm") {
@@ -1111,13 +1070,15 @@ function rewriteHeader(source, kind, newId) {
     return lines.join("\n");
   }
   var parts = newId.split(".");
-  var isMethod = parts.length >= 3;
-  var nsPart = parts[0];
-  var clsPart = isMethod ? parts[1] : (kind === "cls" ? parts[1] : null);
+  var wasMethod = false;
+  try { wasMethod = !!parseFile(source).className; } catch (err) { wasMethod = parts.length >= 3 && kind !== "cls"; }
+  var isMethod = kind !== "cls" && wasMethod && parts.length >= 3;
+  var nsParts = isMethod ? parts.slice(0, -2) : parts.slice(0, -1);
+  var clsPart = isMethod ? parts[parts.length - 2] : null;
   var namePart = parts[parts.length - 1];
   var hasNs = lines.some(function (l) { return /^\s*ns\s+/i.test(l); });
-  var wantNsLine = hasNs || nsPart !== DEFAULT_NS || isMethod;
-  var nsLineText = isMethod ? "ns " + nsPart + " " + clsPart : "ns " + nsPart;
+  var wantNsLine = hasNs || nsParts.join(".") !== DEFAULT_NS || isMethod;
+  var nsLineText = "ns " + nsParts.join(" dt ") + (isMethod ? " " + clsPart : "");
   var nsDone = false, nameDone = false;
   var nameRe = new RegExp("^\\s*" + kind + "\\s+", "i");
   /* Decision 5: a cls header may carry a modifier (pri cls Card) —
@@ -1173,7 +1134,7 @@ function openRenameForm(id) {
   var f = $wb("renameForm");
   if (!f) return;
   $wb("renameName").value = id;
-  $wb("renameMsg").textContent = "Renaming " + id + " (currently v" + (e.version || 1) + "). The file's header lines are updated to match the new name, which counts as an edit and moves it to the next version. Calls to the old name in other files are not rewritten." + (e.kind === "parm" ? "" : " A bare name with no dot means the default '" + DEFAULT_NS + "' namespace — its full name becomes " + DEFAULT_NS + ".<name>.");
+  $wb("renameMsg").textContent = "Renaming " + id + " (currently v" + (e.version || 1) + "). The file's header lines are updated to match the new name, which counts as an edit and moves it to the next version. Calls to the old name in other files are not rewritten." + (e.kind === "parm" ? "" : " A bare name with no dot means the default '" + DEFAULT_NS + "' namespace — its full name becomes " + DEFAULT_NS + ".<name>. A dotted name may nest (a.b.<name>); a method file keeps its class as the second-last part.");
   f.hidden = false;
   $wb("renameName").focus();
   if ($wb("renameName").select) $wb("renameName").select();
@@ -1199,8 +1160,8 @@ function applyRename() {
        namespace — Card renames to user.Card. */
     var cparts2 = name.split(".");
     if (cparts2.length === 1 && csNamePartOk(cparts2[0])) name = DEFAULT_NS + "." + cparts2[0];
-    else if (cparts2.length !== 2 || !csNamePartOk(cparts2[0]) || !csNamePartOk(cparts2[1])) {
-      msg.textContent = "Class files are named ns.ClassName, like cards.Card — or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."; return;
+    else if (cparts2.length < 2 || !cparts2.every(function (pp) { return csNamePartOk(pp); })) {
+      msg.textContent = "Class files are named ns.ClassName, like cards.Card — a.b.Card for a nested namespace, or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."; return;
     }
   } else {
     /* Decision 9: a bare name means the default namespace —
@@ -1208,8 +1169,8 @@ function applyRename() {
        may also be renamed with its full ns.Class.mapp name. */
     var parts = name.split(".");
     if (parts.length === 1 && csNamePartOk(parts[0])) name = DEFAULT_NS + "." + parts[0];
-    else if ((parts.length !== 2 && parts.length !== 3) || !parts.every(function (p) { return csNamePartOk(p); })) {
-      msg.textContent = "Mapp and pipp files are named ns.name, like demo.my_mapp — or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."; return;
+    else if (parts.length < 2 || !parts.every(function (p) { return csNamePartOk(p); })) {
+      msg.textContent = "Mapp and pipp files are named ns.name, like demo.my_mapp — a.b.my_mapp for a nested namespace, or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."; return;
     }
   }
   if (name === e.id) { closeRenameForm(); return; }
@@ -1351,14 +1312,20 @@ function renderTrash() {
     item.className = "art-item";
     var nm = document.createElement("div"); nm.className = "nm";
     var nameSpan = document.createElement("span");
-    /* Decision 9: same short-name display as the Library. */
-    var dispT = (typeof displayNameFor === "function") ? displayNameFor(t.id) : { full: t.id, short: t.id, isDefault: false };
-    nameSpan.textContent = (dispT.isDefault && t.kind !== "parm") ? dispT.short : t.id;
-    if (dispT.isDefault && t.kind !== "parm") nameSpan.title = "Full name: " + dispT.full + " (default namespace)";
+    /* Decision 9 + nested: same short-name + badge display as
+       the Library. */
+    var parsedT = null;
+    try { parsedT = parseFile(t.source); } catch (errT) { /* trashed as-is */ }
+    var dispT = (typeof displayNameFor === "function") ? displayNameFor(t.id, parsedT) : { full: t.id, short: t.id, isDefault: false };
+    var nestedT = !!(parsedT && parsedT.ns && parsedT.ns.indexOf(".") >= 0 && t.kind !== "parm");
+    nameSpan.textContent = (dispT.isDefault && t.kind !== "parm") ? dispT.short
+      : nestedT ? (parsedT.className ? parsedT.className + "." + parsedT.name : parsedT.name)
+      : t.id;
+    if ((dispT.isDefault || nestedT) && t.kind !== "parm") nameSpan.title = "Full name: " + dispT.full + (dispT.isDefault ? " (default namespace)" : " (nested namespace " + dispT.ns + ")");
     var chip = document.createElement("span"); chip.className = "chip " + t.kind; chip.textContent = t.kind;
     chip.style.marginLeft = "7px";
     nm.appendChild(nameSpan);
-    if (dispT.isDefault && t.kind !== "parm") {
+    if ((dispT.isDefault || nestedT) && t.kind !== "parm") {
       var nsB2 = document.createElement("span"); nsB2.className = "chip ns-user"; nsB2.textContent = dispT.ns; nsB2.style.marginLeft = "7px";
       nm.appendChild(nsB2);
     }

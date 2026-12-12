@@ -84,6 +84,14 @@ document.querySelectorAll(".lib-subtab").forEach(function (b) {
 /* ---------------- namespaces ---------------- */
 function libraryNamespaceOf(e) {
   if (!e || e.kind === "parm") return "";
+  /* The full namespace, nested included (a.b, not just a) —
+     read from the file itself, since an id alone cannot say
+     where the namespace ends (a.b.foo vs a.Card.label). Each
+     nested namespace gets its own export checkbox. */
+  try {
+    var f = parseFile((typeof sessionOverrides !== "undefined" && sessionOverrides[e.id]) || e.source);
+    if (f && f.ns) return f.ns;
+  } catch (err) { /* fall through to the root segment */ }
   var i = String(e.id).indexOf(".");
   return i > 0 ? String(e.id).slice(0, i) : "";
 }

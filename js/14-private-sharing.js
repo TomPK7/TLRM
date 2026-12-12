@@ -199,7 +199,7 @@ function buildFileSharePayload(entry) {
   var ref = {
     kind: entry.kind, name: entry.id, version: entry.version || 1,
     lastModified: entry.lastModified || nowIso, file: filePathFor(entry.id, entry.kind),
-    namespace: entry.kind === "parm" ? "" : String(entry.id).split(".")[0],
+    namespace: entry.kind === "parm" ? "" : (typeof libraryNamespaceOf === "function" ? libraryNamespaceOf(entry) : String(entry.id).split(".")[0]),
     group: entry.group, desc: entry.desc
   };
   var manifest = {

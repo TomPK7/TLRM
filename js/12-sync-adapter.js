@@ -225,39 +225,25 @@ async function exportSyncToFolder() {
 
 /* ---------------- reading a synced folder / snapshot ---------------- */
 function syncParseLibraryFile(path, content) {
-  var m = String(path).match(/^(.*)\.(mapp|pipp|parm)$/i);
+  var m = String(path).match(/^(.*)\.(mapp|pipp|parm|cls)$/i);
   if (!m) return null;
   var kind = m[2].toLowerCase();
-  var lines = String(content || "").split("\n");
-  var ns = null, nm = null;
-  lines.forEach(function (l) {
-    var t = l.trim();
-    var a = t.match(/^ns\s+([A-Za-z][A-Za-z0-9_]*)$/i);
-    if (a) ns = a[1];
-    var b = t.match(/^(mapp|pipp)\s+([A-Za-z][A-Za-z0-9_]*)$/i);
-    if (b) nm = b[2];
-    var c = t.match(/^parm\s+([A-Za-z][A-Za-z0-9_]*)$/i);
-    if (c) nm = c[1];
-  });
+  /* The file's own header is the identity (nested namespaces,
+     method files, and cls files included): parse it with the
+     one parser. The path is only a fallback for a file that
+     does not parse — library/a/b/foo.mapp -> a.b.foo, any depth. */
+  try {
+    var parsed = parseFile(String(content || ""));
+    var pid = parsed.kind === "parm" ? parsed.name : parsed.id;
+    if (pid) return { kind: parsed.kind, name: pid, file: filePathFor(pid, parsed.kind), content: content };
+  } catch (err) { /* path fallback below */ }
+  var parts = m[1].split("/").filter(function (pp) { return pp && pp !== "library"; });
   var id = null;
   if (kind === "parm") {
-    id = nm;
-    if (!id) {
-      var base = m[1].split("/").pop();
-      if (csNamePartOk(base)) id = base;
-    }
-  } else if (ns && nm) {
-    id = ns + "." + nm;
-  } else if (nm && !lines.some(function (l) { return /^ns\s+\S+\s+\S+/.test(l.trim()); })) {
-    /* Decision 9: a mapp/pipp file with a name but no ns line
-       at all is in the default namespace — the same rule the
-       parser applies. (A two-part ns line states a class: that
-       is a method file, which keeps the path fallback below.) */
-    id = DEFAULT_NS + "." + nm;
-  } else {
-    /* Fall back to the file path: library/cards/validate_cards.mapp -> cards.validate_cards. */
-    var parts = m[1].split("/").filter(function (p) { return p && p !== "library"; });
-    if (parts.length === 2 && csNamePartOk(parts[0]) && csNamePartOk(parts[1])) id = parts[0] + "." + parts[1];
+    var base = parts[parts.length - 1];
+    if (csNamePartOk(base)) id = base;
+  } else if (parts.length >= 2 && parts.every(function (pp) { return csNamePartOk(pp); })) {
+    id = parts.join(".");
   }
   if (!id) return null;
   return { kind: kind, name: id, file: filePathFor(id, kind), content: content };
@@ -315,7 +301,7 @@ function syncIncomingFromEntries(entries) {
   });
   Object.keys(entries).forEach(function (k) {
     if (k.indexOf("library/") === 0 || k.indexOf("workspaces/") === 0 || k === "manifest.json" || k === "sync.json" || k === "README.txt") return;
-    if (!/\.(mapp|pipp|parm)$/i.test(k)) return;
+    if (!/\.(mapp|pipp|parm|cls)$/i.test(k)) return;
     var p = syncParseLibraryFile(k, entries[k]);
     if (p && !seen[p.name]) {
       seen[p.name] = true;
@@ -453,7 +439,7 @@ async function syncWalkFolder(dirHandle, prefix, entries) {
   for await (var entry of iter) {
     var rel = prefix ? prefix + "/" + entry.name : entry.name;
     if (entry.kind === "file") {
-      if (/\.(mapp|pipp|parm|json|txt)$/i.test(entry.name)) {
+      if (/\.(mapp|pipp|parm|cls|json|txt)$/i.test(entry.name)) {
         var f = await entry.getFile();
         entries[rel] = await f.text();
       }

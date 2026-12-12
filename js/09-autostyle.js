@@ -179,13 +179,41 @@ function applyAutostyleToSource(src, settings) {
     if (len >= 2) {
       var first = T[s].value;
       if (first === "ask" || first === "parm" || first === "in" || first === "prev") return pos === 0 ? "syntax" : "variable";
-      if (len >= 3) return ["ns", "cls", "mapp"][Math.min(pos, 2)];
       var before = T[s - 1];
-      if (before && before.type === "word" && before.value === "new") return pos === 0 ? "ns" : "cls";
       var after = T[e + 1];
       var isCall = !!after && ((after.type === "sym" && after.value === "(") || (after.type === "word" && after.value === "q"));
-      if (isCall) return pos === 0 ? (knownVars[first] ? "variable" : "ns") : "mapp";
-      if (/^[A-Z]/.test(T[e].value)) return pos === 0 ? "ns" : "cls";
+      /* A declared variable's chain is fields (holder.card.name),
+         with a called last segment styled as a mapp. */
+      if (knownVars[first]) return (isCall && pos === len - 1) ? "mapp" : "variable";
+      /* new a.b.Class: every segment but the last is namespace
+         (styled per segment), the last is the class. */
+      if (before && before.type === "word" && before.value === "new") return pos === len - 1 ? "cls" : "ns";
+      if (isCall) {
+        if (pos === len - 1) return "mapp";
+        /* Exact library hit decides plain-nested vs method:
+           a.b.foo styles a, b as namespace; a.b.Card.label styles
+           a, b namespace and Card class. Without a hit, the case
+           convention decides the second-last segment. */
+        var chainParts = [];
+        for (var cp = s; cp <= e; cp += 2) chainParts.push(T[cp].value);
+        if (typeof LIBRARY !== "undefined") {
+          var hit = LIBRARY.filter(function (x) { return x.id === chainParts.join("."); })[0];
+          if (hit) {
+            try {
+              var hitParsed = parseFile(hit.source);
+              var nsCount = hitParsed.nsParts ? hitParsed.nsParts.length : String(hitParsed.ns || "").split(".").length;
+              if (pos < nsCount) return "ns";
+              return hitParsed.className ? "cls" : "ns";
+            } catch (hitErr) { /* heuristic below */ }
+          }
+        }
+        if (pos === len - 2 && /^[A-Z]/.test(T[e - 2].value)) return "cls";
+        return "ns";
+      }
+      /* A type reference (a.b.Class as a typed local): last
+         segment class, the rest namespace per segment. Any
+         other chain is a variable and its fields. */
+      if (/^[A-Z]/.test(T[e].value)) return pos === len - 1 ? "cls" : "ns";
       return "variable";
     }
     var next = T[i + 1];
@@ -240,11 +268,21 @@ function applyAutostyleToSource(src, settings) {
         return;
       }
       var namePos = startAt + tp.next;
+      /* Dotted class type (a.b.Class, lst a.b.Class): namespace
+         segments style per segment, only the last is the class. */
+      var typeWordIdx = [];
+      for (var qw = startAt; qw < namePos; qw++) {
+        var tw = T[g[qw]];
+        if (tw.type === "word" && tw.value !== "dt" && tw.value !== "lst" && tw.value !== "dct") typeWordIdx.push(g[qw]);
+      }
+      var dottedType = tp.type.indexOf(".") >= 0;
       for (var q2 = startAt; q2 < g.length; q2++) {
         var idx2 = g[q2], t2 = T[idx2];
         if (q2 < namePos) {
           if (t2.type !== "word") { styles[idx2] = null; continue; }
-          if (isDotTok(T[idx2 - 1])) styles[idx2] = "cls";
+          if (dottedType && typeWordIdx.indexOf(idx2) >= 0)
+            styles[idx2] = idx2 === typeWordIdx[typeWordIdx.length - 1] ? "cls" : "ns";
+          else if (isDotTok(T[idx2 - 1])) styles[idx2] = "cls";
           else if (isDotTok(T[idx2 + 1])) styles[idx2] = "ns";
           else styles[idx2] = "syntax";
         } else if (q2 === namePos) {
@@ -504,6 +542,21 @@ function convertSyntaxForm(src, mode, syntaxStyle) {
     var T = null;
     try { T = tokenizeLine(raw, 0); } catch (e) { return raw; }
     if (!T || !T.length) return raw;
+    /* Header lines carry names, not syntax: a namespace segment
+       or file named b, d, q, or p must never become a bracket.
+       The one conversion a header needs is the namespace
+       separator itself — ns a dt b Card <-> ns a.b Card. */
+    var head = T[0].type === "word" ? T[0].value : "";
+    if (head === "ns" || head === "mapp" || head === "pipp" || head === "cls" || head === "parm" ||
+        (head === "pub" || head === "pri" || head === "pro" || head === "itl") && T[1] && T[1].value === "cls") {
+      if (head !== "ns") return raw;
+      var hashAt = raw.indexOf("#");
+      var code = hashAt >= 0 ? raw.slice(0, hashAt) : raw;
+      var comment = hashAt >= 0 ? raw.slice(hashAt) : "";
+      if (mode === "symbol") code = code.replace(/\s+dt\s+/gi, ".");
+      else code = code.replace(/([A-Za-z0-9_])\.([A-Za-z0-9_])/g, "$1 " + asStyleWord("dt", syntaxStyle) + " $2");
+      return code + comment;
+    }
     return convertSyntaxFormLine(raw, T, mode, syntaxStyle);
   }).join("\n");
 }

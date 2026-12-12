@@ -3054,6 +3054,238 @@ function seedFilledRegistry(reg) {
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "pause card + gated Resume · fix recorded · fresh run re-pauses · stop recorded" };
       }
     }
+    ,
+    {
+      name: "Nested namespaces: declaration forms — dt joins segments, the space word is a method's class, sys stays single-level",
+      expected: "ns a dt b + mapp foo is plain a.b.foo (not a method on b); ns a.b and ns a dt b dt c parse to the same dotted ids; ns a dt b + cls Card is a.b.Card; ns a dt b Card + mapp label is method a.b.Card.label; mixed-case segments keep case while NS/DT syntax is case-insensitive; trailing dt, extra space words, a class word on a cls file, and ns sys dt x / plain sys mapp / sys cls all error naming the rule",
+      run: function (reg) {
+        var fails = [];
+        function idOf(src) { try { return parseFile(src).id; } catch (e) { return "ERR: " + e.message; } }
+        var body = "  out str r\n  r = \"x\"\n  ret\n";
+        if (idOf("ns a dt b\nmapp foo\n" + body) !== "a.b.foo") fails.push("plain dt: " + idOf("ns a dt b\nmapp foo\n" + body));
+        var plain = parseFile("ns a dt b\nmapp foo\n" + body);
+        if (plain.className) fails.push("plain a.b.foo gained className " + plain.className);
+        if (idOf("ns a.b\nmapp foo\n" + body) !== "a.b.foo") fails.push("dotted ns form");
+        if (idOf("ns a dt b dt c\nmapp foo\n" + body) !== "a.b.c.foo") fails.push("deep dt form");
+        if (idOf("ns a dt b\ncls Card\n  in str name\n") !== "a.b.Card") fails.push("nested cls");
+        var meth = parseFile("ns a dt b Card\nmapp label\n" + body);
+        if (meth.id !== "a.b.Card.label" || meth.ns !== "a.b" || meth.className !== "Card") fails.push("method: " + meth.id + " ns " + meth.ns + " class " + meth.className);
+        if (idOf("NS MyApp DT Sub\nMAPP HelloWorld\n" + body) !== "MyApp.Sub.HelloWorld") fails.push("case: " + idOf("NS MyApp DT Sub\nMAPP HelloWorld\n" + body));
+        [["ns a dt\nmapp foo\n" + body, "dt"],
+         ["ns a b c\nmapp foo\n" + body, "dt"],
+         ["ns a Card\ncls Card\n  in str name\n", "dt"],
+         ["ns sys dt str\nmapp split\n" + body, "single-level"],
+         ["ns sys\nmapp foo\n" + body, "framework namespace"],
+         ["ns sys\ncls Thing\n  in str name\n", "framework namespace"]].forEach(function (pair) {
+          var got = idOf(pair[0]);
+          if (got.indexOf("ERR:") !== 0 || got.indexOf(pair[1]) < 0) fails.push("should error naming " + pair[1] + ": " + JSON.stringify(pair[0].split("\n")[0]) + " -> " + got);
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "a.b.foo plain · a.b.c.foo deep · a.b.Card cls · a.b.Card.label method · case kept, syntax insensitive · bad forms + sys nesting refused" };
+      }
+    },
+    {
+      name: "Nested namespaces: unqualified resolution walks own, then parents, then user last (Tom, Dec 12)",
+      expected: "from a.b.c, helper() picks a.b.c.helper over a.b.helper, a.helper, and user.helper; without the own one it picks a.b.helper (parent shadows grandparent and user); without parent it picks a.helper; without any ancestor it picks user.helper; a name existing only elsewhere errors naming the candidates and the namespaces checked; b.helper() inside a reaches a.b.helper relatively while an exact b.helper wins; x.a.b.helper() never suffix-matches a.b.helper",
+      run: function (reg) {
+        var fails = [];
+        function helper(nsLine, tag) { return (nsLine ? nsLine + "\n" : "") + "mapp helper\n  out str r\n  r = \"" + tag + "\"\n  ret\n"; }
+        var caller = "ns a dt b dt c\nmapp caller\n  out str r\n  h = helper()\n  r = h.r\n  ret\n";
+        function runWith(srcs) {
+          var r2 = {};
+          srcs.forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+          return invoke(r2["a.b.c.caller"], [], gtCtx(r2), 1).r;
+        }
+        var all = [helper("ns a dt b dt c", "own"), helper("ns a dt b", "parent"), helper("ns a", "grand"), helper(null, "user"), caller];
+        if (runWith(all) !== "own") fails.push("own did not shadow: " + runWith(all));
+        if (runWith(all.slice(1)) !== "parent") fails.push("parent did not shadow grandparent/user: " + runWith(all.slice(1)));
+        if (runWith(all.slice(2)) !== "grand") fails.push("grandparent not reached: " + runWith(all.slice(2)));
+        if (runWith([helper(null, "user"), caller]) !== "user") fails.push("user not last fallback");
+        var err = null;
+        try { runWith([helper("ns z dt y", "elsewhere"), caller]); } catch (e) { err = e; }
+        if (!err || err.message.indexOf("z.y.helper") < 0 || err.message.indexOf("a.b.c") < 0 || err.message.indexOf("user") < 0)
+          fails.push("elsewhere-only error: " + (err && err.message));
+        /* Partially qualified: b.helper() inside a means a.b.helper
+           when no top-level b.helper exists; an exact b.helper
+           still wins, keeping the pre-nesting meaning. */
+        var relCaller = "ns a\nmapp rel_caller\n  out str r\n  h = b.helper()\n  r = h.r\n  ret\n";
+        var r4 = {};
+        [helper("ns a dt b", "nested"), relCaller].forEach(function (src) { var f = parseFile(src); r4[f.id] = f; });
+        if (invoke(r4["a.rel_caller"], [], gtCtx(r4), 1).r !== "nested") fails.push("relative b.helper() did not reach a.b.helper");
+        var r5 = {};
+        [helper("ns a dt b", "nested"), helper("ns b", "exact"), relCaller].forEach(function (src) { var f = parseFile(src); r5[f.id] = f; });
+        if (invoke(r5["a.rel_caller"], [], gtCtx(r5), 1).r !== "exact") fails.push("exact b.helper did not win over relative a.b.helper");
+        var suffixCaller = "ns q\nmapp caller\n  out str r\n  h = x.a.b.helper()\n  r = h.r\n  ret\n";
+        var r3 = {};
+        [helper("ns a dt b", "ab"), suffixCaller].forEach(function (src) { var f = parseFile(src); r3[f.id] = f; });
+        var err2 = null;
+        try { invoke(r3["q.caller"], [], gtCtx(r3), 1); } catch (e) { err2 = e; }
+        if (!err2) fails.push("suffix guess not refused: x.a.b.helper() resolved to a.b.helper");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "own > parent > grandparent > user · relative partial qualification, exact wins · elsewhere-only names candidates + checked chain · no suffix guessing" };
+      }
+    },
+    {
+      name: "Nested namespaces: class, method, constructor, shorthand, overloads, and pri gate all work nested",
+      expected: "new a.b.Card(name:, cost:) plus card.label() shorthand and a.b.Card.label(card) plain form agree; a.b.Card port type and parameterless new a.b.Card() defaults work; an overloaded a.b.pick resolves by signature; a pri nested class refuses its undeclared method in both spellings while the declared one passes",
+      run: function (reg) {
+        var fails = [];
+        var srcs = [
+          "ns a dt b\ncls Card\n  in str name\n  in int cost = 0\n  use mapp label\n",
+          "ns a dt b Card\nmapp label\n  out str r\n  r = ths.name + \"!\"\n  ret\n",
+          "ns a dt b\nmapp pick\n  in int x\n  out str r\n  r = \"int \" + x\n  ret\nmapp pick\n  in str x\n  out str r\n  r = \"str \" + x\n  ret\n",
+          "ns x\nmapp main\n  in str txt\n  out str r, str s, str t, str u, str blank\n  a.b.Card card = new a.b.Card(name: txt, cost: 150)\n  r = card.label().r\n  s = a.b.Card.label(card).r\n  t = a.b.pick(5).r\n  u = a.b.pick(\"hi\").r\n  e = new a.b.Card()\n  blank = e.name\n  ret\n"
+        ];
+        var r2 = {};
+        srcs.forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        var out = invoke(r2["x.main"], named({ txt: "Ember" }), gtCtx(r2), 1);
+        if (out.r !== "Ember!" || out.s !== "Ember!") fails.push("shorthand/plain: " + JSON.stringify(out));
+        if (out.t !== "int 5" || out.u !== "str hi") fails.push("nested overloads: " + JSON.stringify(out));
+        if (out.blank !== "") fails.push("parameterless nested ctor default: " + JSON.stringify(out.blank));
+        var priSrcs = [
+          "ns a dt b\npri cls Vault\n  in str code\n  use mapp open\n",
+          "ns a dt b Vault\nmapp open\n  out str r\n  r = ths.code\n  ret\n",
+          "ns a dt b Vault\nmapp peek\n  out str r\n  r = ths.code\n  ret\n",
+          "ns x\nmapp sneak\n  out str r\n  v = new a.b.Vault(code: \"42\")\n  r = v.peek().r\n  ret\n",
+          "ns x\nmapp sneak2\n  out str r\n  v = new a.b.Vault(code: \"42\")\n  r = a.b.Vault.peek(v).r\n  ret\n",
+          "ns x\nmapp legit\n  out str r\n  v = new a.b.Vault(code: \"42\")\n  r = v.open().r\n  ret\n"
+        ];
+        var r3 = {};
+        priSrcs.forEach(function (src) { var f = parseFile(src); r3[f.id] = f; });
+        ["x.sneak", "x.sneak2"].forEach(function (id) {
+          var err = null;
+          try { invoke(r3[id], [], gtCtx(r3), 1); } catch (e) { err = e; }
+          if (!err || err.message.indexOf("pri class a.b.Vault") < 0) fails.push(id + " pri gate: " + (err && err.message));
+        });
+        if (invoke(r3["x.legit"], [], gtCtx(r3), 1).r !== "42") fails.push("declared pri method refused");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "ctor + shorthand + plain form agree · nested overloads by signature · pri gate both spellings, declared passes" };
+      }
+    },
+    {
+      name: "Nested namespaces: auto-rename, collision refusal, rewriteHeader, and + New templates",
+      expected: "editing the ns line to ns a dt b plans a rename to a.b.foo, and to a taken a.b.foo it conflicts naming that full id; rewriteHeader keeps a plain file plain (a.b.foo -> x.y.bar), a method a method (a.Card.label -> x.y.Card.label, ns x dt y Card), and a cls a cls (a.b.Card -> x.y.Card); the + New form accepts a.b.my_mapp and a.b.Card and creates files whose headers read ns a dt b",
+      run: function (reg) {
+        var fails = [];
+        var edited = "ns a dt b\nmapp foo\n  out str r\n  r = \"x\"\n  ret\n";
+        var plan = planHeaderRename("demo.foo", "mapp", edited, ["demo.foo"]);
+        if (plan.newId !== "a.b.foo") fails.push("auto-rename plan: " + JSON.stringify(plan));
+        var clash = planHeaderRename("demo.foo", "mapp", edited, ["demo.foo", "a.b.foo"]);
+        if (clash.conflict !== "a.b.foo") fails.push("collision plan: " + JSON.stringify(clash));
+        var plain = rewriteHeader(edited, "mapp", "x.y.bar");
+        if (plain.indexOf("ns x dt y\n") !== 0 || parseFile(plain).id !== "x.y.bar" || parseFile(plain).className) fails.push("plain rewrite: " + JSON.stringify(plain.split("\n")[0]));
+        var methSrc = "ns a Card\nmapp label\n  out str r\n  r = ths.name\n  ret\n";
+        var meth = rewriteHeader(methSrc, "mapp", "x.y.Card.label");
+        var methParsed = parseFile(meth);
+        if (meth.indexOf("ns x dt y Card\n") !== 0 || methParsed.id !== "x.y.Card.label" || methParsed.className !== "Card") fails.push("method rewrite: " + JSON.stringify(meth.split("\n")[0]));
+        var clsSrc = "ns a dt b\ncls Card\n  in str name\n";
+        var cls = rewriteHeader(clsSrc, "cls", "x.y.Card");
+        if (cls.indexOf("ns x dt y\n") !== 0 || parseFile(cls).id !== "x.y.Card") fails.push("cls rewrite: " + JSON.stringify(cls.split("\n")[0]));
+        /* + New through the real form, cleaned up after. */
+        var nameInput = document.getElementById("newName");
+        var kindSel = document.getElementById("newKind");
+        var createBtn = document.getElementById("createBtn");
+        if (nameInput && kindSel && createBtn) {
+          var before = LIBRARY.length;
+          try {
+            kindSel.value = "mapp"; nameInput.value = "a.b.zz_nested_probe";
+            createBtn.click();
+            var made = LIBRARY.filter(function (x) { return x.id === "a.b.zz_nested_probe"; })[0];
+            if (!made) fails.push("+ New a.b.zz_nested_probe not created");
+            else if (made.source.indexOf("ns a dt b\n") !== 0) fails.push("+ New template header: " + JSON.stringify(made.source.split("\n")[0]));
+            kindSel.value = "cls"; nameInput.value = "a.b.ZzProbe";
+            createBtn.click();
+            var madeCls = LIBRARY.filter(function (x) { return x.id === "a.b.ZzProbe"; })[0];
+            if (!madeCls) fails.push("+ New a.b.ZzProbe not created");
+            else if (madeCls.source.indexOf("ns a dt b\n") !== 0) fails.push("+ New cls template header: " + JSON.stringify(madeCls.source.split("\n")[0]));
+          } finally {
+            LIBRARY = LIBRARY.filter(function (x) { return x.id !== "a.b.zz_nested_probe" && x.id !== "a.b.ZzProbe"; });
+            if (LIBRARY.length !== before) fails.push("probe cleanup left library changed");
+            if (typeof commitLibraryChange === "function") commitLibraryChange();
+            if (typeof renderLibrary === "function") renderLibrary();
+          }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "ns edit renames · collision names a.b.foo · plain/method/cls nature preserved · + New nested templates ns a dt b" };
+      }
+    },
+    {
+      name: "Nested namespaces: transpiled spellings in all four targets, no sys leak, single-level unchanged",
+      expected: "a.b.foo becomes namespace a { class b } in C#, package a + class b in Java, a_b_foo in Python/JS; a caller spells a.b.foo / a.b.Cardlabel (C#) / a.b.Card_label (Java) / a_b_Card_label (Python/JS); a.b.Card sits in the same wrapper; no generated code carries a standalone sys; demo.greet still emits class demo with no namespace/package line",
+      run: function (reg) {
+        var fails = [];
+        var srcs = [
+          "ns a dt b\nmapp foo\n  in str txt\n  out str r\n  r = txt\n  ret\n",
+          "ns a dt b\ncls Card\n  in str name\n  use mapp label\n",
+          "ns a dt b Card\nmapp label\n  out str r\n  r = ths.name\n  ret\n",
+          "ns x\nmapp main\n  in str txt\n  out str r, str s\n  card = new a.b.Card(name: txt)\n  r = card.label().r\n  s = a.b.foo(txt).r\n  ret\n"
+        ];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        srcs.forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        function code(id, lang) { return transpileFile(r2[id], lang, r2).code; }
+        var csFoo = code("a.b.foo", "cs"), javaFoo = code("a.b.foo", "java");
+        if (csFoo.indexOf("namespace a {") < 0 || csFoo.indexOf("public static class b {") < 0) fails.push("cs wrapper");
+        if (javaFoo.indexOf("package a;") < 0 || javaFoo.indexOf("public class b {") < 0) fails.push("java wrapper");
+        if (code("a.b.foo", "py").indexOf("def a_b_foo(") < 0) fails.push("py def");
+        if (code("a.b.foo", "js").indexOf("function a_b_foo(") < 0) fails.push("js def");
+        if (code("x.main", "cs").indexOf("a.b.foo(txt)") < 0 || code("x.main", "cs").indexOf("a.b.Cardlabel(card)") < 0) fails.push("cs calls");
+        if (code("x.main", "java").indexOf("a.b.foo(txt)") < 0 || code("x.main", "java").indexOf("a.b.Card_label(card)") < 0) fails.push("java calls");
+        if (code("x.main", "py").indexOf("a_b_foo(txt=txt)") < 0 || code("x.main", "py").indexOf("a_b_Card_label(card)") < 0) fails.push("py calls");
+        if (code("x.main", "js").indexOf("a_b_foo(txt)") < 0 || code("x.main", "js").indexOf("a_b_Card_label(card)") < 0) fails.push("js calls");
+        if (code("a.b.Card", "cs").indexOf("namespace a {") < 0 || code("a.b.Card", "java").indexOf("package a;") < 0) fails.push("cls wrapper");
+        if (code("a.b.Card", "js").indexOf("a_b_Card_make") < 0) fails.push("js factory name");
+        ["cs", "java", "py", "js"].forEach(function (lang) {
+          ["a.b.foo", "a.b.Card", "x.main"].forEach(function (id) {
+            if (/\bsys\b/.test(code(id, lang))) fails.push("sys leak in " + lang + " " + id);
+          });
+        });
+        var greetCs = transpileFile(reg["demo.greet"], "cs", reg).code;
+        var greetJava = transpileFile(reg["demo.greet"], "java", reg).code;
+        if (greetCs.indexOf("namespace ") >= 0 || greetCs.indexOf("public static class demo {") < 0) fails.push("single-level cs changed");
+        if (greetJava.indexOf("package ") >= 0 || greetJava.indexOf("public class demo {") < 0) fails.push("single-level java changed");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "C# namespace a/class b · Java package a/class b · py/js a_b_foo · calls qualified · no sys · single-level byte-shape kept" };
+      }
+    },
+    {
+      name: "Nested namespaces: autostyle per segment, syntax form, paths, and dependency scan",
+      expected: "namespace style lower restyles every segment of ns MyApp dt Sub and a.b.Card port types / new a.b.Card() / a.b.foo() chains keep class vs namespace roles; syntax form converts ns a dt b Card to ns a.b Card and back; file paths nest (a/b/foo.mapp under library/, a/b/Card/label.mapp); the dependency scan resolves a.b.foo() and new a.b.Card() instead of reporting them missing, and names a truly missing a.b.ghost in full",
+      run: function (reg) {
+        var fails = [];
+        var styled = applyAutostyleToSource("ns MyApp dt Sub\nmapp Hello\n  in str txt\n  out str r\n  r = txt\n  ret\n",
+          { ns: "lower", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off" });
+        if (styled.indexOf("ns myapp dt sub\n") !== 0) fails.push("ns segments styled: " + JSON.stringify(styled.split("\n")[0]));
+        var chainSrc = "ns x\nmapp main\n  in a.b.Card card\n  out str r\n  c2 = new a.b.Card(name: \"n\")\n  r = a.b.foo(card.name).r\n  ret\n";
+        var chainStyled = applyAutostyleToSource(chainSrc,
+          { ns: "lower", mapp: "off", pipp: "off", cls: "pascal", variable: "off", syntax: "off" });
+        if (chainStyled.indexOf("in a.b.Card card") < 0) fails.push("port type roles: " + JSON.stringify(chainStyled));
+        if (chainStyled.indexOf("new a.b.Card(") < 0) fails.push("new roles: " + JSON.stringify(chainStyled));
+        if (chainStyled.indexOf("a.b.foo(") < 0) fails.push("call roles: " + JSON.stringify(chainStyled));
+        var sym = applyAutostyleToSource("ns a dt b Card\nmapp label\n  out str r\n  r = ths.name\n  ret\n",
+          { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "symbol" });
+        if (sym.indexOf("ns a.b Card\n") !== 0 || parseFile(sym).id !== "a.b.Card.label") fails.push("alpha->symbol ns: " + JSON.stringify(sym.split("\n")[0]));
+        var alpha = applyAutostyleToSource(sym,
+          { ns: "off", mapp: "off", pipp: "off", cls: "off", variable: "off", syntax: "off", syntaxForm: "alpha" });
+        if (alpha.indexOf("ns a dt b Card\n") !== 0 || parseFile(alpha).id !== "a.b.Card.label") fails.push("symbol->alpha ns: " + JSON.stringify(alpha.split("\n")[0]));
+        if (filePathFor("a.b.foo", "mapp") !== "a/b/foo.mapp") fails.push("plain path " + filePathFor("a.b.foo", "mapp"));
+        if (filePathFor("a.b.Card", "cls") !== "a/b/Card.cls") fails.push("cls path " + filePathFor("a.b.Card", "cls"));
+        if (filePathFor("a.b.Card.label", "mapp") !== "a/b/Card/label.mapp") fails.push("method path " + filePathFor("a.b.Card.label", "mapp"));
+        var depEntry = { id: "x.main", kind: "mapp", source: chainSrc };
+        var depFiles = [
+          { id: "a.b.foo", kind: "mapp", group: "Mine", desc: "", source: "ns a dt b\nmapp foo\n  in str txt\n  out str r\n  r = txt\n  ret\n", version: 1 },
+          { id: "a.b.Card", kind: "cls", group: "Mine", desc: "", source: "ns a dt b\ncls Card\n  in str name\n", version: 1 }
+        ];
+        depFiles.forEach(function (x) { LIBRARY.push(x); });
+        try {
+          var issues = dependencyIssues(depEntry, chainSrc, false);
+          if (issues.length) fails.push("dep scan false missing: " + issues.join(", "));
+          var ghostSrc = "ns x\nmapp main\n  out str r\n  r = a.b.ghost().r\n  ret\n";
+          var ghost = dependencyIssues({ id: "x.main", kind: "mapp", source: ghostSrc }, ghostSrc, false);
+          if (!ghost.some(function (g) { return g.indexOf("a.b.ghost") >= 0; })) fails.push("ghost not named in full: " + ghost.join(", "));
+        } finally {
+          LIBRARY = LIBRARY.filter(function (x) { return depFiles.indexOf(x) < 0; });
+        }
+        if (libraryNamespaceOf({ id: "a.b.foo", kind: "mapp", source: "ns a dt b\nmapp foo\n  out str r\n  r = \"x\"\n  ret\n" }) !== "a.b") fails.push("library namespace not full");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "segments styled · chain roles kept · dt<->dot ns line · nested paths · dep scan exact" };
+      }
+    }
+
   ];
 
   function runGoldenTests() {

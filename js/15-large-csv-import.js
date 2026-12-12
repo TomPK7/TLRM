@@ -180,7 +180,7 @@
     if (maxV && maxV.t === "num") { var inp = el("importMaxRows"); if (inp) inp.value = String(Math.min(maxV.value, RUN_LIMITS.maxCsvRows)); }
     if (p.runs.length) {
       var parts = flattenCallee(p.runs[0].call.callee);
-      var tid = parts ? parts.slice(-2).join(".") : null;
+      var tid = parts ? parts.join(".") : null;
       var ts = el("importTargetSelect");
       if (tid && ts) {
         var ok = false;

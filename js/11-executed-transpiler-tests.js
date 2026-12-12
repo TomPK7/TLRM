@@ -204,7 +204,19 @@
        ?? short-circuit, never called). The bad-deck pause is
        covered by the golden tests and external drivers. */
     { key: "check_deck_review_clean", id: "cards.check_deck_review", name: "check_deck_review: clean deck auto-decides keep, no prompt", args: { deck: "name,cost,text,art\nEmber Drake,3,Deal 2 damage.,ember.png\nGlass Knight,4,Shimmers.,glass.png" }, prevKey: "cards.check_deck_review",
-      short: function (v) { return "decision = " + JSON.stringify(v.decision) + ", total = " + v.total; } }
+      short: function (v) { return "decision = " + JSON.stringify(v.decision) + ", total = " + v.total; } },
+    /* Nested namespaces, executed: the caller sits in a.b.c and
+       calls helper() unqualified — a.b.helper (parent) must win
+       over user.helper — then builds a.b.Card and reads it back
+       through the shorthand. The cls file rides along as an
+       extra; its factory is emitted with the probe. */
+    { key: "nested_ns", id: "a.b.c.caller", name: "nested_ns: a.b.c caller resolves parent a.b.helper, builds a.b.Card, shorthand label agrees", args: { txt: "Ember" },
+      extra: ["ns a dt b\nmapp helper\n  in str txt\n  out str r\n  r = \"parent:\" + txt\n  ret\n",
+              "mapp helper\n  in str txt\n  out str r\n  r = \"user:\" + txt\n  ret\n",
+              "ns a dt b\ncls Card\n  in str name\n  use mapp label\n",
+              "ns a dt b Card\nmapp label\n  out str r\n  r = ths.name + \"!\"\n  ret\n"],
+      probe: "ns a dt b dt c\nmapp caller\n  in str txt\n  out str r, str s\n  h = helper(txt)\n  r = h.r\n  card = new a.b.Card(name: txt)\n  s = card.label().r\n  ret\n",
+      short: function (v) { return "r = " + JSON.stringify(v.r) + ", s = " + JSON.stringify(v.s); } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",

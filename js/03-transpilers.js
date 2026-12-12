@@ -89,26 +89,18 @@ Em.prototype.result = function () {
 };
 function findEntry(parts, ctx) {
   if (!parts) return null;
-  if (parts.length >= 3) {
-    var cand3 = parts[parts.length - 3] + "." + parts[parts.length - 2] + "." + parts[parts.length - 1];
-    if (ctx.registry[cand3] && ctx.registry[cand3].kind !== "cls") return ctx.registry[cand3];
-  }
-  if (parts.length >= 2) {
-    var cand = parts[parts.length - 2] + "." + parts[parts.length - 1];
-    if (ctx.registry[cand] && ctx.registry[cand].kind !== "cls") return ctx.registry[cand];
-  }
-  if (parts.length === 1) {
-    /* Decision 9: the transpiler twin of evalCall's rule — an
-       unqualified call resolves in the file's own namespace
-       first, then the default namespace ("user"); if neither
-       has it but the short name exists elsewhere, transpiling
-       stops with an error naming the candidates, exactly as
-       the interpreter refuses to guess. */
-    var callerNs = ctx.file ? ctx.file.ns : null;
-    var uq = resolveUnqualified(ctx.registry, parts[0], callerNs);
-    if (uq.id) return ctx.registry[uq.id];
-    if (uq.candidates.length) throw CSError("Transpiler: " + unqualifiedProblemText(parts[0], callerNs, uq.candidates), null);
-  }
+  /* The transpiler twin of evalCall's rule (resolveCallParts):
+     a bare name walks the file's own namespace, then parents,
+     then "user" last; a dotted name is the full name as
+     written, then relative to the caller's chain. If a bare
+     name exists only elsewhere, transpiling stops with an error
+     naming the candidates, exactly as the interpreter refuses
+     to guess. */
+  var callerNs = ctx.file ? ctx.file.ns : null;
+  var resolved = resolveCallParts(ctx.registry, parts, callerNs);
+  if (resolved.entry) return resolved.entry;
+  if (parts.length === 1 && resolved.candidates.length)
+    throw CSError("Transpiler: " + unqualifiedProblemText(parts[0], callerNs, resolved.candidates), null);
   return null;
 }
 /* Overloads of one mapp share a base generated name; overloads
@@ -141,7 +133,30 @@ function isSysPrim(entry) { return !!(entry && entry.ns === "sys" && primClassOf
    per-target shapes are the old ones minus the case folding:
    C# / Java qualify with the namespace as the wrapper class,
    Python / JavaScript join the parts with underscores. */
-function wrapperClassOf(file) { return isSysPrim(file) ? file.className : file.ns; }
+/* Nested namespaces (Dec 12, 2026): the namespace path is the
+   qualifier path. C# puts all but the last segment in a real
+   namespace declaration and the last segment is the wrapper
+   class (ns a dt b + mapp foo -> namespace a { static class b
+   { foo } }, called a.b.foo; ns a dt b dt c -> namespace a.b {
+   static class c }). Java is the same shape with a package
+   (package a; public class b; package a.b; public class c).
+   A single-segment namespace emits exactly as before (no
+   namespace/package line, wrapper class = the segment), so
+   existing generated code is unchanged. Python / JavaScript
+   join every segment with underscores, as they always joined
+   the one segment (a_b_foo). sys.* primitive methods keep
+   dropping sys entirely (Decision 2). */
+function flatNs(ns) { return String(ns || "").split(".").join("_"); }
+function wrapperClassOf(file) {
+  if (isSysPrim(file)) return file.className;
+  var parts = String(file.ns || "").split(".");
+  return parts[parts.length - 1];
+}
+function qualifierOf(file) {
+  /* The dotted prefix a call writes before the generated name:
+     the full namespace path, or the primitive type for sys.*. */
+  return isSysPrim(file) ? file.className : file.ns;
+}
 function callName(entry, lang) {
   var sfx = ovSuffix(entry, lang);
   if (entry.className) {
@@ -153,13 +168,13 @@ function callName(entry, lang) {
     }
     if (lang === "cs") return entry.ns + "." + entry.className + entry.name + sfx;
     if (lang === "java") return entry.ns + "." + entry.className + "_" + entry.name + sfx;
-    if (lang === "py") return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
-    return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+    if (lang === "py") return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
+    return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
   }
   if (lang === "cs") return entry.ns + "." + entry.name + sfx;
   if (lang === "java") return entry.ns + "." + entry.name + sfx;
-  if (lang === "py") return entry.ns + "_" + entry.name + sfx;
-  return entry.ns + "_" + entry.name + sfx;
+  if (lang === "py") return flatNs(entry.ns) + "_" + entry.name + sfx;
+  return flatNs(entry.ns) + "_" + entry.name + sfx;
 }
 function defName(entry, lang) {
   var sfx = ovSuffix(entry, lang);
@@ -173,13 +188,41 @@ function defName(entry, lang) {
     }
     if (lang === "cs") return entry.className + entry.name + sfx;
     if (lang === "java") return entry.className + "_" + entry.name + sfx;
-    if (lang === "py") return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
-    return entry.ns + "_" + entry.className + "_" + entry.name + sfx;
+    if (lang === "py") return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
+    return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
   }
   if (lang === "cs") return entry.name + sfx;
   if (lang === "java") return entry.name + sfx;
-  if (lang === "py") return entry.ns + "_" + entry.name + sfx;
-  return entry.ns + "_" + entry.name + sfx;
+  if (lang === "py") return flatNs(entry.ns) + "_" + entry.name + sfx;
+  return flatNs(entry.ns) + "_" + entry.name + sfx;
+}
+/* Open the C# namespace / Java package + wrapper class for a
+   file, returning { ind, close } — ind is the indent level the
+   file's members sit at, close(em) writes the closing braces.
+   Single-segment namespaces (and sys.* primitive methods) emit
+   no namespace/package line and indent exactly as before. */
+function openWrapper(em, file, lang, csLine) {
+  var parts = isSysPrim(file) ? [file.className] : String(file.ns || "").split(".");
+  var wrapper = parts[parts.length - 1];
+  var parent = parts.slice(0, -1).join(".");
+  if (lang === "cs") {
+    if (parent) em.add("namespace " + parent + " {", csLine, 0);
+    em.add("public static class " + wrapper + " {", csLine, parent ? 1 : 0);
+    return { ind: parent ? 2 : 1, close: function () {
+      em.add("}", null, parent ? 1 : 0);
+      if (parent) em.add("}", null, 0);
+    } };
+  }
+  /* Java: package must be the first line after the header
+     comment, so the caller emits it before imports/HELP via
+     javaPackageLine; here only the wrapper class opens. */
+  em.add("public class " + wrapper + " {", csLine, 0);
+  return { ind: 1, close: function () { em.add("}", null, 0); } };
+}
+function javaPackageLine(file) {
+  var parts = isSysPrim(file) ? [file.className] : String(file.ns || "").split(".");
+  var parent = parts.slice(0, -1).join(".");
+  return parent ? "package " + parent + ";" : null;
 }
 /* Codepoint strings (§5a.7): .len counts codepoints in every
    target. Python's len() already counts codepoints (a Python str
@@ -1247,7 +1290,7 @@ function collectAllCallees(stmts, ctx) {
     if (Array.isArray(node)) { node.forEach(walk); return; }
     if (node.t === "call" && node.all) {
       var entry = findEntry(flattenCallee(node.callee), ctx);
-      if (entry) { var id = entry.ns + "." + entry.name; if (!seen[id]) { seen[id] = true; list.push(entry); } }
+      if (entry) { var id = entry.id; if (!seen[id]) { seen[id] = true; list.push(entry); } }
     }
     Object.keys(node).forEach(function (k) { walk(node[k]); });
   })(stmts);
@@ -1310,9 +1353,9 @@ function emitAll(stmt, em, ctx, ind) {
     if (entry.outPorts.length === 1) em.add("var " + name + " = " + coll[entry.outPorts[0].name] + ";", stmt.line, ind);
     else em.add("var " + name + " = (" + entry.outPorts.map(function (p) { return p.name + ": " + coll[p.name]; }).join(", ") + ");", stmt.line, ind);
   }
-  else if (lang === "py") { var pyBatch = (ctx.batchNameById && ctx.batchNameById[entry.ns + "." + entry.name]) || (entry.name + "ResultBatch");
+  else if (lang === "py") { var pyBatch = (ctx.batchNameById && ctx.batchNameById[entry.id]) || (entry.name + "ResultBatch");
     em.add(name + " = " + pyBatch + "(" + entry.outPorts.map(function (p) { return p.name + "=" + coll[p.name]; }).join(", ") + ")", stmt.line, ind); }
-  else if (lang === "java") { var batchName = (ctx.batchNameById && ctx.batchNameById[entry.ns + "." + entry.name]) || (entry.name + "ResultBatch");
+  else if (lang === "java") { var batchName = (ctx.batchNameById && ctx.batchNameById[entry.id]) || (entry.name + "ResultBatch");
     em.add("var " + name + " = new " + batchName + "(" + partsList.join(", ") + ");", stmt.line, ind); }
   else em.add("const " + name + " = { " + entry.outPorts.map(function (p) { return p.name + ": " + coll[p.name]; }).join(", ") + " };", stmt.line, ind);
   ctx.env[srcName] = { kind: "bundle", ports: entry.outPorts, bareAll: lang === "cs" && entry.outPorts.length === 1 };
@@ -2172,10 +2215,11 @@ function transpileClass(file, lang, registry) {
   var ctx = { lang: lang, registry: registry, file: file, env: { ths: { kind: "cls", clsId: file.id } }, declared: { ths: true } };
   /* Decision 8: factory / get names carry the class name exactly
      as typed, like every other generated name. */
-  var factory = { cs: file.name + "Make", java: file.name + "_make", py: file.ns + "_" + file.name + "_make", js: file.ns + "_" + file.name + "_make" }[lang];
+  var factory = { cs: file.name + "Make", java: file.name + "_make", py: flatNs(file.ns) + "_" + file.name + "_make", js: flatNs(file.ns) + "_" + file.name + "_make" }[lang];
   var getName = function (g) {
-    return { cs: file.name + "Get" + g.name, java: file.name + "_get_" + g.name, py: file.ns + "_" + file.name + "_get_" + g.name, js: file.ns + "_" + file.name + "_get_" + g.name }[lang];
+    return { cs: file.name + "Get" + g.name, java: file.name + "_get_" + g.name, py: flatNs(file.ns) + "_" + file.name + "_get_" + g.name, js: flatNs(file.ns) + "_" + file.name + "_get_" + g.name }[lang];
   };
+  var wrapperClose = null;
   var open = function () {
     if (lang === "cs") {
       em.add("// Transpiled from CShort: " + file.id + " (cls)", 1, 0);
@@ -2185,17 +2229,21 @@ function transpileClass(file, lang, registry) {
       em.add("", null, 0);
       HELP.cs.forEach(function (l) { em.add(l, null, 0); });
       em.add("", null, 0);
-      em.add("public static class " + file.ns + " {", 1, 0);
-      return 1;
+      var wcs = openWrapper(em, file, lang, 1);
+      wrapperClose = wcs.close;
+      return wcs.ind;
     }
     if (lang === "java") {
       em.add("// Transpiled from CShort: " + file.id + " (cls)", 1, 0);
+      var pkg = javaPackageLine(file);
+      if (pkg) em.add(pkg, 1, 0);
       em.add("import java.util.*;", null, 0);
       em.add("", null, 0);
       HELP.java.forEach(function (l) { em.add(l, null, 0); });
       em.add("", null, 0);
-      em.add("public class " + file.ns + " {", 1, 0);
-      return 1;
+      var wj = openWrapper(em, file, lang, 1);
+      wrapperClose = wj.close;
+      return wj.ind;
     }
     if (lang === "py") {
       em.add("# Transpiled from CShort: " + file.id + " (cls)", 1, 0);
@@ -2384,7 +2432,7 @@ function transpileClass(file, lang, registry) {
     }
     em.add("}", 2, ind);
   } else if (lang === "py") {
-    var pyClass = file.ns + "_" + file.name;
+    var pyClass = flatNs(file.ns) + "_" + file.name;
     em.add("class " + pyClass + ":", 2, 0);
     em.add("def __init__(self, *args, **kwargs):", 2, 1);
     em.add("_matches = []", 2, 2);
@@ -2425,7 +2473,7 @@ function transpileClass(file, lang, registry) {
     em.add("def to_dict(self):", 2, 1);
     em.add("return {\"__cls\": " + JSON.stringify(file.id) + ", \"__v\": 1" + (file.fields.length ? ", " + file.fields.map(function (f) { return JSON.stringify(f.name) + ": self." + f.name; }).join(", ") : "") + "}", 2, 2);
   } else {
-    var jsClass = file.ns + "_" + file.name;
+    var jsClass = flatNs(file.ns) + "_" + file.name;
     em.add("class " + jsClass + " {", 2, 0);
     em.add("constructor(...args) {", 2, 1);
     em.add("const _matches = [];", 2, 2);
@@ -2480,7 +2528,7 @@ function transpileClass(file, lang, registry) {
       em.add("}", g.line, 0);
     }
   });
-  if (lang === "cs" || lang === "java") em.add("}", null, 0);
+  if (wrapperClose) wrapperClose();
   var res = em.result();
   res.lang = lang;
   res.fileId = file.id;
@@ -3187,8 +3235,8 @@ function transpileFile(file, lang, registry) {
   batchEntries.forEach(function (e) {
     var base = e.name + "ResultBatch";
     var nm = base;
-    if (batchEntries.some(function (o) { return o !== e && o.name === e.name; })) nm = e.ns + "_" + base;
-    batchNameById[e.ns + "." + e.name] = nm;
+    if (batchEntries.some(function (o) { return o !== e && o.name === e.name; })) nm = flatNs(e.ns) + "_" + base;
+    batchNameById[e.id] = nm;
   });
   ctx.batchNameById = batchNameById;
   file.inPorts.forEach(function (p) { ctx.env[p.name] = portKind(p); ctx.declared[p.name] = true; });
@@ -3280,18 +3328,19 @@ function transpileFile(file, lang, registry) {
     if (ctx.prevHost) PREV_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
-    em.add("public static class " + wrapperClassOf(file) + " {", 1, 0);
+    var wcs2 = openWrapper(em, file, lang, 1);
+    var wind = wcs2.ind;
     var ret = file.outPorts.length === 0 ? "void" : multi ? "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ")" : tType(file.outPorts[0].type, lang);
     var params = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return paramType(p, lang) + " " + safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
     if (file.className) params = tType(primClassOf(file) || file.clsId, lang) + " ths" + (params ? ", " + params : "");
-    em.add("public static " + ret + " " + defName(file, lang) + "(" + params + ") {", sigLine, 1);
+    em.add("public static " + ret + " " + defName(file, lang) + "(" + params + ") {", sigLine, wind);
     ctx.csListElem = ctx.listElems;
     ctx.csRetListElem = collectRetListElems(file);
-    hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
-    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
-    emitBody(2);
-    em.add("}", sigLine, 1);
-    em.add("}", null, 0);
+    hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, wind + 1); });
+    outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, wind + 1); });
+    emitBody(wind + 1);
+    em.add("}", sigLine, wind);
+    wcs2.close();
   } else if (lang === "py") {
     em.add("# Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     em.add("import csv, io", null, 0);
@@ -3311,7 +3360,7 @@ function transpileFile(file, lang, registry) {
        when this file is single-out and defines no Result class
        of its own. */
     batchEntries.forEach(function (e) {
-      var nm = batchNameById[e.ns + "." + e.name];
+      var nm = batchNameById[e.id];
       em.add("class " + nm + "(NamedTuple):", sigLine, 0);
       e.outPorts.forEach(function (p) { em.add(p.name + ": " + tType("lst " + p.type, lang), sigLine, 1); });
       em.add("", null, 0);
@@ -3325,13 +3374,15 @@ function transpileFile(file, lang, registry) {
     emitBody(1);
   } else if (lang === "java") {
     em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
+    var pkg2 = javaPackageLine(file);
+    if (pkg2) em.add(pkg2, 1, 0);
     em.add("import java.util.*;", null, 0);
     em.add("", null, 0);
     HELP.java.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
-    em.add("public class " + wrapperClassOf(file) + " {", 1, 0);
+    var wj2 = openWrapper(em, file, lang, 1);
     if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ") {}", sigLine, 1);
     /* Phase 3, piece 1: one batch record per distinct `all` callee in
        this file. Each out port is widened by exactly one list level
@@ -3342,7 +3393,7 @@ function transpileFile(file, lang, registry) {
        cross-namespace `all` call needs no reference into the
        callee's class. */
     batchEntries.forEach(function (e) {
-      var nm = batchNameById[e.ns + "." + e.name];
+      var nm = batchNameById[e.id];
       em.add("public record " + nm + "(" + e.outPorts.map(function (p) { return tType("lst " + p.type, lang) + " " + p.name; }).join(", ") + ") {}", sigLine, 1);
     });
     file.inPorts.forEach(function (p) { var d = literalDefault(p, ctx); if (d !== null) em.add("// Java has no default parameters: " + p.name + " defaults to " + d + " in CShort — callers pass it explicitly.", sigLine, 1); });
@@ -3355,7 +3406,7 @@ function transpileFile(file, lang, registry) {
     outDecls.forEach(function (p) { em.add(outDeclText(p), sigLine, 2); });
     emitBody(2);
     em.add("}", sigLine, 1);
-    em.add("}", null, 0);
+    wj2.close();
   } else {
     em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     HELP.js.forEach(function (l) { em.add(l, null, 0); });

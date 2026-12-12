@@ -728,75 +728,138 @@
        like card.label() is class shorthand when some class in the
        library declares that method name — the interpreter checks
        the receiver's own class, and its declaration, when it runs. */
-    function declaredMethodNames() {
-      var names = {};
-      LIBRARY.forEach(function (e) {
-        if (e.kind !== "cls") return;
-        try { parseFile(sessionOverrides[e.id] || e.source).methods.forEach(function (m) { names[m] = true; }); } catch (err) { /* parse status is reported separately */ }
+    /* Nested-aware dependency scanning (Dec 12, 2026): a dotted
+       call chain may be any depth — a.b.foo(...), a.b.Card.label
+       (...), alpha a dt b dt foo q ... p — and resolves by the
+       one rule (resolveCallParts: full name as written, then
+       relative to the caller's namespace chain, then user).
+       Strings and comments are blanked first so a call-shaped
+       string is not a dependency. Shared by depStatus (live
+       drafts) and committedStatus (saved content) so both
+       checkers agree. */
+    function blankStringsAndComments(src) {
+      return String(src).replace(/"(?:\\.|[^"\\])*"|\bqu\b[\s\S]*?\bqu\b|#[^\n]*/gi, function (m) {
+        return m.replace(/[^\n]/g, " ");
       });
-      /* Decision 5: a shorthand call is also satisfied by the
-         method's own mapp file stating the class (ns <ns> <Class>) —
-         on a pub class that file alone makes the call legal, with
-         no use mapp declaration, so the checker must not report
-         the shorthand as a missing two-part library file. On a
-         pri / pro / itl class the run-time gate, not this status,
-         is what enforces the declaration. */
-      LIBRARY.forEach(function (e) {
-        if (e.kind !== "mapp") return;
-        try { var f = parseFile(sessionOverrides[e.id] || e.source); if (f.className) names[f.name] = true; } catch (err) { /* parse status is reported separately */ }
-      });
-      return names;
     }
-    function classDepIssues(e, src) {
-      var issues = [];
+    function scanDottedCalls(src) {
+      var clean = blankStringsAndComments(src), out = [], seen = {};
+      var re = /\b([A-Za-z][A-Za-z0-9_]*(?:\s*(?:\.|\bdt\b)\s*[A-Za-z][A-Za-z0-9_]*)+)\s*(?:\(|\bq\b)/gi, m;
+      while ((m = re.exec(clean))) {
+        var parts = m[1].split(/\s*(?:\.|\bdt\b)\s*/i).filter(Boolean);
+        if (parts.length < 2) continue;
+        var first = parts[0].toLowerCase();
+        if (first === "ask" || first === "parm" || first === "in" || first === "prev") continue;
+        if (/\bnew\s+$/i.test(clean.slice(0, m.index))) continue; /* constructor — scanNewClassIds */
+        var id = parts.join(".");
+        if (seen[id]) continue;
+        seen[id] = true;
+        out.push({ parts: parts, id: id, index: m.index });
+      }
+      return out;
+    }
+    function scanNewClassIds(src) {
+      var clean = blankStringsAndComments(src), out = [], seen = {};
+      var re = /\bnew\s+([A-Za-z][A-Za-z0-9_]*(?:\s*(?:\.|\bdt\b)\s*[A-Za-z][A-Za-z0-9_]*)+)/gi, m;
+      while ((m = re.exec(clean))) {
+        var id = m[1].split(/\s*(?:\.|\bdt\b)\s*/i).filter(Boolean).join(".");
+        if (!seen[id]) { seen[id] = true; out.push(id); }
+      }
+      return out;
+    }
+    function depRegistry(useSession) {
+      var reg = {};
+      LIBRARY.forEach(function (x) {
+        if (x.kind === "parm") return;
+        try { var f = parseFile((useSession && sessionOverrides[x.id]) || x.source); reg[f.id] = f; } catch (err) { /* parse status reported separately */ }
+      });
+      return reg;
+    }
+    function dependencyIssues(e, src, useSession) {
+      var missing = [];
+      var srcOf = function (x) { return (useSession && sessionOverrides[x.id]) || x.source; };
+      var parseBad = function (x) { try { parseFile(srcOf(x)); return false; } catch (err) { return true; } };
       if (e.kind === "cls") {
         try {
-          parseFile(src).methods.forEach(function (m) {
-            var mid = e.id + "." + m;
+          parseFile(src).methods.forEach(function (mm) {
+            var mid = e.id + "." + mm;
             var dep = LIBRARY.filter(function (x) { return x.id === mid; })[0];
-            if (!dep) issues.push(mid + " (declared by 'use mapp " + m + "' in " + e.id + ", but not in the library)");
-            else if (entryStatus(dep)) issues.push(mid + " (doesn't parse)");
+            if (!dep) missing.push(mid + " (declared by 'use mapp " + mm + "' in " + e.id + ", but not in the library)");
+            else if (parseBad(dep)) missing.push(mid + " (doesn't parse)");
           });
         } catch (err) { /* the parse error itself is the status */ }
-        return issues;
+        return missing;
       }
-      var nre = /\bnew\s+([A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*)/gi, nm;
-      while ((nm = nre.exec(src))) {
-        if (!LIBRARY.some(function (x) { return x.id === nm[1]; })) issues.push(nm[1] + " (class not in the library)");
-      }
-      return issues;
+      scanNewClassIds(src).forEach(function (cid) {
+        if (!LIBRARY.some(function (x) { return x.id === cid; })) missing.push(cid + " (class not in the library)");
+      });
+      var declared = {};
+      LIBRARY.forEach(function (x) {
+        try {
+          var f = parseFile(srcOf(x));
+          if (x.kind === "cls") f.methods.forEach(function (mm) { declared[mm] = true; });
+          if (x.kind === "mapp" && f.className) declared[f.name] = true;
+        } catch (err) { /* reported on the file itself */ }
+      });
+      var reg = depRegistry(useSession);
+      var ownNs = null;
+      try { var pf = parseFile(src); ownNs = pf.kind === "parm" ? null : pf.ns; } catch (err2) { /* parse status already shown */ }
+      scanDottedCalls(src).forEach(function (call) {
+        var resolved = resolveCallParts(reg, call.parts, ownNs);
+        if (resolved.entry) {
+          if (resolved.id === e.id) return;
+          var dep = LIBRARY.filter(function (x) { return x.id === resolved.id; })[0];
+          if (dep && parseBad(dep)) missing.push(resolved.id + " (doesn't parse)");
+          return;
+        }
+        var last = call.parts[call.parts.length - 1];
+        if (call.parts.length === 2 && FORMER_HOST_METHODS[last.toLowerCase()]) {
+          missing.push("Warning: " + formerHostUseText(call.parts[0], last.toLowerCase()));
+          return;
+        }
+        if (call.parts.length === 2 && declared[last]) return; /* class shorthand — checked against the receiver's class when it runs */
+        if (call.id !== e.id) missing.push(call.id + " (not in the library)");
+      });
+      bareCallIssues(src, ownNs, reg).forEach(function (iss) { if (missing.indexOf(iss) < 0) missing.push(iss); });
+      return missing;
+    }
+    function classDepIssues(e, src) {
+      /* Kept name for the class/constructor half; dependencyIssues
+         is the full shared checker now. */
+      if (e.kind === "cls") return dependencyIssues(e, src, true);
+      return scanNewClassIds(src).filter(function (cid) {
+        return !LIBRARY.some(function (x) { return x.id === cid; });
+      }).map(function (cid) { return cid + " (class not in the library)"; });
     }
 
-    /* Decision 9: unqualified (bare-name) calls in a source,
-       checked with the one resolution rule (own namespace, then
-       the default "user"). A bare call is a word directly
-       followed by "(" and not preceded by "." — dotted calls are
-       the other checker's job, member calls are not calls to a
-       file, and syntax words can never be a file's name. Returns
-       issue strings in the same shape as the dotted checker:
-       an ambiguous call names its candidates, a call that only
-       exists elsewhere names the full name to write, and a call
-       that exists nowhere is reported missing. Shared by
-       depStatus (live drafts) and committedStatus (saved
-       content) so both checkers agree. */
-    function bareCallIssues(src, ownNs) {
+    /* Decision 9 + nested namespaces: unqualified (bare-name)
+       calls in a source, checked with the one resolution rule
+       (own namespace, then parents up the chain, then user
+       last). A bare call is a word directly followed by "(" and
+       not preceded by "." — dotted calls are the other checker's
+       job, member calls are not calls to a file, and syntax
+       words can never be a file's name. Returns issue strings in
+       the same shape as the dotted checker: an ambiguous call
+       names its candidates, a call that only exists elsewhere
+       names the full name to write, and a call that exists
+       nowhere is reported missing. */
+    function bareCallIssues(src, ownNs, regIn) {
       var issues = [], seenBare = {};
       var bareNames = [];
-      var reB = /\b([A-Za-z][A-Za-z0-9_]*)\s*\(/g, mb;
-      while ((mb = reB.exec(src))) {
+      var clean = blankStringsAndComments(src);
+      var reB = /\b([A-Za-z][A-Za-z0-9_]*)\s*(?:\(|\bq\b)/g, mb;
+      while ((mb = reB.exec(clean))) {
         var nm = mb[1];
-        if (src[mb.index - 1] === ".") continue; /* member / dotted tail */
+        if (clean[mb.index - 1] === ".") continue; /* member / dotted tail */
+        if (/\bdt\s+$/i.test(clean.slice(0, mb.index))) continue; /* alpha dotted tail */
+        if (/\bnew\s+$/i.test(clean.slice(0, mb.index))) continue; /* constructor */
         if (CS_SYNTAX_WORDS[nm.toLowerCase()]) continue; /* a syntax word (any case) is never a file name */
         if (seenBare[nm]) continue;
         seenBare[nm] = true;
         bareNames.push(nm);
       }
       if (!bareNames.length) return issues;
-      var reg = {};
-      LIBRARY.forEach(function (x) {
-        if (x.kind === "parm") return;
-        try { var f = parseFile((typeof sessionOverrides !== "undefined" && sessionOverrides[x.id]) || x.source); reg[f.id] = f; } catch (err) { /* parse status is reported separately */ }
-      });
+      var reg = regIn || depRegistry(true);
       bareNames.forEach(function (nm2) {
         var res = resolveUnqualified(reg, nm2, ownNs || null);
         if (res.id) {
@@ -812,38 +875,7 @@
 
     function depStatus(e) {
       /* Which library files does this source call, and are any missing/broken? */
-      var src = sessionOverrides[e.id] || e.source;
-      var missing = classDepIssues(e, src), seen = {};
-      var declared = declaredMethodNames();
-      var re = /\b([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\s*\(/g, m;
-      while ((m = re.exec(src))) {
-        var id = m[1] + "." + m[2];
-        if (id === e.id || seen[id]) continue;
-        seen[id] = true;
-        var dep = LIBRARY.filter(function (x) { return x.id === id; })[0];
-        if (!dep) {
-          if (FORMER_HOST_METHODS[m[2].toLowerCase()]) {
-            /* §5e checker warning: a former built-in call is a
-               warning naming its replacement — except the tail of
-               a sys.* plain-form call (sys.str.split(...) matches
-               this regex as "str.split("), which is the library
-               call itself. */
-            var preH = src.slice(0, m.index).match(/([A-Za-z][A-Za-z0-9_]*)\.$/);
-            if (preH && LIBRARY.some(function (x) { return x.id === preH[1] + "." + id; })) continue;
-            missing.push("Warning: " + formerHostUseText(m[1], m[2].toLowerCase()));
-            continue;
-          }
-          if (declared[m[2]]) continue; /* class shorthand — checked against the receiver's class when it runs */
-          missing.push(id + " (not in the library)");
-        }
-        else if (entryStatus(dep)) missing.push(id + " (doesn't parse)");
-      }
-      /* Decision 9: bare (unqualified) calls, resolved own
-         namespace first, then the default — see bareCallIssues. */
-      var ownNsB = null;
-      try { var pfB = parseFile(src); ownNsB = pfB.kind === "parm" ? null : pfB.ns; } catch (errB) { /* parse status already shown */ }
-      bareCallIssues(src, ownNsB).forEach(function (iss) { if (missing.indexOf(iss) < 0) missing.push(iss); });
-      return missing;
+      return dependencyIssues(e, sessionOverrides[e.id] || e.source, true);
     }
 
     /* Which Library subtab is in front: "mapp" | "cls" | "pipp" | "parm" |
@@ -913,19 +945,30 @@
              so the full name (user.<short>, the stored identity)
              is still visible at a glance. Other files keep their
              full ns.name, as before. */
-          var disp9 = (typeof displayNameFor === "function") ? displayNameFor(e.id) : { full: e.id, short: e.id, ns: null, isDefault: false };
+          var parsedDisp = null;
+          try { parsedDisp = parseFile(sessionOverrides[e.id] || e.source); } catch (dispErr) { /* status shown on the card */ }
+          var disp9 = (typeof displayNameFor === "function") ? displayNameFor(e.id, parsedDisp) : { full: e.id, short: e.id, ns: null, isDefault: false };
+          /* Nested namespace (a.b.foo, a.b.Card.label): the short
+             name plus an a.b badge, so the card stays one readable
+             line on a phone and the full name is in the tooltip
+             (search still matches the full name). Single-namespace
+             files keep showing their full ns.name, as before. */
+          var isNestedDisp = !!(parsedDisp && parsedDisp.ns && parsedDisp.ns.indexOf(".") >= 0 && e.kind !== "parm");
           if (disp9.isDefault && e.kind !== "parm") {
             nameSpan.textContent = disp9.short;
             nameSpan.title = "Full name: " + disp9.full + " — the '" + DEFAULT_NS + "' namespace is the default, so the short name is shown. The full name is what is stored.";
+          } else if (isNestedDisp) {
+            nameSpan.textContent = parsedDisp.className ? parsedDisp.className + "." + parsedDisp.name : parsedDisp.name;
+            nameSpan.title = "Full name: " + disp9.full + " — nested namespace " + disp9.ns + ". The full name is what is stored and searched.";
           } else {
             nameSpan.textContent = e.id;
           }
           nm.appendChild(dot); nm.appendChild(nameSpan);
-          if (disp9.isDefault && e.kind !== "parm") {
+          if ((disp9.isDefault || isNestedDisp) && e.kind !== "parm") {
             var nsBadge = document.createElement("span");
             nsBadge.className = "chip ns-user";
             nsBadge.textContent = disp9.ns;
-            nsBadge.title = "Namespace: " + disp9.ns + " (default namespace) — full name " + disp9.full;
+            nsBadge.title = "Namespace: " + disp9.ns + (disp9.isDefault ? " (default namespace)" : " (nested namespace)") + " — full name " + disp9.full;
             nm.appendChild(nsBadge);
           }
           nm.appendChild(chip);
@@ -1077,7 +1120,7 @@
            default-namespace file (full name in the tooltip), and
            the foot says plainly when the file has no ns line and
            is therefore in the default 'user' namespace. */
-        var dispF = (typeof displayNameFor === "function" && currentFile.kind !== "parm") ? displayNameFor(currentFile.id) : null;
+        var dispF = (typeof displayNameFor === "function" && currentFile.kind !== "parm") ? displayNameFor(currentFile.id, currentFile) : null;
         var fnEl = $("fileName");
         fnEl.textContent = currentFile.kind === "parm" ? currentFile.name : (dispF && dispF.isDefault ? dispF.short : currentFile.id);
         fnEl.title = currentFile.kind === "parm" ? "" : ("Full name: " + currentFile.id + (currentFile.nsImplicit ? " — no ns line, so this file is in the default '" + DEFAULT_NS + "' namespace" : ""));
@@ -1093,7 +1136,8 @@
             : "A mapp: ports in the header, CShort statements in the body.");
         $("editorFoot").textContent = footBase + (currentFile.nsImplicit
           ? " No ns line — this file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + ". Changing the name or adding an ns line renames it to match."
-          : (dispF && dispF.isDefault ? " This file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + "." : ""));
+          : (dispF && dispF.isDefault ? " This file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + "."
+            : (currentFile.ns && currentFile.ns.indexOf(".") >= 0 ? " Nested namespace " + currentFile.ns + "; its full name is " + currentFile.id + "." : "")));
         $("runTargetName").textContent = currentFile.kind === "parm" ? currentFile.name : currentFile.id;
       } catch (err) {
         currentFile = null;
