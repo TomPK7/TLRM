@@ -486,4 +486,11 @@
       .iteration-list { margin-top: 4px; }
       .iteration-failed { background: var(--err-bg); border: 1px solid var(--err-line); border-radius: 6px; padding: 2px 6px; }
       .loop-pause .lib-actions { margin-top: 8px; display: flex; gap: 8px; }
+      /* Decisions 18a/18b pause cards: connector choices / typed
+         answer, exception dialog, artifacts so far. */
+      .pause-card .pause-actions, .pause-card .pause-choices { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+      .pause-card .pause-field { margin-top: 8px; }
+      .pause-card .choice-btn[aria-pressed="true"] { font-weight: 700; }
+      .pause-card .pause-valid:empty { display: none; }
+      .pause-artifacts .eline { white-space: pre-wrap; word-break: break-word; }
       .clear-history-confirm { margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

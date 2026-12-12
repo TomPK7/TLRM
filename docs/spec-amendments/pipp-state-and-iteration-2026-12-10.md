@@ -61,6 +61,33 @@ ask host class remain later pieces. A class method's single out
 still reads through its bundle (`s.add(step: m).next`), as
 everywhere else in the language.
 
+Built: 2026-12-12, final build-round piece (Tom approved Dec 12,
+2026). Decisions 18a, 18b, and the `ask.` half of Decision 23 are
+built, completing the build round (Decisions 12-23): the ask
+connector as a deliberate pipp step (`decision = auto.decision ??
+ask.review`, prompted only when the left side is `nul`), indented
+choice lines attaching only to a connector step (choice-in-call
+is a check error naming the pull-out fix; in-call `ask.` is a
+port-typed free prompt), the prompt type from the type-first
+declaration with the answer checked against it, the Workbench
+paused-step card (choices or typed input with keyboard toggle,
+artifacts so far, Resume gated on a valid answer, Stop run,
+answer in the run record; a reload restarts the run - no
+persisted paused state), pause-on-exception as runner policy
+(retry / skip-and-continue with `nul` artifacts / stop, dialog
+answer in the run record; check/parse errors never pause), the
+native ask host helper in all four targets (only when a file
+reads `ask.`; validation loop accepting only a valid choice or a
+value parsing as the declared type), and the shipped
+`cards.auto_review` + `cards.check_deck_review` example below.
+As built, three notes: resuming re-runs with the recorded
+answers/skips (pure steps + frozen `prev.` reach the same point
+deterministically - the loop-threshold Continue mechanism);
+an `opt` primitive port is boxed/nullable in generated Java/C#
+so `count ?? ask.iterationCount` can actually prompt there; and
+a missing `ask.` inside a mapp is now a run error naming the
+up-front collection, since no mapp prompts mid-run.
+
 Refinement: 2026-12-11. Tom refined Decision 18 later the same day:
 pause-on-exception and the ask connector were conflated and are now
 split into Decision 18a (pause-on-exception: runner error handling)
@@ -490,7 +517,7 @@ per-turn input in a loop is a list or a generated value.
   the base system, as with `prev.`.
 - **Example — the ask connector (spec example, added Dec 11, 2026;
   refined the same day; choice-line spelling settled Dec 12, 2026;
-  not built, not a runnable library file yet).** This is the first real pipp that needs a
+  built Dec 12, 2026 - shipped as `cards.check_deck_review` with `cards.auto_review`).** This is the first real pipp that needs a
   mid-run decision, so it is the example the connector is built
   against:
   ```
@@ -535,9 +562,9 @@ per-turn input in a loop is a list or a generated value.
     (Decision 14) doing real work: this run's bad list next to
     the previous run's, so the reviewer can see whether the deck
     got better or worse.
-  - The example goes into the specs first and becomes a shipped
-    example in the next build round, rather than a library pipp
-    that cannot run yet.
+  - The example went into the specs first and became a shipped
+    example in the build round (Dec 12, 2026), rather than a
+    library pipp that could not run yet.
 
 - **Paused connector across reload (settled Dec 12, 2026):**
   reopening restarts the run from the beginning; there is no
@@ -579,7 +606,12 @@ per-turn input in a loop is a list or a generated value.
     mechanisms they exercise exist. This includes writing
     `cards.auto_review` and the Counter class/method/pipp files
     as shipped library entries when their mechanisms land
-    (confirmed Dec 12, 2026).
+    (confirmed Dec 12, 2026). **Done Dec 12, 2026:**
+    `demo.Counter` / `demo.Counter.add` / `demo.play` /
+    `demo.play_game` shipped with `prev.` + loops, and
+    `cards.auto_review` / `cards.check_deck_review` with the ask
+    connector; the shipped-seed auto-merge delivers both to
+    existing saved libraries.
   - Autostyle conversion between indentation and bracket blocks
     under Syntax form is mapping work in the existing mechanism
     (confirmed Dec 12, 2026), and Fresh run sits next to Run
@@ -960,6 +992,19 @@ not an option.
 - **One helper class per target**, with a target-native name.
   The emitter non-leak rule (Decision 2) applies: never a
   `sys` identifier in generated code.
+
+**Built Dec 12, 2026** (both halves). As built: the `prev.` host
+(`prevHost*` / `prev_host_*` / `PrevHost`) and the `ask.` host
+(`askHost` / `ask_host` / `AskHost`) are each emitted only into a
+file that uses them; plain files are unchanged. The ask host
+prompts with the native option per target (C#
+`Console.WriteLine`/`Console.ReadLine`, Java
+`System.out.println` + `Scanner`, Python `print` + `input`,
+JavaScript `prompt` in the browser / stdin lines under Node,
+picked at runtime) and validates in a loop - a choice by number
+or name, or a value parsing as the declared type - re-prompting
+otherwise, and throwing on end of input. Typed entry points
+(`AskInt` / `askInt`, ...) keep generated Java/C# typed.
 
 
 ## As-built note — shipped-seed auto-merge (Dec 12, 2026)

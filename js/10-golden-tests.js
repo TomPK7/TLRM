@@ -46,7 +46,7 @@ function seedFilledRegistry(reg) {
     return s ? s.source : "";
   }
 
-  var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick", "demo.Counter.add", "demo.play", "demo.play_game"];
+  var STARTERS = ["demo.count_words", "demo.greet", "cards.parse_cards", "cards.validate_cards", "cards.deck_report", "cards.check_deck", "demo.batch_counts", "text.clean_text", "cards.names_only", "demo.celsius_to_fahrenheit", "cards.deck_names", "demo.pick", "demo.Counter.add", "demo.play", "demo.play_game", "cards.auto_review", "cards.check_deck_review"];
 
   /* Step 12 (§5e): the alpha fixture's appends are written with
      the alpha append statement (valid app r) — the alpha spelling
@@ -255,7 +255,7 @@ function seedFilledRegistry(reg) {
     },
     {
       name: "transpiler: every starter mapp/pipp transpiles to C#, Python, Java, and JavaScript",
-      expected: "60 transpilations, each with non-empty code and a non-empty line map",
+      expected: "68 transpilations, each with non-empty code and a non-empty line map",
       run: function (reg) {
         var langs = ["cs", "py", "java", "js"];
         var okCount = 0, total = 0, failures = [];
@@ -1910,15 +1910,31 @@ function seedFilledRegistry(reg) {
       expected: "each card shows only its name row and Open while collapsed; its description, version, Status line, and Run now / Share / Rename / Delete / Insert sit in a hidden details block; tapping the name row expands it (aria-expanded true) and tapping again collapses it",
       run: function (reg) {
         var fails = [];
+        /* Establish the precondition instead of depending on the
+           UI state the user left behind (Dec 12, 2026: expanding
+           Library cards / switching subtab / searching, then
+           running the tests without a reload, failed this at
+           90/91): the mapp subtab, no search filter, freshly
+           rendered — cards start collapsed. Restored after. */
+        var savedSubtab = (typeof librarySubtab !== "undefined") ? librarySubtab : "mapp";
+        var searchEl = document.getElementById("libSearch");
+        var savedSearch = searchEl ? searchEl.value : "";
+        function restoreLibState() {
+          if (typeof librarySubtab !== "undefined") librarySubtab = savedSubtab;
+          if (searchEl) searchEl.value = savedSearch;
+          renderLibrary();
+        }
+        if (typeof librarySubtab !== "undefined") librarySubtab = "mapp";
+        if (searchEl) searchEl.value = "";
         renderLibrary();
         var items = document.querySelectorAll(".lib-item");
-        if (!items.length) return { pass: false, actual: "no library cards rendered" };
+        if (!items.length) { restoreLibState(); return { pass: false, actual: "no library cards rendered" }; }
         var target = null;
         items.forEach(function (it) { if (!target && (it.textContent || "").indexOf("count_words") >= 0) target = it; });
-        if (!target) return { pass: false, actual: "demo.count_words card not found" };
+        if (!target) { restoreLibState(); return { pass: false, actual: "demo.count_words card not found" }; }
         var head = target.querySelector(".lib-head");
         var det = target.querySelector(".lib-details");
-        if (!head || !det) return { pass: false, actual: "card has no .lib-head / .lib-details" };
+        if (!head || !det) { restoreLibState(); return { pass: false, actual: "card has no .lib-head / .lib-details" }; }
         if (head.tagName !== "BUTTON") fails.push("card header is a " + head.tagName + ", not a button");
         var openBtn = target.querySelector(".lib-actions-open button");
         if (!openBtn || openBtn.textContent !== "Open") fails.push("Open button is not beside the collapsed header");
@@ -1931,7 +1947,7 @@ function seedFilledRegistry(reg) {
         if (det.hidden || head.getAttribute("aria-expanded") !== "true") fails.push("tap did not expand the card");
         head.click();
         if (!det.hidden || head.getAttribute("aria-expanded") !== "false") fails.push("second tap did not collapse the card");
-        renderLibrary();
+        restoreLibState();
         return { pass: fails.length === 0, actual: fails.length ? fails.join(" · ") : "demo.count_words starts collapsed (Open only); tap expands (Run now, Status visible); tap collapses" };
       }
     },
@@ -2779,12 +2795,12 @@ function seedFilledRegistry(reg) {
     },
     {
       name: "shipped-seed auto-merge: older saved library gains new seeds; modified/trashed/user files untouched",
-      expected: "mergeNewShippedSeeds adds never-had demo.Counter/add/play/play_game, does not overwrite a user-modified shipped file, does not resurrect a trashed or previously-seen (deleted) shipped file, leaves user-only files alone; second merge adds nothing",
+      expected: "mergeNewShippedSeeds adds never-had demo.Counter/add/play/play_game and cards.auto_review/check_deck_review, does not overwrite a user-modified shipped file, does not resurrect a trashed or previously-seen (deleted) shipped file, leaves user-only files alone; second merge adds nothing",
       run: function (reg) {
         var fails = [];
         var savedLib = LIBRARY, savedTrash = LIBRARY_TRASH, savedSeen = shippedSeenIds, savedAuto = shippedAutoAdded;
         try {
-          var newIds = ["demo.Counter", "demo.Counter.add", "demo.play", "demo.play_game"];
+          var newIds = ["demo.Counter", "demo.Counter.add", "demo.play", "demo.play_game", "cards.auto_review", "cards.check_deck_review"];
           LIBRARY = shippedLibrarySeed.filter(function (s) { return newIds.indexOf(s.id) < 0 && s.id !== "demo.pick"; })
             .map(function (s) { return { id: s.id, kind: s.kind, group: s.group, desc: s.desc,
               source: s.id === "demo.greet" ? s.source + "\n// user edit\n" : s.source,
@@ -2809,7 +2825,235 @@ function seedFilledRegistry(reg) {
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "new seeds auto-added · modified kept v3 · trashed/seen-deleted stay deleted · user file untouched · idempotent" };
       }
     }
-
+,
+    {
+      name: "ask connector (18b): check_deck_review auto-decides a clean deck, pauses with choices on a bad deck, resumes with the answer recorded",
+      expected: "clean deck: decision keep, no pause, no ask logged; sample deck: isAskPause at step decision, str prompt, choices keep/fix/stop with labels; resuming with fix returns decision fix, valid 3 / bad 2 / total 5, askLog records the connector answer; a bogus choice answer is refused",
+      run: function (reg) {
+        var fails = [];
+        var clean = "name,cost,text,art\nEmber Drake,3,Deal 2 damage.,ember.png\nGlass Knight,4,Shimmers.,glass.png";
+        function parmFor(deck) { return "parm review_run\n  deck = " + JSON.stringify(deck) + "\n  run cards.check_deck_review(deck: deck)\n"; }
+        var auto = gtInvoke(reg, "cards.auto_review", named({ bad: [] }));
+        if (auto.decision !== "keep") fails.push("auto_review([]) = " + JSON.stringify(auto.decision));
+        var autoBad = gtInvoke(reg, "cards.auto_review", named({ bad: [{ name: "x" }] }));
+        if (autoBad.decision !== null) fails.push("auto_review([bad]) = " + JSON.stringify(autoBad.decision) + ", want nul");
+        var cleanOut = runParmSource(parmFor(clean), {}, reg);
+        var cb = cleanOut.results[0].bundle;
+        if (cb.decision !== "keep" || cb.total !== 2) fails.push("clean deck decision " + cb.decision + " total " + cb.total);
+        if ((cleanOut.askLog || []).length) fails.push("clean deck logged an ask: " + JSON.stringify(cleanOut.askLog));
+        var pause = null;
+        try { runParmSource(parmFor(SAMPLE_CSV), {}, reg); } catch (e) { pause = e; }
+        if (!pause || !pause.isAskPause) fails.push("bad deck did not pause: " + (pause && pause.message));
+        else {
+          if (pause.ask.name !== "review" || pause.ask.type !== "str" || pause.ask.step !== "decision")
+            fails.push("pause ask " + JSON.stringify(pause.ask));
+          var names = (pause.ask.choices || []).map(function (c) { return c.name; }).join(",");
+          if (names !== "keep,fix,stop") fails.push("choices " + names);
+          if (!pause.ask.choices[0] || pause.ask.choices[0].label !== "Keep valid only") fails.push("choice label missing");
+          var answers = {}; answers[pause.ask.key] = "fix";
+          var out = runParmSource(parmFor(SAMPLE_CSV), { askAnswers: answers }, reg);
+          var b = out.results[0].bundle;
+          if (b.decision !== "fix" || b.valid.length !== 3 || b.bad.length !== 2 || b.total !== 5)
+            fails.push("resumed bundle decision " + b.decision + " valid " + (b.valid || []).length + " bad " + (b.bad || []).length + " total " + b.total);
+          var log = (out.askLog || [])[0];
+          if (!log || log.name !== "review" || log.answer !== "fix" || log.source !== "connector")
+            fails.push("askLog " + JSON.stringify(out.askLog));
+          var bogus = {}; bogus[pause.ask.key] = "maybe";
+          var bogusErr = null;
+          try { runParmSource(parmFor(SAMPLE_CSV), { askAnswers: bogus }, reg); } catch (e) { bogusErr = e; }
+          if (!bogusErr || bogusErr.message.indexOf("does not fit") < 0) fails.push("bogus choice not refused: " + (bogusErr && bogusErr.message));
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "auto keep / nul · clean deck unattended · bad deck pauses keep/fix/stop · resume fix recorded · bogus refused" };
+      }
+    },
+    {
+      name: "ask connector (18b): free typed prompt takes its type from the declaration; in-call ask is port-typed; choice-in-call and choices on an int are check errors",
+      expected: "int iterationCount = count ?? ask.iterationCount: count 5 runs unattended, count absent pauses for an int, answer \"7\" resumes as 7, \"abc\" does not fit; step = demo.greet(name: ask.who) pauses str-typed by the port; choice lines under an in-call ask error naming the pull-out fix; choices under an int declaration error",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.ask_count"] = parseFile("ns demo\npipp ask_count\n  in int count opt\n  out int iterationCount\n  int iterationCount = count ?? ask.iterationCount\n  ret\n");
+        reg2["demo.ask_greet"] = parseFile("ns demo\npipp ask_greet\n  in str dummy\n  out str greeting\n  greeted = demo.greet(name: ask.who)\n  greeting = greeted.greeting\n  ret\n");
+        function run(id, args, overrides) {
+          var parm = "parm t\n  run " + id + "(" + args + ")\n";
+          return runParmSource(parm, overrides || {}, reg2);
+        }
+        var supplied = run("demo.ask_count", "count: 5");
+        if (supplied.results[0].bundle.iterationCount !== 5 || (supplied.askLog || []).length)
+          fails.push("supplied count prompted or wrong: " + JSON.stringify(supplied.results[0].bundle));
+        var pause = null;
+        try { run("demo.ask_count", ""); } catch (e) { pause = e; }
+        if (!pause || !pause.isAskPause || pause.ask.type !== "int" || pause.ask.choices)
+          fails.push("free prompt pause " + JSON.stringify(pause && pause.ask));
+        else {
+          var ans = {}; ans[pause.ask.key] = "7";
+          var out = run("demo.ask_count", "", { askAnswers: ans });
+          if (out.results[0].bundle.iterationCount !== 7) fails.push("int answer " + JSON.stringify(out.results[0].bundle));
+          var badAns = {}; badAns[pause.ask.key] = "abc";
+          var badErr = null;
+          try { run("demo.ask_count", "", { askAnswers: badAns }); } catch (e) { badErr = e; }
+          if (!badErr || badErr.message.indexOf("does not fit int") < 0) fails.push("abc for int not refused: " + (badErr && badErr.message));
+        }
+        var callPause = null;
+        try { run("demo.ask_greet", "dummy: \"x\""); } catch (e) { callPause = e; }
+        if (!callPause || !callPause.isAskPause || callPause.ask.name !== "who" || callPause.ask.type !== "str")
+          fails.push("in-call ask pause " + JSON.stringify(callPause && callPause.ask));
+        else {
+          var ans2 = {}; ans2[callPause.ask.key] = "Ada";
+          var out2 = run("demo.ask_greet", "dummy: \"x\"", { askAnswers: ans2 });
+          if (out2.results[0].bundle.greeting !== "Hello, Ada") fails.push("in-call greeting " + out2.results[0].bundle.greeting);
+        }
+        var cicErr = null;
+        try {
+          parseFile("ns demo\npipp bad_choices\n  in str dummy\n  out str greeting\n  greeted = demo.greet(name: ask.who)\n    choice ada \"Ada\"\n  greeting = greeted.greeting\n  ret\n");
+        } catch (e) { cicErr = e; }
+        if (!cicErr || cicErr.message.indexOf("Pull the ask out") < 0) fails.push("choice-in-call not refused: " + (cicErr && cicErr.message));
+        var intChoiceErr = null;
+        try {
+          var e2 = parseFile("ns demo\npipp int_choices\n  in int count opt\n  out int n\n  int n = count ?? ask.n\n    choice one \"One\"\n  ret\n");
+          checkDeclaredTypes(e2, reg2);
+        } catch (e) { intChoiceErr = e; }
+        if (!intChoiceErr || intChoiceErr.message.indexOf("declared int") < 0) fails.push("choices on int not refused: " + (intChoiceErr && intChoiceErr.message));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "typed int prompt · in-call str prompt · choice-in-call and int-choices check errors" };
+      }
+    },
+    {
+      name: "pause-on-exception (18a): a throwing step pauses; skip gives nul artifacts downstream ?? handles; retry after a fix completes",
+      expected: "step auto throws -> isStepPause naming the step; skipping it makes auto.decision nul so the connector asks, and answering keep finishes with the skip in exceptionLog; re-running without the skip pauses again (retry of a deterministic failure); fixing the mapp and retrying completes unattended",
+      run: function (reg) {
+        var fails = [];
+        var reg2 = {}; Object.keys(reg).forEach(function (k) { reg2[k] = reg[k]; });
+        reg2["demo.boom"] = parseFile("ns demo\nmapp boom\n  in str dummy\n  out str decision\n  thr \"boom went off\"\n  ret\n");
+        reg2["demo.ask_skip"] = parseFile("ns demo\npipp ask_skip\n  in str dummy\n  out str decision\n  auto = demo.boom(dummy: dummy)\n  decision = auto.decision ?? ask.review\n    choice keep \"Keep\"\n    choice stop \"Stop\"\n  ret\n");
+        var parm = "parm t\n  run demo.ask_skip(dummy: \"x\")\n";
+        var pause = null;
+        try { runParmSource(parm, {}, reg2); } catch (e) { pause = e; }
+        if (!pause || !pause.isStepPause || pause.stepName !== "auto") fails.push("no step pause: " + (pause && pause.message));
+        else {
+          var retryPause = null;
+          try { runParmSource(parm, {}, reg2); } catch (e) { retryPause = e; }
+          if (!retryPause || !retryPause.isStepPause) fails.push("retry of deterministic failure did not pause again");
+          var skips = {}; skips[pause.stepKey] = { error: pause.message };
+          var askPause = null;
+          try { runParmSource(parm, { stepSkips: skips }, reg2); } catch (e) { askPause = e; }
+          if (!askPause || !askPause.isAskPause) fails.push("skip did not reach the connector ask: " + (askPause && askPause.message));
+          else {
+            var ans = {}; ans[askPause.ask.key] = "keep";
+            var out = runParmSource(parm, { stepSkips: skips, askAnswers: ans }, reg2);
+            if (out.results[0].bundle.decision !== "keep") fails.push("skip+answer decision " + out.results[0].bundle.decision);
+            var xl = (out.exceptionLog || [])[0];
+            if (!xl || xl.step !== "auto" || xl.action !== "skip" || xl.error.indexOf("boom") < 0)
+              fails.push("exceptionLog " + JSON.stringify(out.exceptionLog));
+            var skippedRec = (out.trace || []).filter(function (r) { return r.step === "auto"; })[0];
+            if (!skippedRec || skippedRec.status !== "skipped" || !skippedRec.outputs || skippedRec.outputs.decision !== null)
+              fails.push("skipped trace record " + JSON.stringify(skippedRec && { status: skippedRec.status, outputs: skippedRec.outputs }));
+          }
+          reg2["demo.boom"] = parseFile("ns demo\nmapp boom\n  in str dummy\n  out str decision\n  decision = \"keep\"\n  ret\n");
+          var fixed = runParmSource(parm, {}, reg2);
+          if (fixed.results[0].bundle.decision !== "keep" || (fixed.askLog || []).length)
+            fails.push("retry after fix: " + JSON.stringify(fixed.results[0].bundle));
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "step pause · retry re-pauses · skip nul -> ask -> keep, logged · fix + retry unattended" };
+      }
+    },
+    {
+      name: "ask host (Decision 23): transpiled connector emits the native prompt per target, plain files unchanged, no standalone sys",
+      expected: "check_deck_review: C# AskHost.AskStr + Console.WriteLine/ReadLine, Java AskHost.askStr + System.out.println/Scanner, Python ask_host + print/input, JS askHost + prompt/readline-fs; int ask emits AskInt/askInt; cards.check_deck has no ask host; Decision 2 scan clean for check_deck_review and auto_review",
+      run: function (reg) {
+        var fails = [];
+        var entry = reg["cards.check_deck_review"];
+        var want = {
+          cs: ["AskHost.AskStr", "Console.WriteLine", "Console.ReadLine", "Keep valid only"],
+          java: ["AskHost.askStr", "System.out.println", "java.util.Scanner", "Keep valid only"],
+          py: ["ask_host(", "def ask_host", "print(", "input()"],
+          js: ["askHost(", "function askHost", "prompt(", "readFileSync(0"]
+        };
+        Object.keys(want).forEach(function (lang) {
+          var code = transpileFile(entry, lang, reg).code;
+          want[lang].forEach(function (frag) {
+            if (code.indexOf(frag) < 0) fails.push(lang + " missing " + frag);
+          });
+        });
+        var plain = reg["cards.check_deck"];
+        ["cs", "py", "java", "js"].forEach(function (lang) {
+          var code = transpileFile(plain, lang, reg).code;
+          if (/AskHost|askHost|ask_host/.test(code)) fails.push("plain check_deck to " + lang + " gained an ask host");
+        });
+        var intAsk = parseFile("ns demo\npipp ask_count\n  in int count opt\n  out int iterationCount\n  int iterationCount = count ?? ask.iterationCount\n  ret\n");
+        if (transpileFile(intAsk, "cs", reg).code.indexOf("AskHost.AskInt") < 0) fails.push("cs int ask not AskInt");
+        if (transpileFile(intAsk, "java", reg).code.indexOf("AskHost.askInt") < 0) fails.push("java int ask not askInt");
+        ["cards.check_deck_review", "cards.auto_review"].forEach(function (id) {
+          var scan = sysScan(reg, id);
+          if (scan) fails.push("Decision 2 scan: " + scan);
+          if (typeof shippedLibrarySeed !== "undefined" && !shippedLibrarySeed.some(function (x) { return x.id === id; }))
+            fails.push(id + " not in shipped seed (auto-merge would miss it)");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "native ask host in C#/Java/Python/JS · plain file unchanged · int ask typed · scan clean · seeds shipped" };
+      }
+    },
+    {
+      name: "ask up front (18b): parm choice lines parse, the supplied answer is validated, and the same ask. reads it without pausing",
+      expected: "parm review = ask \"Review?\" with keep/fix choices: supplied fix runs the pipp unattended with decision fix; supplied maybe is refused naming the choices; the run form renders choice buttons for the parm",
+      run: function (reg) {
+        var fails = [];
+        var parmSrc = "parm review_upfront\n  deck = " + JSON.stringify(SAMPLE_CSV) + "\n  review = ask \"Review?\"\n    choice keep \"Keep valid only\"\n    choice fix \"Fix bad cards first\"\n  run cards.check_deck_review(deck: deck)\n";
+        var parsed = parseFile(parmSrc);
+        if (!parsed.asks[0] || !parsed.asks[0].choices || parsed.asks[0].choices.length !== 2)
+          fails.push("parm choices not parsed: " + JSON.stringify(parsed.asks));
+        var out = runParmSource(parmSrc, { asks: { review: "fix" } }, reg);
+        if (out.results[0].bundle.decision !== "fix") fails.push("up-front decision " + out.results[0].bundle.decision);
+        var log = (out.askLog || [])[0];
+        if (!log || log.source !== "up-front" || log.answer !== "fix") fails.push("up-front askLog " + JSON.stringify(out.askLog));
+        var badErr = null;
+        try { runParmSource(parmSrc, { asks: { review: "maybe" } }, reg); } catch (e) { badErr = e; }
+        if (!badErr || badErr.message.indexOf("does not fit") < 0) fails.push("bogus up-front choice not refused: " + (badErr && badErr.message));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "parm choices parse · up-front fix, no pause · bogus refused" };
+      }
+    },
+    {
+      name: "paused-step card (18b UI): check_deck_review pauses in the Workbench, choice + Resume finishes, answer lands in the run record; a fresh run pauses again (reload restarts)",
+      expected: "Run shows .ask-pause card with keep/fix/stop buttons and artifacts so far, Resume disabled until a choice is picked; picking fix enables Resume; resuming shows decision fix and runRecords[0].pauses.asks holds review=fix; running again from scratch pauses again — no persisted paused state resumes it",
+      run: function (reg) {
+        var fails = [];
+        var savedId = currentId;
+        try {
+          openEntry("cards.check_deck_review", "run");
+          doRun(false);
+          var card = document.querySelector(".ask-pause");
+          if (!card) fails.push("no paused-step card after Run");
+          else {
+            var btns = card.querySelectorAll(".choice-btn");
+            if (btns.length !== 3) fails.push("choice buttons " + btns.length);
+            if (!card.querySelector(".pause-artifacts")) fails.push("artifacts-so-far missing");
+            var resume = null;
+            card.querySelectorAll("button").forEach(function (b) { if (b.textContent === "Resume") resume = b; });
+            if (!resume || !resume.disabled) fails.push("Resume not gated before a choice");
+            btns.forEach(function (b) { if (b.dataset.choiceName === "fix") b.click(); });
+            if (resume && resume.disabled) fails.push("Resume still disabled after picking fix");
+            if (resume) resume.click();
+            var outText = document.getElementById("runOutput").textContent || "";
+            if (outText.indexOf("Run finished") < 0) fails.push("run did not finish after Resume");
+            if (outText.indexOf("ask.review = fix") < 0) fails.push("answer line missing from output");
+            var rec = runRecords[0];
+            var asks = rec && rec.pauses && rec.pauses.asks;
+            if (!asks || !asks.length || asks[0].name !== "review" || asks[0].answer !== "fix")
+              fails.push("run record pauses " + JSON.stringify(rec && rec.pauses));
+            /* Reload restarts: nothing persisted can resume the
+               pause — a fresh Run pauses at the same ask again. */
+            doRun(false);
+            if (!document.querySelector(".ask-pause")) fails.push("fresh run did not pause again (paused state leaked)");
+            var stopBtn = null;
+            document.querySelectorAll(".ask-pause button").forEach(function (b) { if (b.textContent === "Stop run") stopBtn = b; });
+            if (stopBtn) stopBtn.click();
+            var stopRec = runRecords[0];
+            if (!stopRec || stopRec.status !== "stopped" || !stopRec.pauses.dialog.length || stopRec.pauses.dialog[0].action !== "stop")
+              fails.push("stop not recorded: " + JSON.stringify(stopRec && { status: stopRec.status, pauses: stopRec.pauses }));
+          }
+        } catch (e) { fails.push("threw: " + e.message); }
+        if (savedId) openEntry(savedId);
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "pause card + gated Resume · fix recorded · fresh run re-pauses · stop recorded" };
+      }
+    }
   ];
 
   function runGoldenTests() {

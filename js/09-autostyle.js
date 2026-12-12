@@ -166,6 +166,11 @@ function applyAutostyleToSource(src, settings) {
      syntax word. Anything else is left exactly as typed. */
   function bodyStyleFor(T, i) {
     var t = T[i];
+    /* Decision 18b: a choice name is a value (the picker returns
+       it), not a variable — never restyle it, even when a
+       variable shares the name. The choice keyword itself is
+       syntax (CS_SYNTAX_WORDS). */
+    if (i === 1 && T[0] && T[0].type === "word" && T[0].value === "choice") return null;
     function isDot(x) { return !!x && ((x.type === "sym" && x.value === ".") || (x.type === "word" && x.value === "dt")); }
     var s = i, e = i;
     while (s >= 2 && isDot(T[s - 1]) && T[s - 2].type === "word") s -= 2;

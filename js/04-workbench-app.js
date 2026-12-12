@@ -602,6 +602,37 @@
 "  final = s\n" +
 "  turns_played = turns.len\n" +
 "  ret\n" },
+      { id: "cards.auto_review", kind: "mapp", group: "Mapp files",
+        desc: "The automatic half of the deck review: returns \"keep\" when there are no bad cards, and nul when a human must decide — so cards.check_deck_review only asks when it has to (decision = auto.decision ?? ask.review).",
+        source:
+"ns cards\n" +
+"mapp auto_review\n" +
+"  in lst row bad\n" +
+"  out str decision\n" +
+"  if bad.len eq 0\n" +
+"    decision = \"keep\"\n" +
+"  els\n" +
+"    decision = nul\n" +
+"  ret\n" },
+      { id: "cards.check_deck_review", kind: "pipp", group: "Pipp files",
+        desc: "The ask connector at work: parse and validate, let cards.auto_review decide when it can, and pause for a human choice (keep / fix / stop) only when there are bad cards. bad_before is last run's bad list (prev.checked.bad). Sample deck has bad cards, so it pauses; a clean deck runs unattended.",
+        source:
+"ns cards\n" +
+"pipp check_deck_review\n" +
+"  in str deck\n" +
+"  out lst row valid, lst row bad, int total, str decision\n" +
+"  parsed = cards.parse_cards(csv: deck)\n" +
+"  checked = cards.validate_cards(csv: deck)\n" +
+"  valid = checked.valid\n" +
+"  bad = checked.bad\n" +
+"  total = parsed.count\n" +
+"  bad_before = prev.checked.bad ?? []\n" +
+"  auto = cards.auto_review(bad: bad)\n" +
+"  decision = auto.decision ?? ask.review\n" +
+"    choice keep \"Keep valid only\"\n" +
+"    choice fix \"Fix bad cards first, then rerun\"\n" +
+"    choice stop \"Stop here\"\n" +
+"  ret\n" },
       { id: "deck_check", kind: "parm", group: "Parm files",
         desc: "A saved run: imports cards.csv, pins the mode, and runs validate_cards by name.",
         source:
@@ -637,7 +668,9 @@
       "cards.deck_names": { csv: SAMPLE_CSV },
       "demo.Counter.add": { ths: { total: 4, turns: 2 }, step: 3 },
       "demo.play": { step: 3 },
-      "demo.play_game": { moves: "3\n4\n5" }
+      "demo.play_game": { moves: "3\n4\n5" },
+      "cards.auto_review": { bad: "" },
+      "cards.check_deck_review": { deck: SAMPLE_CSV }
     };
 
     /* ---------------- UI ---------------- */
@@ -1352,7 +1385,11 @@
         });
         currentFile.asks.forEach(function (ak) {
           any = true;
-          addField(ak.name, "ask · " + ak.prompt, "text", prev[ak.name] !== undefined ? prev[ak.name] : "", "Collected once, at the start of the run");
+          /* Decision 18b: choice lines under an up-front parm ask
+             render as the same picker the connector pause shows;
+             no choices is the free prompt it always was. */
+          if (ak.choices && ak.choices.length) addChoiceField(ak.name, "ask · " + ak.prompt, ak.choices, prev[ak.name], "Collected once, at the start of the run");
+          else addField(ak.name, "ask · " + ak.prompt, "text", prev[ak.name] !== undefined ? prev[ak.name] : "", "Collected once, at the start of the run");
         });
         if (!any) {
           var p = document.createElement("p");
@@ -1501,6 +1538,45 @@
       formEl.appendChild(wrap);
     }
 
+    function addChoiceField(name, label, choices, prevVal, hint) {
+      var wrap = document.createElement("div");
+      wrap.className = "field";
+      var lab = document.createElement("label");
+      lab.textContent = label;
+      wrap.appendChild(lab);
+      var hidden = document.createElement("input");
+      hidden.type = "hidden";
+      hidden.id = fieldId(name);
+      hidden.dataset.portName = name;
+      var initial = choices.some(function (c) { return c.name === prevVal; }) ? prevVal : choices[0].name;
+      hidden.value = initial;
+      var row = document.createElement("div");
+      row.className = "lib-actions pause-choices";
+      choices.forEach(function (c) {
+        var b = document.createElement("button");
+        b.type = "button"; b.className = "btn small choice-btn"; b.textContent = c.label;
+        b.title = "Answer: " + c.name;
+        b.dataset.choiceName = c.name;
+        var on = c.name === initial;
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+        b.classList.toggle("primary", on);
+        b.addEventListener("click", function () {
+          hidden.value = c.name;
+          row.querySelectorAll(".choice-btn").forEach(function (x) {
+            var sel = x.dataset.choiceName === c.name;
+            x.setAttribute("aria-pressed", sel ? "true" : "false");
+            x.classList.toggle("primary", sel);
+          });
+          updateParmPreview();
+        });
+        row.appendChild(b);
+      });
+      wrap.appendChild(row);
+      wrap.appendChild(hidden);
+      if (hint) { var h = document.createElement("div"); h.className = "hint"; h.textContent = hint; wrap.appendChild(h); }
+      formEl.appendChild(wrap);
+    }
+
     function collectForm() {
       var vals = {};
       formEl.querySelectorAll("input, textarea").forEach(function (el) { vals[el.dataset.portName] = el.value; });
@@ -1556,6 +1632,10 @@
           return;
         }
         if (p.unionOnly && (vals[p.name] === undefined || String(vals[p.name]).trim() === "")) return;
+        /* An opt port left blank is omitted, so it arrives nul —
+           count ?? ask.iterationCount then prompts (Decision
+           18b) instead of receiving an empty string. */
+        if (p.opt && !p.def && (vals[p.name] === undefined || String(vals[p.name]).trim() === "")) return;
         lines.push("  " + p.name + " = " + literalFor(p, vals[p.name]));
         argParts.push(p.name + ": " + p.name);
       });
@@ -1575,6 +1655,188 @@
        previous run. Fresh run passes an empty snapshot (history
        intact); a loop-threshold Continue re-runs with one more
        threshold's worth allowed for that loop. */
+    /* Decisions 18a/18b/21: a paused run resumes by re-running
+       with everything decided so far carried over — connector
+       answers, skipped steps, loop allowances, Fresh run — so
+       the pure steps reach the same point and go further. The
+       dialog log rides along into the final run record. */
+    function rerunOpts(opts, extra) {
+      var out = { freshPrev: !!(opts && opts.freshPrev), loopAllowance: (opts && opts.loopAllowance) || {},
+                  askAnswers: (opts && opts.askAnswers) || {}, stepSkips: (opts && opts.stepSkips) || {},
+                  dialogLog: ((opts && opts.dialogLog) || []).slice() };
+      Object.keys(extra || {}).forEach(function (k) { out[k] = extra[k]; });
+      return out;
+    }
+    function pauseArtifacts(trace) {
+      var done = (trace || []).filter(function (r) { return r.status === "done" || r.status === "skipped"; });
+      if (!done.length) return null;
+      var det = document.createElement("details");
+      det.className = "edetails pause-artifacts";
+      var sum = document.createElement("summary");
+      sum.textContent = "Artifacts so far (" + done.length + " step" + (done.length === 1 ? "" : "s") + ")";
+      det.appendChild(sum);
+      done.forEach(function (r) {
+        var line = document.createElement("div");
+        line.className = "eline";
+        var val = r.outputs === undefined ? "" : (r.outputs && typeof r.outputs === "object" ? JSON.stringify(r.outputs) : display(r.outputs));
+        if (val.length > 220) val = val.slice(0, 220) + "…";
+        line.textContent = r.step + (r.target && r.target !== "ask" ? " → " + r.target : "") + (r.status === "skipped" ? " (skipped)" : "") + (val ? ": " + val : "");
+        det.appendChild(line);
+      });
+      return det;
+    }
+    function pauseStopped(box, text, err, dialogEntry) {
+      box.remove();
+      var stopped = document.createElement("p");
+      stopped.className = "status-line";
+      stopped.textContent = text;
+      outEl.appendChild(stopped);
+      if (typeof recordRun === "function") recordRun("stopped", null, err, { dialog: [dialogEntry] });
+      renderLibrary();
+    }
+    /* Decision 18b paused-step card: prompt, choice buttons with
+       labels (or a typed input with the keyboard toggle for a
+       free ask), artifacts so far, Resume gated on a valid
+       answer, Stop run alternative. */
+    function renderAskPause(err, useParmText, opts) {
+      var ask = err.ask || {};
+      var box = document.createElement("div");
+      box.className = "err-box pause-card ask-pause";
+      var m = document.createElement("div");
+      m.className = "emsg";
+      m.textContent = "Paused" + (ask.step ? " at step " + ask.step : "") + " — ask." + ask.name +
+        (ask.choices && ask.choices.length ? " needs a choice." : " needs a " + (ask.type || "any") + " value.");
+      box.appendChild(m);
+      var sub = document.createElement("div");
+      sub.className = "ehint";
+      sub.textContent = "Nothing later has run yet. Answer and Resume to continue from this step, or Stop the run.";
+      box.appendChild(sub);
+      var arts = pauseArtifacts(err.trace);
+      if (arts) box.appendChild(arts);
+      var selected = null, input = null;
+      var resumeBtn = document.createElement("button");
+      resumeBtn.type = "button"; resumeBtn.className = "btn small primary"; resumeBtn.textContent = "Resume";
+      resumeBtn.disabled = true;
+      var validMsg = document.createElement("div");
+      validMsg.className = "ehint pause-valid";
+      function currentRaw() { return ask.choices && ask.choices.length ? selected : (input ? input.value : null); }
+      function refreshGate() {
+        var raw = currentRaw(), ok = false, msg = "";
+        if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+          try { coerceAskAnswer(raw, ask.type, ask.choices, ask.line, ask.name); ok = true; }
+          catch (e) { msg = e.message; }
+        }
+        resumeBtn.disabled = !ok;
+        validMsg.textContent = msg;
+      }
+      if (ask.choices && ask.choices.length) {
+        var choiceRow = document.createElement("div");
+        choiceRow.className = "lib-actions pause-choices";
+        ask.choices.forEach(function (c) {
+          var b = document.createElement("button");
+          b.type = "button"; b.className = "btn small choice-btn"; b.textContent = c.label;
+          b.title = "Answer: " + c.name;
+          b.setAttribute("aria-pressed", "false");
+          b.dataset.choiceName = c.name;
+          b.addEventListener("click", function () {
+            selected = c.name;
+            choiceRow.querySelectorAll(".choice-btn").forEach(function (x) {
+              var on = x.dataset.choiceName === c.name;
+              x.setAttribute("aria-pressed", on ? "true" : "false");
+              x.classList.toggle("primary", on);
+            });
+            refreshGate();
+          });
+          choiceRow.appendChild(b);
+        });
+        box.appendChild(choiceRow);
+      } else {
+        var fieldWrap = document.createElement("div");
+        fieldWrap.className = "field pause-field";
+        var lab = document.createElement("label");
+        lab.textContent = "ask." + ask.name;
+        var ts = document.createElement("span"); ts.className = "ptype"; ts.textContent = ask.type || "any";
+        lab.appendChild(ts);
+        fieldWrap.appendChild(lab);
+        input = document.createElement("input");
+        input.type = "text";
+        input.className = "pause-input";
+        input.setAttribute("aria-label", "Answer for ask." + ask.name + " (" + (ask.type || "any") + ")");
+        input.addEventListener("input", refreshGate);
+        fieldWrap.appendChild(addKbToggle(input, ask.type || "str"));
+        box.appendChild(fieldWrap);
+      }
+      box.appendChild(validMsg);
+      var actions = document.createElement("div");
+      actions.className = "lib-actions pause-actions";
+      var stopBtn = document.createElement("button");
+      stopBtn.type = "button"; stopBtn.className = "btn small"; stopBtn.textContent = "Stop run";
+      stopBtn.addEventListener("click", function () {
+        pauseStopped(box, "Stopped at ask." + ask.name + " — steps so far are in the trace above. Run again to restart from the beginning.",
+          err, { kind: "ask", action: "stop", name: ask.name, step: ask.step || null });
+      });
+      resumeBtn.addEventListener("click", function () {
+        var raw = currentRaw();
+        var answers = {};
+        Object.keys(opts.askAnswers || {}).forEach(function (k) { answers[k] = opts.askAnswers[k]; });
+        answers[ask.key] = raw;
+        var next = rerunOpts(opts, { askAnswers: answers });
+        next.dialogLog.push({ kind: "ask", action: "answer", name: ask.name, answer: raw, step: ask.step || null });
+        doRun(useParmText, next);
+      });
+      actions.appendChild(resumeBtn);
+      actions.appendChild(stopBtn);
+      box.appendChild(actions);
+      outEl.appendChild(box);
+      if (input) { try { input.focus(); } catch (e) { /* focus is a nicety */ } }
+    }
+    /* Decision 18a dialog: a step threw — retry it, skip it and
+       continue (nul artifacts), or stop. Same card shape as the
+       connector pause and the loop-threshold pause. */
+    function renderStepPause(err, useParmText, opts) {
+      var box = document.createElement("div");
+      box.className = "err-box pause-card step-pause";
+      var m = document.createElement("div");
+      m.className = "emsg";
+      m.textContent = "Paused — step " + err.stepName + (err.stepTarget && err.stepTarget !== "loop" ? " (" + err.stepTarget + ")" : "") + " failed: " + err.message;
+      box.appendChild(m);
+      var sub = document.createElement("div");
+      sub.className = "ehint";
+      sub.textContent = "Retry the step (fix the mapp first if it needs it), skip it and continue with nul artifacts — a downstream ?? can cope, and a step that cannot will pause in its turn — or stop the run.";
+      box.appendChild(sub);
+      var arts = pauseArtifacts(err.trace);
+      if (arts) box.appendChild(arts);
+      var actions = document.createElement("div");
+      actions.className = "lib-actions pause-actions";
+      var retryBtn = document.createElement("button");
+      retryBtn.type = "button"; retryBtn.className = "btn small primary"; retryBtn.textContent = "Retry step";
+      retryBtn.addEventListener("click", function () {
+        var next = rerunOpts(opts, {});
+        next.dialogLog.push({ kind: "exception", action: "retry", step: err.stepName, error: err.message });
+        doRun(useParmText, next);
+      });
+      var skipBtn = document.createElement("button");
+      skipBtn.type = "button"; skipBtn.className = "btn small"; skipBtn.textContent = "Skip step";
+      skipBtn.addEventListener("click", function () {
+        var skips = {};
+        Object.keys(opts.stepSkips || {}).forEach(function (k) { skips[k] = opts.stepSkips[k]; });
+        skips[err.stepKey] = { error: err.message };
+        var next = rerunOpts(opts, { stepSkips: skips });
+        next.dialogLog.push({ kind: "exception", action: "skip", step: err.stepName, error: err.message });
+        doRun(useParmText, next);
+      });
+      var stopBtn = document.createElement("button");
+      stopBtn.type = "button"; stopBtn.className = "btn small"; stopBtn.textContent = "Stop run";
+      stopBtn.addEventListener("click", function () {
+        pauseStopped(box, "Stopped at step " + err.stepName + " — steps so far are in the trace above.",
+          err, { kind: "exception", action: "stop", step: err.stepName, error: err.message });
+      });
+      actions.appendChild(retryBtn);
+      actions.appendChild(skipBtn);
+      actions.appendChild(stopBtn);
+      box.appendChild(actions);
+      outEl.appendChild(box);
+    }
     function doRun(useParmText, opts) {
       opts = opts || {};
       /* Commit any pending library edit first, so the run uses the
@@ -1592,7 +1854,8 @@
         workbenchName: (typeof workspaceName !== "undefined" && workspaceName) || "Local workspace",
         getPrev: (typeof getPrevSnapshot === "function") ? getPrevSnapshot : null,
         putPrev: (typeof putPrevSnapshot === "function") ? putPrevSnapshot : null,
-        freshPrev: !!opts.freshPrev, loopAllowance: opts.loopAllowance || {} };
+        freshPrev: !!opts.freshPrev, loopAllowance: opts.loopAllowance || {},
+        askAnswers: opts.askAnswers || {}, stepSkips: opts.stepSkips || {} };
       if (useParmText) {
         src = parmBox.value;
       } else if (currentFile && currentFile.kind === "parm") {
@@ -1639,7 +1902,7 @@
             var allowance = {};
             Object.keys(opts.loopAllowance || {}).forEach(function (k) { allowance[k] = opts.loopAllowance[k]; });
             allowance[err.loopAllowanceKey] = (allowance[err.loopAllowanceKey] || 0) + 1;
-            doRun(useParmText, { freshPrev: opts.freshPrev, loopAllowance: allowance });
+            doRun(useParmText, rerunOpts(opts, { loopAllowance: allowance }));
           });
           var pauseActions = document.createElement("div");
           pauseActions.className = "lib-actions";
@@ -1650,12 +1913,33 @@
           renderLibrary();
           return;
         }
+        if (err && err.isAskPause) {
+          /* Decision 18b: the run stops at the connector step.
+             The paused-step card shows the prompt, the artifacts
+             so far, and Resume gated on an answer; resuming
+             re-runs with the answer recorded (pure steps + frozen
+             prev. reach the same step). A reload restarts the run
+             — there is no persisted paused state. */
+          renderAskPause(err, useParmText, opts);
+          if (typeof recordRun === "function") recordRun("paused", null, err);
+          renderLibrary();
+          return;
+        }
+        if (err && err.isStepPause) {
+          /* Decision 18a: pause-on-exception — retry the step,
+             skip it (nul artifacts, downstream ?? can cope), or
+             stop. Runner policy; nothing in the pipp declares it. */
+          renderStepPause(err, useParmText, opts);
+          if (typeof recordRun === "function") recordRun("paused", null, err);
+          renderLibrary();
+          return;
+        }
         showError(err, src);
         if (typeof recordRun === "function") recordRun("failed", null, err);
         renderLibrary();
         return;
       }
-      renderOutcome(outcome);
+      renderOutcome(outcome, opts);
       renderLibrary();
     }
 
@@ -1744,8 +2028,8 @@
       outEl.appendChild(box);
     }
 
-    function renderOutcome(outcome) {
-      if (typeof recordRun === "function") recordRun("done", outcome, null);
+    function renderOutcome(outcome, opts) {
+      if (typeof recordRun === "function") recordRun("done", outcome, null, { dialog: (opts && opts.dialogLog) || [] });
       var ok = document.createElement("p");
       ok.className = "status-line ok";
       ok.textContent = "Run finished — " + outcome.results.map(function (r) { return r.target; }).join(", ") + ".";
@@ -1756,6 +2040,21 @@
          output, under the result line — and kept on the run
          record — naming the cast, the source value, the target
          type, and what was lost. */
+      /* Decisions 18a/18b: what the human decided mid-run, in
+         the output and the run record — connector answers and
+         skipped steps, so the run stays reproducible. */
+      (outcome.askLog || []).forEach(function (a) {
+        var ap = document.createElement("p");
+        ap.className = "status-line";
+        ap.textContent = "ask." + a.name + " = " + display(a.answer) + (a.source === "connector" ? " (answered at the connector step" + (a.step ? " " + a.step : "") + ")" : " (collected up front)");
+        outEl.appendChild(ap);
+      });
+      (outcome.exceptionLog || []).forEach(function (x) {
+        var xp = document.createElement("p");
+        xp.className = "status-line";
+        xp.textContent = "Step " + x.step + " skipped after an error" + (x.error ? ": " + x.error : "") + " — its artifacts are nul.";
+        outEl.appendChild(xp);
+      });
       (outcome.warnings || []).forEach(function (w) {
         var wp = document.createElement("p");
         wp.className = "status-line";

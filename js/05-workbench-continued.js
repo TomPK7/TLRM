@@ -449,12 +449,28 @@ function putArtifact(producer, name, value, runN) {
   if (ex) { ex.value = value; ex.runN = runN; ex.time = new Date(); }
   else benchArtifacts.push({ key: key, producer: producer, name: name, value: value, runN: runN, time: new Date() });
 }
-function recordRun(status, outcome, err) {
+function recordRun(status, outcome, err, extra) {
   runSeq++;
   var fileLabel = currentFile ? (currentFile.kind === "parm" ? currentFile.name : currentFile.id) : (currentId || "—");
   var versionsUsed = (typeof collectRunVersions === "function") ? collectRunVersions(outcome, err) : [];
   var instanceLabels = ((outcome && outcome.instances) || (err && err.instances) || []).map(function (r) { return r.label; });
-  runRecords.unshift({ n: runSeq, time: new Date(), file: fileLabel, status: status, note: err ? err.message : "", warnings: (outcome && outcome.warnings) ? outcome.warnings.slice() : [], libraryVersions: versionsUsed, instances: instanceLabels });
+  /* Decisions 18a/18b: the run record carries what the human
+     decided mid-run — connector answers (askLog), skipped steps
+     (exceptionLog), and the dialog answers (retry / skip /
+     stop / answer) — alongside the start-of-run ask. values, so
+     a paused-and-resumed run stays reproducible and auditable. */
+  var pauses = {
+    asks: ((outcome && outcome.askLog) || (err && err.askLog) || []).map(function (a) {
+      return { name: a.name, type: a.type, choices: a.choices || null, answer: a.answer, source: a.source, step: a.step || null, line: a.line || null, fileId: a.fileId || null };
+    }),
+    exceptions: ((outcome && outcome.exceptionLog) || (err && err.exceptionLog) || []).map(function (x) {
+      return { step: x.step, target: x.target || null, action: x.action, error: x.error || "", line: x.line || null, fileId: x.fileId || null };
+    }),
+    dialog: (extra && extra.dialog) || []
+  };
+  if (err && err.isAskPause && err.ask) pauses.pendingAsk = { name: err.ask.name, type: err.ask.type, step: err.ask.step || null, line: err.ask.line || null, fileId: err.ask.fileId || null };
+  if (err && err.isStepPause) pauses.pendingStep = { step: err.stepName, target: err.stepTarget || null, error: err.message };
+  runRecords.unshift({ n: runSeq, time: new Date(), file: fileLabel, status: status, note: err ? err.message : "", warnings: (outcome && outcome.warnings) ? outcome.warnings.slice() : [], libraryVersions: versionsUsed, instances: instanceLabels, pauses: pauses });
   if (status === "done" && outcome) {
     var registry = buildRegistry();
     (outcome.trace || []).forEach(function (tr) {
@@ -1702,7 +1718,8 @@ function buildAutosaveManifest() {
       runId: "run_" + r.n, n: r.n, started: iso, time: iso,
       entry: { kind: "", name: r.file }, file: r.file,
       status: r.status, outcome: r.status === "done" ? "pass" : "fail",
-      note: r.note || "", libraryVersions: r.libraryVersions || [], steps: [], failures: []
+      note: r.note || "", libraryVersions: r.libraryVersions || [], steps: [], failures: [],
+      pauses: r.pauses || { asks: [], exceptions: [], dialog: [] }
     };
   });
   manifest.editorSession = {
@@ -1896,6 +1913,7 @@ function applyAutosaveManifest(m) {
       file: r.file || (r.entry && r.entry.name) || "—",
       status: r.status || (r.outcome === "pass" ? "done" : "failed"),
       note: r.note || "",
+      pauses: (r.pauses && typeof r.pauses === "object") ? r.pauses : { asks: [], exceptions: [], dialog: [] },
       libraryVersions: Array.isArray(r.libraryVersions) ? r.libraryVersions : []
     };
   });

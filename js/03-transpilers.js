@@ -50,6 +50,25 @@ function tType(typeStr, lang) {
   if (parts[0] === "dct") { return lang === "cs" ? "Dictionary<string, dynamic>" : lang === "py" ? "dict" : lang === "java" ? "Map<String, Object>" : "object"; }
   return tBase(parts[0], lang);
 }
+/* An opt primitive port can be nul (count ?? ask.iterationCount,
+   Decision 18b), so its Java/C# parameter is boxed/nullable —
+   a plain int parameter could never be nul and the ask on the
+   right of ?? would be dead code. Callers pass a value (boxed
+   implicitly) or null for an omitted opt argument. */
+function paramType(p, lang) {
+  var t = tType(p.type, lang);
+  var base = String(p.type || "").split(" ")[0];
+  if (p.opt && !p.def && NCO_PRIM_TYPES[base]) {
+    if (lang === "java") return tBoxed(t);
+    if (lang === "cs") return t + "?";
+  }
+  return t;
+}
+function isOptPrimIdent(node, ctx) {
+  if (!node || node.t !== "ident" || !ctx.file) return false;
+  var p = (ctx.file.inPorts || []).filter(function (x) { return x.name === node.name; })[0];
+  return !!(p && p.opt && !p.def && NCO_PRIM_TYPES[String(p.type).split(" ")[0]]);
+}
 function portKind(p) {
   if (!p) return { kind: "scalar" };
   if (p.type.indexOf("lst") === 0) { var e = p.type.split(" ")[1] || "any"; return { kind: "lst", elemKind: e === "row" ? "row" : "scalar" }; }
@@ -373,6 +392,7 @@ function pyStrKind(node, ctx) {
       return "non";
     }
     case "member": {
+      if (isAskNode(node)) return pyTypeStrKind(node.askType || "any");
       if (node.name === "len" || node.name === "parse") return "non";
       var oEnv = node.obj.t === "ident" ? ctx.env[node.obj.name] : null;
       if (oEnv && oEnv.kind === "bundle" && oEnv.ports) {
@@ -500,6 +520,7 @@ function javaObjectExpr(node, ctx) {
   }
   if (node.t === "member") {
     if (node.name === "len" || node.name === "parse") return false;
+    if (isAskNode(node)) return !node.askType || node.askType === "any";
     if (node.obj.t === "ident" && (node.obj.name === "ask" || node.obj.name === "parm" || node.obj.name === "in")) return true;
     if (node.obj.t === "ident" && (ctx.env[node.obj.name] || {}).kind === "bundle") return false;
     return memberRowish(node, ctx);
@@ -510,6 +531,7 @@ function ncoRefType(t) {
   return t === "str" || t === "row" || (t.indexOf("lst ") === 0 && t !== "lst any") || (t.indexOf(".") > 0 && t.indexOf(" ") < 0);
 }
 function javaNcoEmit(node, l, r, ctx) {
+  if (isOptPrimIdent(node.l, ctx)) return "(" + l + " != null ? " + l + " : " + r + ")";
   if (ncoPrimExpr(node.l, ctx)) return "((Object)(" + l + ") != null ? " + l + " : " + r + ")";
   var lt = typeOfExpr(node.l, ctx), rt = typeOfExpr(node.r, ctx);
   /* An empty-list side (the prev.x ?? [] shape): the diamond in
@@ -552,6 +574,11 @@ function emitE(node, ctx) {
       var objEnv = node.obj.t === "ident" ? ctx.env[node.obj.name] : null;
       var objKind = node.obj.t === "ident" ? (objEnv || {}).kind : (node.obj.t === "call" ? "bundle" : node.obj.t === "rowlit" ? "row" : null);
       var objE = emitE(node.obj, ctx);
+      /* Decision 23: ask.name emits the native host prompt —
+         only reached when evaluation reaches it, so a ?? right
+         side prompts only when the left was nul. parm. / in.
+         keep their up-front bag reads. */
+      if (isAskNode(node)) return askEmit(node, ctx);
       if (node.obj.t === "ident" && (node.obj.name === "ask" || node.obj.name === "parm" || node.obj.name === "in")) {
         if (lang === "py") return node.obj.name + "[" + JSON.stringify(name) + "]";
         if (lang === "java") return node.obj.name + ".get(" + JSON.stringify(name) + ")";
@@ -739,7 +766,7 @@ function emitE(node, ctx) {
                native ?? applies directly — single evaluation, and
                int? ?? int is int (the prim ternary below would
                stay int? and not assign). */
-            if (prevChainParts(node.l)) return "(" + l + " ?? " + r + ")";
+            if (prevChainParts(node.l) || isOptPrimIdent(node.l, ctx)) return "(" + l + " ?? " + r + ")";
             if (ncoPrimExpr(node.l, ctx)) return "((object)(" + l + ") != null ? " + l + " : " + r + ")";
           }
           return "(" + l + " ?? " + r + ")";
@@ -1113,6 +1140,7 @@ function typeOfExpr(e, ctx) {
     case "index": { var ot = typeOfExpr(e.obj, ctx); if (ot === "str") return "str"; if (ot.indexOf("lst ") === 0) return ot.slice(4); return "any"; }
     case "member": {
       if (e.name === "len") return "int";
+      if (isAskNode(e)) return e.askType || "any";
       if (e.name === "parse") return "lst row";
       var envE = e.obj.t === "ident" ? ctx.env[e.obj.name] : null;
       if (envE && envE.kind === "bundle" && envE.ports) {
@@ -2690,6 +2718,281 @@ var PREV_HELP = {
     "}"
   ]
 };
+/* Decision 23: the ask. host helper, emitted only into a file
+   that reads ask. (connector step or in-call). Target-native
+   name in every target, never a CShort namespace identifier.
+   It prompts with the native console option and validates in a
+   loop, accepting only a valid choice (by number or name) or a
+   value that parses as the declared type, re-prompting
+   otherwise — the generated-code twin of the paused-step card.
+   Because ?? short-circuits in every target, the host call on
+   its right side runs only when the left side is nul, exactly
+   as in the interpreter. Plain files emit exactly as before. */
+var ASK_HELP = {
+  js: [
+    "var _askStdinLines = null, _askStdinIdx = 0;",
+    "function _askReadLine(promptText) {",
+    "  if (typeof prompt === 'function') { var v = prompt(promptText); if (v === null) throw new Error('ask cancelled'); return v; }",
+    "  if (typeof require === 'function') {",
+    "    if (typeof process !== 'undefined' && process.stdout) process.stdout.write(promptText + '\\n');",
+    "    if (_askStdinLines === null) _askStdinLines = require('fs').readFileSync(0, 'utf8').split(/\\r?\\n/);",
+    "    if (_askStdinIdx >= _askStdinLines.length) throw new Error('ask: end of input');",
+    "    return _askStdinLines[_askStdinIdx++];",
+    "  }",
+    "  throw new Error('ask: no prompt available in this host');",
+    "}",
+    "function _askParse(raw, type) {",
+    "  var t = String(type || 'any'), base = t.split(' ')[0], s = String(raw).trim();",
+    "  if (base === 'lst') { var elem = t.slice(4) || 'any'; return s === '' ? [] : s.split(',').map(function (x) { return _askParse(x, elem); }); }",
+    "  if (['int','lng','sht','byt','sbt','ush','uin','ulg'].indexOf(base) >= 0) { if (!/^-?\\d+$/.test(s)) throw new Error('not a whole number'); return parseInt(s, 10); }",
+    "  if (['num','dbl','flt','dec'].indexOf(base) >= 0) { var n = Number(s); if (s === '' || !isFinite(n)) throw new Error('not a number'); return n; }",
+    "  if (base === 'bln' || base === 'bool') { if (/^(tru|true)$/i.test(s)) return true; if (/^(fal|false)$/i.test(s)) return false; throw new Error('enter tru or fal'); }",
+    "  if (base === 'str' || base === 'chr' || base === 'any' || base === 'obj' || base === 'var' || base === 'dyn') return String(raw);",
+    "  var obj = JSON.parse(s);",
+    "  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('enter a JSON object');",
+    "  if (t.indexOf('.') > 0 && t.indexOf(' ') < 0 && !obj.__cls) obj.__cls = t;",
+    "  return obj;",
+    "}",
+    "function askHost(name, type, choices) {",
+    "  for (;;) {",
+    "    var lines = ['ask.' + name + (choices && choices.length ? ' — choose:' : ' (' + (type || 'any') + '):')];",
+    "    if (choices) choices.forEach(function (c, i) { lines.push('  ' + (i + 1) + ') ' + c[1] + ' [' + c[0] + ']'); });",
+    "    var raw = _askReadLine(lines.join('\\n'));",
+    "    try {",
+    "      if (choices && choices.length) {",
+    "        var s = String(raw).trim();",
+    "        var hit = choices.filter(function (c) { return c[0] === s; })[0] || (/^\\d+$/.test(s) ? choices[parseInt(s, 10) - 1] : null);",
+    "        if (!hit) throw new Error('pick one of: ' + choices.map(function (c) { return c[0]; }).join(', '));",
+    "        return hit[0];",
+    "      }",
+    "      return _askParse(raw, type);",
+    "    } catch (e) {",
+    "      if (typeof console !== 'undefined') console.log('ask.' + name + ': ' + e.message + ' — try again.');",
+    "    }",
+    "  }",
+    "}"
+  ],
+  py: [
+    "def _ask_parse(raw, type_name):",
+    "    t = str(type_name or 'any')",
+    "    base = t.split(' ')[0]",
+    "    s = str(raw).strip()",
+    "    if base == 'lst':",
+    "        elem = t[4:] or 'any'",
+    "        return [] if s == '' else [_ask_parse(x, elem) for x in s.split(',')]",
+    "    if base in ('int', 'lng', 'sht', 'byt', 'sbt', 'ush', 'uin', 'ulg'):",
+    "        return int(s)",
+    "    if base in ('num', 'dbl', 'flt', 'dec'):",
+    "        return float(s)",
+    "    if base in ('bln', 'bool'):",
+    "        if s.lower() in ('tru', 'true'): return True",
+    "        if s.lower() in ('fal', 'false'): return False",
+    "        raise ValueError('enter tru or fal')",
+    "    if base in ('str', 'chr', 'any', 'obj', 'var', 'dyn'):",
+    "        return str(raw)",
+    "    import json as _ask_json",
+    "    obj = _ask_json.loads(s)",
+    "    if not isinstance(obj, dict): raise ValueError('enter a JSON object')",
+    "    if '.' in t and ' ' not in t and '__cls' not in obj: obj['__cls'] = t",
+    "    return obj",
+    "def ask_host(name, type_name, choices):",
+    "    while True:",
+    "        print('ask.' + name + (' — choose:' if choices else ' (' + str(type_name or 'any') + '):'))",
+    "        if choices:",
+    "            for i, c in enumerate(choices):",
+    "                print('  ' + str(i + 1) + ') ' + c[1] + ' [' + c[0] + ']')",
+    "        try:",
+    "            raw = input()",
+    "        except EOFError:",
+    "            raise RuntimeError('ask: end of input')",
+    "        try:",
+    "            if choices:",
+    "                s = raw.strip()",
+    "                hit = next((c for c in choices if c[0] == s), None)",
+    "                if hit is None and s.isdigit() and 1 <= int(s) <= len(choices): hit = choices[int(s) - 1]",
+    "                if hit is None: raise ValueError('pick one of: ' + ', '.join(c[0] for c in choices))",
+    "                return hit[0]",
+    "            return _ask_parse(raw, type_name)",
+    "        except ValueError as e:",
+    "            print('ask.' + name + ': ' + str(e) + ' — try again.')"
+  ],
+  java: [
+    "class AskHost {",
+    "  static java.util.Scanner scanner = null;",
+    "  static String readLine() {",
+    "    if (scanner == null) scanner = new java.util.Scanner(System.in);",
+    "    if (!scanner.hasNextLine()) throw new RuntimeException(\"ask: end of input\");",
+    "    return scanner.nextLine();",
+    "  }",
+    "  static Object parse(String raw, String type) {",
+    "    String t = type == null ? \"any\" : type;",
+    "    String base = t.split(\" \")[0];",
+    "    String s = raw.trim();",
+    "    if (base.equals(\"lst\")) {",
+    "      String elem = t.length() > 4 ? t.substring(4) : \"any\";",
+    "      java.util.List<Object> out = new java.util.ArrayList<>();",
+    "      if (!s.isEmpty()) for (String x : s.split(\",\")) out.add(parse(x, elem));",
+    "      return out;",
+    "    }",
+    "    if (java.util.Arrays.asList(\"int\",\"lng\",\"sht\",\"byt\",\"sbt\",\"ush\",\"uin\",\"ulg\").contains(base)) return Long.parseLong(s);",
+    "    if (java.util.Arrays.asList(\"num\",\"dbl\",\"flt\",\"dec\").contains(base)) return Double.parseDouble(s);",
+    "    if (base.equals(\"bln\") || base.equals(\"bool\")) {",
+    "      if (s.equalsIgnoreCase(\"tru\") || s.equalsIgnoreCase(\"true\")) return Boolean.TRUE;",
+    "      if (s.equalsIgnoreCase(\"fal\") || s.equalsIgnoreCase(\"false\")) return Boolean.FALSE;",
+    "      throw new IllegalArgumentException(\"enter tru or fal\");",
+    "    }",
+    "    if (java.util.Arrays.asList(\"str\",\"chr\",\"any\",\"obj\",\"var\",\"dyn\").contains(base)) return raw;",
+    "    java.util.Map<String, Object> obj = parseJsonObject(s);",
+    "    if (t.contains(\".\") && !t.contains(\" \") && !obj.containsKey(\"__cls\")) obj.put(\"__cls\", t);",
+    "    return obj;",
+    "  }",
+    "  static java.util.Map<String, Object> parseJsonObject(String s) {",
+    "    java.util.Map<String, Object> out = new java.util.HashMap<>();",
+    "    String body = s.trim();",
+    "    if (!body.startsWith(\"{\") || !body.endsWith(\"}\")) throw new IllegalArgumentException(\"enter a JSON object\");",
+    "    body = body.substring(1, body.length() - 1).trim();",
+    "    if (body.isEmpty()) return out;",
+    "    for (String part : body.split(\",\")) {",
+    "      String[] kv = part.split(\":\", 2);",
+    "      if (kv.length != 2) throw new IllegalArgumentException(\"enter a JSON object\");",
+    "      String k = kv[0].trim().replaceAll(\"^\\\"|\\\"$\", \"\");",
+    "      String v = kv[1].trim();",
+    "      Object val;",
+    "      if (v.startsWith(\"\\\"\") && v.endsWith(\"\\\"\")) val = v.substring(1, v.length() - 1);",
+    "      else if (v.equals(\"true\")) val = Boolean.TRUE;",
+    "      else if (v.equals(\"false\")) val = Boolean.FALSE;",
+    "      else if (v.equals(\"null\")) val = null;",
+    "      else { try { val = Long.parseLong(v); } catch (NumberFormatException e) { val = Double.parseDouble(v); } }",
+    "      out.put(k, val);",
+    "    }",
+    "    return out;",
+    "  }",
+    "  public static Object ask(String name, String type, String[][] choices) {",
+    "    for (;;) {",
+    "      System.out.println(\"ask.\" + name + (choices != null && choices.length > 0 ? \" — choose:\" : \" (\" + (type == null ? \"any\" : type) + \"):\"));",
+    "      if (choices != null) for (int i = 0; i < choices.length; i++) System.out.println(\"  \" + (i + 1) + \") \" + choices[i][1] + \" [\" + choices[i][0] + \"]\");",
+    "      String raw = readLine();",
+    "      try {",
+    "        if (choices != null && choices.length > 0) {",
+    "          String s = raw.trim();",
+    "          for (String[] c : choices) if (c[0].equals(s)) return c[0];",
+    "          try { int n = Integer.parseInt(s); if (n >= 1 && n <= choices.length) return choices[n - 1][0]; } catch (NumberFormatException e) { /* not a number */ }",
+    "          throw new IllegalArgumentException(\"pick a choice by number or name\");",
+    "        }",
+    "        return parse(raw, type);",
+    "      } catch (RuntimeException e) {",
+    "        System.out.println(\"ask.\" + name + \": \" + e.getMessage() + \" — try again.\");",
+    "      }",
+    "    }",
+    "  }",
+    "  public static String askStr(String name, String type, String[][] choices) { Object v = ask(name, type, choices); return v == null ? null : String.valueOf(v); }",
+    "  public static Integer askInt(String name, String type, String[][] choices) { return ((Number) ask(name, type, choices)).intValue(); }",
+    "  public static Long askLong(String name, String type, String[][] choices) { return ((Number) ask(name, type, choices)).longValue(); }",
+    "  public static Double askNum(String name, String type, String[][] choices) { return ((Number) ask(name, type, choices)).doubleValue(); }",
+    "  public static Boolean askBool(String name, String type, String[][] choices) { return (Boolean) ask(name, type, choices); }",
+    "  @SuppressWarnings(\"unchecked\") public static java.util.List<Object> askList(String name, String type, String[][] choices) { return (java.util.List<Object>) ask(name, type, choices); }",
+    "  @SuppressWarnings(\"unchecked\") public static java.util.Map<String, Object> askMap(String name, String type, String[][] choices) { return (java.util.Map<String, Object>) ask(name, type, choices); }",
+    "}"
+  ],
+  cs: [
+    "static class AskHost {",
+    "  static object Parse(string raw, string type) {",
+    "    string t = type ?? \"any\";",
+    "    string baseType = t.Split(' ')[0];",
+    "    string s = raw.Trim();",
+    "    if (baseType == \"lst\") {",
+    "      string elem = t.Length > 4 ? t.Substring(4) : \"any\";",
+    "      var outList = new System.Collections.Generic.List<dynamic>();",
+    "      if (s.Length > 0) foreach (var x in s.Split(',')) outList.Add(Parse(x, elem));",
+    "      return outList;",
+    "    }",
+    "    if (System.Array.IndexOf(new string[]{\"int\",\"lng\",\"sht\",\"byt\",\"sbt\",\"ush\",\"uin\",\"ulg\"}, baseType) >= 0) return long.Parse(s);",
+    "    if (System.Array.IndexOf(new string[]{\"num\",\"dbl\",\"flt\",\"dec\"}, baseType) >= 0) return double.Parse(s, System.Globalization.CultureInfo.InvariantCulture);",
+    "    if (baseType == \"bln\" || baseType == \"bool\") {",
+    "      if (s.Equals(\"tru\", System.StringComparison.OrdinalIgnoreCase) || s.Equals(\"true\", System.StringComparison.OrdinalIgnoreCase)) return true;",
+    "      if (s.Equals(\"fal\", System.StringComparison.OrdinalIgnoreCase) || s.Equals(\"false\", System.StringComparison.OrdinalIgnoreCase)) return false;",
+    "      throw new System.FormatException(\"enter tru or fal\");",
+    "    }",
+    "    if (System.Array.IndexOf(new string[]{\"str\",\"chr\",\"any\",\"obj\",\"var\",\"dyn\"}, baseType) >= 0) return raw;",
+    "    using var doc = System.Text.Json.JsonDocument.Parse(s);",
+    "    if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) throw new System.FormatException(\"enter a JSON object\");",
+    "    var obj = new System.Collections.Generic.Dictionary<string, dynamic>();",
+    "    foreach (var p in doc.RootElement.EnumerateObject()) {",
+    "      obj[p.Name] = p.Value.ValueKind == System.Text.Json.JsonValueKind.String ? (dynamic)p.Value.GetString()",
+    "        : p.Value.ValueKind == System.Text.Json.JsonValueKind.Number ? (p.Value.TryGetInt64(out var n) ? (dynamic)n : (dynamic)p.Value.GetDouble())",
+    "        : p.Value.ValueKind == System.Text.Json.JsonValueKind.True ? (dynamic)true",
+    "        : p.Value.ValueKind == System.Text.Json.JsonValueKind.False ? (dynamic)false : null;",
+    "    }",
+    "    if (t.Contains(\".\") && !t.Contains(\" \") && !obj.ContainsKey(\"__cls\")) obj[\"__cls\"] = t;",
+    "    return obj;",
+    "  }",
+    "  public static dynamic Ask(string name, string type, string[][] choices) {",
+    "    for (;;) {",
+    "      Console.WriteLine(\"ask.\" + name + (choices != null && choices.Length > 0 ? \" — choose:\" : \" (\" + (type ?? \"any\") + \"):\"));",
+    "      if (choices != null) for (int i = 0; i < choices.Length; i++) Console.WriteLine(\"  \" + (i + 1) + \") \" + choices[i][1] + \" [\" + choices[i][0] + \"]\");",
+    "      string raw = Console.ReadLine();",
+    "      if (raw == null) throw new System.InvalidOperationException(\"ask: end of input\");",
+    "      try {",
+    "        if (choices != null && choices.Length > 0) {",
+    "          string s = raw.Trim();",
+    "          foreach (var c in choices) if (c[0] == s) return c[0];",
+    "          if (int.TryParse(s, out var n) && n >= 1 && n <= choices.Length) return choices[n - 1][0];",
+    "          throw new System.FormatException(\"pick a choice by number or name\");",
+    "        }",
+    "        return Parse(raw, type);",
+    "      } catch (System.Exception e) {",
+    "        Console.WriteLine(\"ask.\" + name + \": \" + e.Message + \" — try again.\");",
+    "      }",
+    "    }",
+    "  }",
+    "  public static string AskStr(string name, string type, string[][] choices) { dynamic v = Ask(name, type, choices); return v == null ? null : System.Convert.ToString(v); }",
+    "  public static int AskInt(string name, string type, string[][] choices) { return System.Convert.ToInt32(Ask(name, type, choices)); }",
+    "  public static long AskLong(string name, string type, string[][] choices) { return System.Convert.ToInt64(Ask(name, type, choices)); }",
+    "  public static double AskNum(string name, string type, string[][] choices) { return System.Convert.ToDouble(Ask(name, type, choices)); }",
+    "  public static bool AskBool(string name, string type, string[][] choices) { return (bool)Ask(name, type, choices); }",
+    "  public static System.Collections.Generic.List<dynamic> AskList(string name, string type, string[][] choices) { return (System.Collections.Generic.List<dynamic>)Ask(name, type, choices); }",
+    "  public static System.Collections.Generic.Dictionary<string, dynamic> AskMap(string name, string type, string[][] choices) { return (System.Collections.Generic.Dictionary<string, dynamic>)Ask(name, type, choices); }",
+    "}"
+  ]
+};
+function scanAskUse(node) {
+  return collectAskNodes(node, false, []).length > 0;
+}
+function askEmit(node, ctx) {
+  var lang = ctx.lang;
+  var type = node.askType || "any";
+  var choices = node.askChoices || null;
+  var nameLit = JSON.stringify(node.name), typeLit = JSON.stringify(type);
+  if (lang === "js") {
+    var chJs = choices ? "[" + choices.map(function (c) { return "[" + JSON.stringify(c.name) + ", " + JSON.stringify(c.label) + "]"; }).join(", ") + "]" : "null";
+    return "askHost(" + nameLit + ", " + typeLit + ", " + chJs + ")";
+  }
+  if (lang === "py") {
+    var chPy = choices ? "[" + choices.map(function (c) { return "(" + JSON.stringify(c.name) + ", " + JSON.stringify(c.label) + ")"; }).join(", ") + "]" : "None";
+    return "ask_host(" + nameLit + ", " + typeLit + ", " + chPy + ")";
+  }
+  var base = String(type).split(" ")[0];
+  if (lang === "java") {
+    var jm = choices || base === "str" || base === "chr" ? "askStr"
+      : base === "bln" || base === "bool" ? "askBool"
+      : base === "lng" || base === "ulg" ? "askLong"
+      : ["num", "dbl", "flt", "dec"].indexOf(base) >= 0 ? "askNum"
+      : base === "lst" ? "askList"
+      : (base === "row" || base === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "askMap"
+      : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(base) >= 0 ? "askInt" : "ask";
+    var chJava = choices ? "new String[][]{" + choices.map(function (c) { return "{" + JSON.stringify(c.name) + ", " + JSON.stringify(c.label) + "}"; }).join(", ") + "}" : "null";
+    return "AskHost." + jm + "(" + nameLit + ", " + typeLit + ", " + chJava + ")";
+  }
+  var cm = choices || base === "str" || base === "chr" ? "AskStr"
+    : base === "bln" || base === "bool" ? "AskBool"
+    : base === "lng" || base === "ulg" ? "AskLong"
+    : ["num", "dbl", "flt", "dec"].indexOf(base) >= 0 ? "AskNum"
+    : base === "lst" ? "AskList"
+    : (base === "row" || base === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "AskMap"
+    : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(base) >= 0 ? "AskInt" : "Ask";
+  var chCs = choices ? "new string[][]{" + choices.map(function (c) { return "new string[]{" + JSON.stringify(c.name) + ", " + JSON.stringify(c.label) + "}"; }).join(", ") + "}" : "null";
+  return "AskHost." + cm + "(" + nameLit + ", " + typeLit + ", " + chCs + ")";
+}
 function scanPrevUse(node) {
   var found = false;
   (function walk(n) {
@@ -2861,6 +3164,9 @@ function transpileFile(file, lang, registry) {
   ctx.usesPrev = entryUsesPrev(file);
   ctx.prevHost = ctx.usesPrev || (file.kind === "pipp" && scanPrevCallees(file.body, ctx).length > 0);
   if (ctx.prevHost) { ctx.declared.prev = true; ctx.env.prev = { kind: "row" }; }
+  /* Decision 23: the ask host is emitted only when this file
+     actually reads ask. — plain files are unchanged. */
+  ctx.askHost = scanAskUse(file.body);
   if (file.className) {
     /* A primitive receiver (sys.str → str) types ths as the
        primitive kind, not a class instance, so member reads,
@@ -2972,10 +3278,11 @@ function transpileFile(file, lang, registry) {
     em.add("", null, 0);
     HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.askHost) ASK_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     em.add("public static class " + wrapperClassOf(file) + " {", 1, 0);
     var ret = file.outPorts.length === 0 ? "void" : multi ? "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ")" : tType(file.outPorts[0].type, lang);
-    var params = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return tType(p.type, lang) + " " + safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
+    var params = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return paramType(p, lang) + " " + safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
     if (file.className) params = tType(primClassOf(file) || file.clsId, lang) + " ths" + (params ? ", " + params : "");
     em.add("public static " + ret + " " + defName(file, lang) + "(" + params + ") {", sigLine, 1);
     ctx.csListElem = ctx.listElems;
@@ -2993,6 +3300,7 @@ function transpileFile(file, lang, registry) {
     em.add("", null, 0);
     HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.py.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.askHost) ASK_HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (multi) {
       em.add("class " + resultName + "(NamedTuple):", sigLine, 0);
       file.outPorts.forEach(function (p) { em.add(p.name + ": " + tType(p.type, lang), sigLine, 1); });
@@ -3021,6 +3329,7 @@ function transpileFile(file, lang, registry) {
     em.add("", null, 0);
     HELP.java.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.java.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.askHost) ASK_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     em.add("public class " + wrapperClassOf(file) + " {", 1, 0);
     if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ") {}", sigLine, 1);
@@ -3039,7 +3348,7 @@ function transpileFile(file, lang, registry) {
     file.inPorts.forEach(function (p) { var d = literalDefault(p, ctx); if (d !== null) em.add("// Java has no default parameters: " + p.name + " defaults to " + d + " in CShort — callers pass it explicitly.", sigLine, 1); });
     ctx.javaListElem = ctx.listElems;
     var jret = file.outPorts.length === 0 ? "void" : multi ? resultName : tType(file.outPorts[0].type, lang);
-    var jparams = file.inPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ");
+    var jparams = file.inPorts.map(function (p) { return paramType(p, lang) + " " + safeName(p.name, lang); }).join(", ");
     if (file.className) jparams = (primClassOf(file) ? tType(file.className, lang) : "Map<String, Object>") + " ths" + (jparams ? ", " + jparams : "");
     em.add("public static " + jret + " " + defName(file, lang) + "(" + jparams + ") {", sigLine, 1);
     hoisted.forEach(function (h) { em.add(hoistDeclText(h, ctx), sigLine, 2); });
@@ -3051,6 +3360,7 @@ function transpileFile(file, lang, registry) {
     em.add("// Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     HELP.js.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.js.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.askHost) ASK_HELP.js.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     var jsparams = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
     if (file.className) jsparams = "ths" + (jsparams ? ", " + jsparams : "");

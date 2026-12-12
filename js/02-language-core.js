@@ -58,7 +58,7 @@
        txt.Len reads the length; library method names (split,
        parse, …) are names, not syntax, and stay case-sensitive. */
     var CS_SYNTAX_WORDS = {};
-    ("ns mapp pipp cls parm imp run sav ask prev in out use get " +
+    ("ns mapp pipp cls parm imp run sav ask prev in out use get choice " +
      "pub pri pro itl ret thr brk ctn if els feh for whl try cth fin swi cas def " +
      "new row d b q p u n cm dt at where wth inc dec app prp pop pul all not as is to opt " +
      "or and nco eq neq lt gt lte gte ad sb mu dv mod ada sba mua dva mda " +
@@ -886,6 +886,82 @@
     var COMPOUND = { "+=": "ad", "-=": "sb", "*=": "mu", "/=": "dv", "%=": "mod",
                      "ada": "ad", "sba": "sb", "mua": "mu", "dva": "dv", "mda": "mod" };
 
+    /* Decision 18b: choice lines. Indented `choice name "Label"`
+       lines under a connector step (label optional — the name is
+       the button then); omitting them is what makes choices
+       optional. They attach to exactly one ask. in that step and
+       never sit inside a call: an in-call ask. is a free prompt
+       typed by the port, and carrying choices means pulling the
+       ask out into its own step first. The same lines under an
+       up-front parm ask render as the same picker in the run
+       form. A bracket block of choice lines after the step
+       (Decision 22) reads the same. */
+    function isAskNode(node) {
+      return !!node && node.t === "member" && node.obj && node.obj.t === "ident" && node.obj.name === "ask";
+    }
+    function collectAskNodes(node, inCall, out) {
+      if (!node || typeof node !== "object") return out;
+      if (Array.isArray(node)) { node.forEach(function (n) { collectAskNodes(n, inCall, out); }); return out; }
+      if (isAskNode(node)) { out.push({ node: node, inCall: !!inCall }); return out; }
+      if (node.t === "call") {
+        collectAskNodes(node.callee, inCall, out);
+        (node.args || []).forEach(function (a) { collectAskNodes(a.value, true, out); });
+        return out;
+      }
+      Object.keys(node).forEach(function (k) {
+        if (k === "askChoices" || k === "choices") return;
+        collectAskNodes(node[k], inCall, out);
+      });
+      return out;
+    }
+    function parseChoiceLine(L) {
+      var toks = L.toks;
+      var nameTok = toks[1];
+      if (!nameTok || nameTok.type !== "word")
+        throw CSError("A choice line reads: choice <name> \"Label\" — the name is the value the picker returns, the label is optional button text (choice keep \"Keep valid only\", or just choice keep)", L.lineNo,
+          { stage: "check", token: nameTok ? nameTok.value : "choice", col: nameTok ? nameTok.col : null,
+            expected: "choice <name> with an optional \"Label\"", found: "'" + L.raw + "'",
+            hint: "Choices sit indented under their connector step: decision = auto.decision ?? ask.review, then choice keep / choice fix / choice stop below it." });
+      var label = nameTok.value;
+      if (toks.length > 2) {
+        if (toks.length === 3 && toks[2].type === "str") label = toks[2].value;
+        else throw CSError("A choice line reads: choice " + nameTok.value + " \"Label\" — after the name only an optional quoted label can follow", L.lineNo,
+          { stage: "check", token: toks[2].value, col: toks[2].col, expected: "an optional quoted label", found: "'" + toks[2].value + "'",
+            hint: "Write choice " + nameTok.value + " \"Button text\", or choice " + nameTok.value + " alone to show the name." });
+      }
+      return { name: nameTok.value, label: label, line: L.lineNo };
+    }
+    function checkChoiceNames(choices) {
+      var seen = {};
+      choices.forEach(function (c) {
+        if (seen[c.name])
+          throw CSError("Choice '" + c.name + "' is defined twice under this step — each choice name appears once, because the picker returns the name", c.line,
+            { stage: "check", token: c.name, hint: "Rename one of the '" + c.name + "' choices." });
+        seen[c.name] = true;
+      });
+    }
+    /* Attach parsed choice lines to a statement, enforcing the
+       connector-step rule. Returns the statement. */
+    function attachChoices(stmt, choices) {
+      if (!choices.length) return stmt;
+      checkChoiceNames(choices);
+      var asks = stmt.t === "assign" ? collectAskNodes(stmt.expr, false, []) : [];
+      if (!asks.length)
+        throw CSError("Choice lines attach only to a connector step — a step whose value reads ask.name, like decision = auto.decision ?? ask.review with choice lines indented under it (Decision 18b). This step has no ask., so there is nothing for the choices to pick between.", choices[0].line,
+          { stage: "check", token: "choice", expected: "choice lines under a step reading ask.name", found: "choice lines under a step with no ask.",
+            hint: "Add the ask to the step (decision = auto.decision ?? ask.review), or remove the choice lines for a free prompt." });
+      if (asks.some(function (a) { return a.inCall; }))
+        throw CSError("Choice lines cannot attach to an ask. inside a call — an in-call ask. is a free prompt typed by the port it fills. Pull the ask out into its own connector step first, then pass the result in: str decision = ask.decision with the choice lines under it, then stepOne = MyMapp(decision: decision) (Decision 18b).", choices[0].line,
+          { stage: "check", token: "choice", expected: "the ask. in its own connector step, choices under that step", found: "ask. as a call argument with choice lines",
+            hint: "Pull the ask out: str decision = ask.decision, choice lines under it, then pass decision into the call." });
+      if (asks.length > 1)
+        throw CSError("Choice lines attach to exactly one ask. — this step reads " + asks.length + " asks (" + asks.map(function (a) { return "ask." + a.node.name; }).join(", ") + "), so the choices would be ambiguous. Give each ask its own connector step.", choices[0].line,
+          { stage: "check", token: "choice", hint: "One connector step per ask that carries choices." });
+      stmt.choices = choices;
+      asks[0].node.askChoices = choices;
+      return stmt;
+    }
+
     function parseBlock(lines, idx, indent) {
       var stmts = [];
       while (idx < lines.length) {
@@ -952,6 +1028,11 @@
       var L = lines[idx], toks = headerToks(L), t0 = toks[0];
       var w0 = t0 && t0.type === "word" ? t0.value : null;
 
+      if (w0 === "choice") {
+        throw CSError("A choice line sits indented under its connector step — decision = auto.decision ?? ask.review, then choice keep \"Keep valid only\" below it (Decision 18b). Here it has no step above it to attach to: choices never sit inside a call, and a step with no ask. takes no choices.", L.lineNo,
+          { stage: "check", token: "choice", col: t0.col, expected: "choice lines indented under a step reading ask.name", found: "a choice line on its own",
+            hint: "Indent the choice lines one level under the connector step, or pull an in-call ask. out into its own step first." });
+      }
       if (L.blockClose || soleBlockOpen(L) || w0 === "els" || w0 === "cth" || w0 === "fin" ||
           w0 === "cas" || w0 === "def" || w0 === "get") {
         var stray = L.toks[0];
@@ -1113,7 +1194,29 @@
         return { stmt: { t: "swi", expr: sexpr, cases: cases, defBlock: defBlock, line: L.lineNo }, next: j };
       }
       var stmt = parseStatementFromToks(toks, L.lineNo);
-      return { stmt: stmt, next: idx + 1 };
+      /* Decision 18b: choice lines indented under this step (or
+         in a bracket block after it, Decision 22) attach to its
+         ask. — attachChoices enforces the connector-step rule,
+         including the choice-in-call refusal. */
+      var choices = [], cnext = idx + 1;
+      if (L.blockOpen) {
+        while (cnext < lines.length && !lines[cnext].blockClose) {
+          if (!(lines[cnext].toks[0] && lines[cnext].toks[0].type === "word" && lines[cnext].toks[0].value === "choice"))
+            throw CSError("A bracket block after a connector step holds choice lines — '" + lines[cnext].raw + "' is not one. Write choice keep \"Keep valid only\" lines, or indent the choices under the step without brackets (Decision 18b).", lines[cnext].lineNo,
+              { stage: "check", token: lines[cnext].toks[0] ? lines[cnext].toks[0].value : null, expected: "choice <name> \"Label\"", found: "'" + lines[cnext].raw + "'" });
+          choices.push(parseChoiceLine(lines[cnext]));
+          cnext++;
+        }
+        if (cnext < lines.length) cnext++; /* the closer */
+      } else {
+        while (cnext < lines.length && lines[cnext].indent === indent + 1 &&
+               lines[cnext].toks[0] && lines[cnext].toks[0].type === "word" && lines[cnext].toks[0].value === "choice") {
+          choices.push(parseChoiceLine(lines[cnext]));
+          cnext++;
+        }
+      }
+      if (choices.length) attachChoices(stmt, choices);
+      return { stmt: stmt, next: cnext };
     }
 
     function parseStatementFromToks(toks, lineNo) {
@@ -1344,13 +1447,27 @@
             parm.runs.push({ call: call, line: L.lineNo });
           } else if (w === "sav") {
             parm.savs.push(L.raw.replace(/^sav\s+/i, ""));
+          } else if (w === "choice") {
+            throw CSError("A choice line sits indented under its ask line — name = ask \"Prompt\", then choice keep \"Keep valid only\" below it (Decision 18b)", L.lineNo,
+              { stage: "check", token: "choice", hint: "Indent the choice lines under the parm ask they belong to." });
           } else if (tk[1] && tk[1].value === "ask" && (tk[0].type === "word")) {
             /* not a parm line form */
             throw CSError("Unrecognised parm line", L.lineNo);
           } else if (tk.length >= 3 && tk[1].type === "word" && tk[1].value === "=" || tk.length >= 3 && tk[1].type === "sym" && tk[1].value === "=" || tk.length >= 3 && tk[1].type === "word" && tk[1].value === "as") {
             if (tk[2].type === "word" && tk[2].value === "ask") {
               if (!tk[3] || tk[3].type !== "str") throw CSError("An ask reads: name = ask \"Prompt\"", L.lineNo);
-              parm.asks.push({ name: tk[0].value, prompt: tk[3].value, line: L.lineNo });
+              /* Decision 18b: the same choice lines work under an
+                 up-front parm ask — the run form renders the same
+                 picker, and the answer is the choice name. No
+                 choice lines means a free prompt, as before. */
+              var parmChoices = [];
+              while (i + 1 < lines.length && lines[i + 1].indent > L.indent &&
+                     lines[i + 1].toks[0] && lines[i + 1].toks[0].type === "word" && lines[i + 1].toks[0].value === "choice") {
+                i++;
+                parmChoices.push(parseChoiceLine(lines[i]));
+              }
+              checkChoiceNames(parmChoices);
+              parm.asks.push({ name: tk[0].value, prompt: tk[3].value, line: L.lineNo, choices: parmChoices.length ? parmChoices : null });
             } else {
               parm.values.push({ name: tk[0].value, expr: parseExprFrom(tk.slice(2), L.lineNo), line: L.lineNo });
             }
@@ -1880,6 +1997,114 @@
       }
       return false;
     }
+    /* Decision 18b: answer checking. The checker verifies the
+       prompt type fits the declaration; this verifies the answer
+       fits the prompt type — the same check in the paused-step
+       card (Resume stays gated until it passes), in the
+       interpreter when an answer is supplied, and in spirit in
+       the transpiled host helper's validation loop (Decision
+       23). With choices the answer is a choice name; without, a
+       free value parsed as the declared type. */
+    function coerceAskAnswer(raw, type, choices, line, name) {
+      var label = "ask." + (name || "value");
+      function bad(why) {
+        throw CSError(label + " answer " + (typeof raw === "string" ? "\"" + raw + "\"" : display(raw)) + " does not fit " + (choices && choices.length ? "its choices" : type || "any") + " — " + why, line || null,
+          { stage: "run", token: name || null, expected: choices && choices.length ? "one of: " + choices.map(function (c) { return c.name; }).join(", ") : "a " + (type || "any") + " value", found: typeof raw === "string" ? "\"" + raw + "\"" : display(raw) });
+      }
+      if (choices && choices.length) {
+        var hit = choices.filter(function (c) { return c.name === raw; })[0];
+        if (!hit) bad("pick one of: " + choices.map(function (c) { return c.name + " (" + c.label + ")"; }).join(", "));
+        return hit.name;
+      }
+      var t = String(type || "any");
+      var base = t.split(" ")[0];
+      if (base === "lst") {
+        var elem = t.slice(4) || "any";
+        var items = Array.isArray(raw) ? raw
+          : typeof raw === "string" ? raw.split("\n").map(function (x) { return x.trim(); }).filter(function (x) { return x !== ""; })
+          : bad("enter one item per line");
+        return items.map(function (x) { return coerceAskAnswer(x, elem, null, line, name); });
+      }
+      if (["int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg"].indexOf(base) >= 0) {
+        if (typeof raw === "number" && Math.floor(raw) === raw) return raw;
+        if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) return parseInt(raw.trim(), 10);
+        bad("enter a whole number");
+      }
+      if (["num", "dbl", "flt", "dec"].indexOf(base) >= 0) {
+        if (typeof raw === "number" && isFinite(raw)) return raw;
+        if (typeof raw === "string" && raw.trim() !== "" && isFinite(Number(raw))) return Number(raw);
+        bad("enter a number");
+      }
+      if (base === "bln" || base === "bool") {
+        if (typeof raw === "boolean") return raw;
+        if (typeof raw === "string" && /^(tru|true)$/i.test(raw.trim())) return true;
+        if (typeof raw === "string" && /^(fal|false)$/i.test(raw.trim())) return false;
+        bad("enter tru or fal");
+      }
+      if (base === "str" || base === "chr" || base === "any" || base === "obj" || base === "var" || base === "dyn") {
+        if (typeof raw === "string") return raw;
+        if (base !== "str" && base !== "chr" && raw !== null && raw !== undefined) return raw;
+        bad("enter text");
+      }
+      /* row / class type: a JSON object from the prompt, or an
+         already-built value supplied programmatically. */
+      var obj = raw;
+      if (typeof raw === "string") {
+        try { obj = JSON.parse(raw); } catch (e) { bad("enter a JSON object for this " + t + " value, like {\"name\": \"…\"}"); }
+      }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) bad("enter a JSON object for this " + t + " value");
+      if (t.indexOf(".") > 0 && t.indexOf(" ") < 0 && !obj.__cls) obj.__cls = t;
+      return obj;
+    }
+    /* Decision 18b runtime: evaluating ask.name. A value supplied
+       up front (a parm ask, collected at run start) is used as
+       before — same syntax, earlier timing. Otherwise, in a pipp,
+       the run pauses at this step: the pause error carries the
+       prompt (name, declared type, choices) and the answer key,
+       and resuming re-runs with the answer recorded under that
+       key. Pipps are pure and prev. is frozen, so the re-run
+       reaches the same step deterministically — the same replay
+       the loop-threshold Continue uses — and ?? short-circuiting
+       means the ask is only ever reached when the left side was
+       nul, so an auto-decided run never pauses. Inside a mapp
+       there is no mid-run prompt: a missing ask. there is an
+       error naming the up-front collection. */
+    function evalAsk(node, env, ctx) {
+      var name = node.name;
+      var type = node.askType || "any";
+      var choices = node.askChoices || null;
+      ctx.askLog = ctx.askLog || [];
+      function logAnswer(key, answer, source) {
+        if (ctx.askLog.some(function (a) { return a.key === key; })) return;
+        ctx.askLog.push({ key: key, name: name, type: type, choices: choices ? choices.map(function (c) { return c.name; }) : null,
+                          answer: cloneValue(answer), source: source, step: ctx.currentStepName || null,
+                          line: node.line || null, fileId: ctx.entryId || null });
+      }
+      if (ctx.ask && Object.prototype.hasOwnProperty.call(ctx.ask, name) && ctx.ask[name] !== undefined && ctx.ask[name] !== null) {
+        var supplied = coerceAskAnswer(ctx.ask[name], type, choices, node.line, name);
+        logAnswer("up-front|ask." + name, supplied, "up-front");
+        return supplied;
+      }
+      var key = (ctx.pippInstanceKey || ctx.entryId || "parm") + "|" + (ctx.entryId || "") + "|" + (node.line || 0) + "|ask." + name;
+      if (ctx.askAnswers && Object.prototype.hasOwnProperty.call(ctx.askAnswers, key)) {
+        var answered = coerceAskAnswer(ctx.askAnswers[key], type, choices, node.line, name);
+        logAnswer(key, answered, "connector");
+        return answered;
+      }
+      if (ctx.entryKind === "mapp")
+        throw CSError("ask." + name + " has no value — a mapp never prompts mid-run (Decision 18b), so its asks are collected up front: pin it in the parm (who = ask \"…\") or pull the decision into the calling pipp as a connector step (decision = auto.decision ?? ask." + name + ") and pass the result in.", node.line,
+          { stage: "run", token: name, hint: "Collect ask." + name + " at run start in the parm, or ask in the pipp and pass the answer to this mapp as a port." });
+      var e = CSError("Paused at ask." + name + " — this step needs a human " + (choices && choices.length ? "choice (" + choices.map(function (c) { return c.name; }).join(", ") + ")" : type + " value") + " before the run can continue (Decision 18b).", node.line,
+        { stage: "run", token: name, hint: "Answer in the paused-step card and Resume, or Stop the run. Nothing later has run yet." });
+      e.isAskPause = true;
+      e.ask = { key: key, name: name, type: type, choices: choices, line: node.line || null,
+                fileId: ctx.entryId || null, step: ctx.currentStepName || null };
+      e.trace = ctx.trace;
+      e.askLog = ctx.askLog;
+      e.exceptionLog = ctx.exceptionLog || [];
+      return (function () { throw e; })();
+    }
+
     /* ---------------- constructors (Decision 20) ----------------
        `new` always means "call a constructor of this class with
        these arguments"; what varies is which constructors the
@@ -2367,6 +2592,18 @@
             return null;
           }
           return cur === undefined ? null : cur;
+        }
+      }
+      /* Decision 18b: an ask. chain — ask.review, or a member read
+         off the answer (ask.card.name). The innermost ask. node
+         is the prompt; the rest reads off its answer. */
+      if (node.t === "member") {
+        var askChain = [], askCur = node;
+        while (askCur && askCur.t === "member" && !isAskNode(askCur)) { askChain.unshift(askCur.name); askCur = askCur.obj; }
+        if (isAskNode(askCur)) {
+          var askVal = evalAsk(askCur, env, ctx);
+          for (var ai = 0; ai < askChain.length; ai++) askVal = getMember(askVal, askChain[ai], node.line, ctx);
+          return askVal;
         }
       }
       switch (node.t) {
@@ -2898,6 +3135,11 @@
         case "ident": return T.types[e.name] || "any";
         case "member": {
           if (e.name === "len") return "int";
+          /* Decision 18b: an ask. types as its prompt type — the
+             declared type annotateAsks recorded on the node (str
+             when choices are defined: the picker returns the
+             choice name). */
+          if (isAskNode(e)) return e.askType || "any";
           var ot = inferCheckType(e.obj, T, entry, registry);
           if (ot === "str" && e.name === "parse") return "lst row";
           if (e.obj.t === "ident" && T.bundles[e.obj.name]) {
@@ -3260,6 +3502,103 @@
           default: return;
         }
       }
+      /* Decision 18b: the prompt type comes from the declaration.
+         annotateAsks walks an expression with the type its value
+         must fit — the typed variable / out port for a connector
+         step (int iterationCount = count ?? ask.iterationCount
+         prompts for an int), the port type for an in-call ask.
+         (typed by the mapp's port declaration, no annotation in
+         the argument) — and records it on each ask. node as
+         askType, with askChoices when choice lines attached.
+         Choices return the choice name, so a choices ask is str
+         and a declaration it cannot fit is a check error. The
+         interpreter and the transpiler read the same annotation,
+         so all three prompt for the same type. */
+      function annotateAsks(e, expected) {
+        if (!e || typeof e !== "object") return;
+        if (Array.isArray(e)) { e.forEach(function (x) { annotateAsks(x, expected); }); return; }
+        if (isAskNode(e)) {
+          if (e.askChoices && e.askChoices.length) {
+            e.askType = "str";
+            if (expected && !typesFit(expected, "str"))
+              checkFail("ask." + e.name + " has choices (" + e.askChoices.map(function (c) { return c.name; }).join(", ") + "), so its answer is the chosen choice's name — a str — but this step is declared " + expected + ". Declare it str, or remove the choice lines for a free " + expected + " prompt (Decision 18b).", e.line, e.name,
+                "With choices the picker returns the choice name; without them the prompt asks for a free " + expected + " value.");
+          } else {
+            e.askType = expected || e.askType || "any";
+          }
+          return;
+        }
+        switch (e.t) {
+          case "bin": {
+            if (e.op === "nco") {
+              var lt = inferCheckType(e.l, T, entry, registry), rt2 = inferCheckType(e.r, T, entry, registry);
+              annotateAsks(e.l, expected || (rt2 !== "any" && rt2 !== "nul" ? rt2 : null));
+              annotateAsks(e.r, expected || (lt !== "any" && lt !== "nul" && lt !== "bundle" ? lt : null));
+            } else if (["sb", "mu", "dv", "mod"].indexOf(e.op) >= 0) {
+              annotateAsks(e.l, "num"); annotateAsks(e.r, "num");
+            } else if (["eq", "neq", "lt", "gt", "lte", "gte"].indexOf(e.op) >= 0) {
+              var ot2 = inferCheckType(e.r, T, entry, registry), ot3 = inferCheckType(e.l, T, entry, registry);
+              annotateAsks(e.l, ot2 !== "any" ? ot2 : null);
+              annotateAsks(e.r, ot3 !== "any" ? ot3 : null);
+            } else if (e.op === "and" || e.op === "or") {
+              annotateAsks(e.l, "bln"); annotateAsks(e.r, "bln");
+            } else if (e.op === "ad") {
+              annotateAsks(e.l, expected); annotateAsks(e.r, expected);
+            } else { annotateAsks(e.l, null); annotateAsks(e.r, null); }
+            return;
+          }
+          case "call": {
+            annotateAsks(e.callee, null);
+            var ce2 = resolveCheckCall(e, T, entry, registry);
+            var overloads = ce2 && ce2.overloads ? ce2.overloads : (ce2 ? [ce2] : []);
+            var posIdx = 0;
+            e.args.forEach(function (a) {
+              var portType = null;
+              overloads.forEach(function (ov) {
+                var p = null;
+                if (a.name) ov.inPorts.forEach(function (pp) { if (pp.name === a.name) p = pp; });
+                else p = ov.inPorts[posIdx] || null;
+                if (p && (!portType || portType === p.type)) portType = p.type;
+                else if (p) portType = "any";
+              });
+              if (!a.name) posIdx++;
+              annotateAsks(a.value, portType);
+            });
+            return;
+          }
+          case "new": {
+            var cls2 = registry[e.classId];
+            var npos = 0;
+            e.args.forEach(function (a) {
+              var ft = null;
+              if (cls2 && cls2.kind === "cls") {
+                var fld2 = null;
+                if (a.name) cls2.fields.forEach(function (f) { if (f.name === a.name) fld2 = f; });
+                else fld2 = cls2.fields[npos] || null;
+                if (fld2) ft = fld2.type;
+              }
+              if (!a.name) npos++;
+              annotateAsks(a.value, ft);
+            });
+            return;
+          }
+          case "list": {
+            var elem = expected && expected.indexOf("lst ") === 0 ? expected.slice(4) : null;
+            e.items.forEach(function (x) { annotateAsks(x, elem); });
+            return;
+          }
+          case "cast": annotateAsks(e.expr, "str"); return;
+          case "not": annotateAsks(e.e, "bln"); return;
+          case "neg": annotateAsks(e.e, "num"); return;
+          case "member": case "index": annotateAsks(e.obj, null); if (e.idx) annotateAsks(e.idx, "int"); return;
+          case "rowlit": e.fields.forEach(function (f) { annotateAsks(f.value, null); }); return;
+          case "wth": annotateAsks(e.obj, null); e.changes.forEach(function (c) { annotateAsks(c.value, null); }); return;
+          case "where": annotateAsks(e.obj, null); annotateAsks(e.value, null); return;
+          default:
+            ["expr", "e", "obj"].forEach(function (k) { if (e[k]) annotateAsks(e[k], null); });
+            return;
+        }
+      }
       function snapshotT() {
         var snap = { types: {}, bundles: {}, declared: {} };
         ["types", "bundles", "declared"].forEach(function (k) {
@@ -3282,6 +3621,7 @@
           if (st.t === "assign") {
             if (st.name === "prev" || st.name === "ask" || st.name === "parm" || st.name === "in")
               checkFail("'" + st.name + "' is a source, not a variable — it cannot be assigned to. prev. reads the previous run, ask. / parm. / in. read run inputs (Decision 14).", st.line, st.name);
+            annotateAsks(st.expr, st.declType || T.declared[st.name] || null);
             checkExpr(st.expr, scopes, inLoop);
             var rt = inferCheckType(st.expr, T, entry, registry);
             var decl = st.declType || T.declared[st.name] || null;
@@ -3353,20 +3693,21 @@
                 "brk / ctn stay available in mapp loops; pipp loops exit by condition so the turn record stays complete.");
             return;
           }
-          if (st.t === "if") { st.arms.forEach(function (a) { checkExpr(a.cond, scopes, inLoop); walk(a.block, scopes, inLoop); }); walk(st.elseBlock, scopes, inLoop); return; }
+          if (st.t === "if") { st.arms.forEach(function (a) { annotateAsks(a.cond, "bln"); checkExpr(a.cond, scopes, inLoop); walk(a.block, scopes, inLoop); }); walk(st.elseBlock, scopes, inLoop); return; }
           if (st.t === "try") {
             walk(st.block, scopes, inLoop);
             if (st.catchName) { scopes[scopes.length - 1][st.catchName] = true; T.types[st.catchName] = "str"; }
             walk(st.catchBlock, scopes, inLoop); walk(st.finBlock, scopes, inLoop); return;
           }
-          if (st.t === "swi") { checkExpr(st.expr, scopes, inLoop); st.cases.forEach(function (c) { checkExpr(c.value, scopes, inLoop); walk(c.block, scopes, inLoop); }); walk(st.defBlock, scopes, inLoop); return; }
+          if (st.t === "swi") { annotateAsks(st.expr, null); checkExpr(st.expr, scopes, inLoop); st.cases.forEach(function (c) { checkExpr(c.value, scopes, inLoop); walk(c.block, scopes, inLoop); }); walk(st.defBlock, scopes, inLoop); return; }
           if (st.t === "listop" || st.t === "dynassign") {
             checkIdent(st.name, st.line, scopes);
             if (st.idx) checkExpr(st.idx, scopes, inLoop);
+            annotateAsks(st.expr, null);
             checkExpr(st.expr, scopes, inLoop);
             return;
           }
-          ["expr", "idx", "values"].forEach(function (k) { if (st[k]) checkExpr(st[k], scopes, inLoop); });
+          ["expr", "idx", "values"].forEach(function (k) { if (st[k]) { annotateAsks(st[k], null); checkExpr(st[k], scopes, inLoop); } });
         });
       }
       var rootFrame = {};
@@ -3449,6 +3790,8 @@
                   instancePath: instancePath, pippInstanceKey: instanceKey,
                   getPrev: ctx.getPrev, putPrev: ctx.putPrev,
                   freshPrev: false, loopAllowance: ctx.loopAllowance || {},
+                  askAnswers: ctx.askAnswers || {}, askLog: ctx.askLog || (ctx.askLog = []),
+                  exceptionLog: ctx.exceptionLog || (ctx.exceptionLog = []), stepSkips: ctx.stepSkips || {},
                   instances: ctx.instances || (ctx.instances = []),
                   currentStepName: null, iterationRecord: null, loopLabelStack: [], loopSeq: 0,
                   /* For "did you mean…?" suggestions: the names this
@@ -3697,18 +4040,83 @@
       return;
     }
 
+    /* Decision 18a: pause-on-exception is runner policy, not pipp
+       syntax — nobody writes it in the pipp. A pipp step that
+       throws pauses the run with retry / skip-and-continue /
+       stop, instead of simply failing. Retry re-runs (the user
+       may have fixed the mapp meanwhile; a deterministic failure
+       pauses again). Skip is recorded under the step's key and
+       the re-run gives the step nul artifacts — a call step's
+       bundle with every out port nul, so downstream
+       auto.decision ?? ask.review still works; a downstream step
+       that cannot cope throws and pauses in its turn. Stop ends
+       the run. The dialog answer is recorded in the run record
+       (exceptionLog here, the UI's dialog log for retry/stop).
+       Check/parse errors never pause — the code must be fixed —
+       and neither do the ask pause (18b, a deliberate step) or
+       the loop threshold (its own Stop / Continue). */
+    function stepPauseKey(ctx, stmt, name) {
+      return (ctx.pippInstanceKey || ctx.entryId || "parm") + "|" + (ctx.entryId || "") + "|" + name + "|" + (stmt.line || 0);
+    }
+    function isPausableStep(ctx) {
+      return ctx.entryKind === "pipp" && ctx.topLevel && !ctx.iterationRecord;
+    }
+    function maybeStepPause(e, ctx, stmt, name, target) {
+      if (!isPausableStep(ctx)) return e;
+      if (!e || e.isAskPause || e.isLoopThreshold || e.isStepPause) return e;
+      if (e instanceof RetSignal || e instanceof BrkSignal || e instanceof CtnSignal) return e;
+      if (e.stage === "check" || e.stage === "parse") return e;
+      e.isStepPause = true;
+      e.stepKey = stepPauseKey(ctx, stmt, name);
+      e.stepName = name;
+      e.stepTarget = target || null;
+      e.trace = ctx.trace;
+      e.askLog = ctx.askLog || [];
+      e.exceptionLog = ctx.exceptionLog || [];
+      return e;
+    }
+    function skippedStepValue(stmt, ctx) {
+      if (!stmt.expr || stmt.expr.t !== "call") return null;
+      var parts = flattenCallee(stmt.expr.callee), entry = null;
+      if (parts) {
+        if (parts.length >= 3) entry = ctx.registry[parts.slice(-3).join(".")] || null;
+        if (!entry && parts.length >= 2) entry = ctx.registry[parts.slice(-2).join(".")] || null;
+        if (!entry && parts.length === 1) {
+          var uq = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
+          if (uq.id) entry = ctx.registry[uq.id] || null;
+        }
+      }
+      if (!entry || entry.kind === "cls") return null;
+      var bundle = {};
+      entry.outPorts.forEach(function (p) { bundle[p.name] = stmt.expr.all ? [] : null; });
+      return bundle;
+    }
+    function logStepSkip(ctx, stmt, name, target) {
+      ctx.exceptionLog = ctx.exceptionLog || [];
+      var key = stepPauseKey(ctx, stmt, name);
+      if (ctx.exceptionLog.some(function (x) { return x.key === key && x.action === "skip"; })) return;
+      var rec = ctx.stepSkips && ctx.stepSkips[key];
+      ctx.exceptionLog.push({ key: key, step: name, target: target || null, action: "skip",
+                              error: rec && rec.error ? rec.error : "", line: stmt.line || null, fileId: ctx.entryId || null });
+    }
+
     function execStmt(stmt, env, ctx) {
       switch (stmt.t) {
         case "assign": {
-          var isStep = ctx.topLevel && stmt.expr.t === "call";
-          var rec = null;
+          /* Decision 18b: a connector step (an ask. in a pipp top-
+             level assign) is a step on the bench like a call step,
+             so it traces — paused while it waits for its answer. */
+          var isConnector = ctx.topLevel && ctx.entryKind === "pipp" && collectAskNodes(stmt.expr, false, []).length > 0;
+          var isStep = ctx.topLevel && (stmt.expr.t === "call" || isConnector);
+          var rec = null, stepTargetName = null;
           if (isStep) {
-            var parts = flattenCallee(stmt.expr.callee);
+            var parts = stmt.expr.t === "call" ? flattenCallee(stmt.expr.callee) : null;
             /* Decision 9: an unqualified step call is labelled
                with the full name it resolved to (own namespace,
                then the default), so run records and artifacts
                name the file that actually ran. */
-            var stepTarget = parts ? parts.slice(-2).join(".") : "call";
+            var stepTarget = parts ? parts.slice(-2).join(".") : isConnector ? "ask" : "call";
+            stepTargetName = stepTarget;
             if (parts && parts.length === 1) {
               var uqStep = resolveUnqualified(ctx.registry, parts[0], ctx.currentNs || null);
               if (uqStep.id) stepTarget = uqStep.id;
@@ -3734,8 +4142,19 @@
             ctx.iterationRecord.steps.push(iterRec);
           }
           try {
+            /* Decision 18a skip: this step was skipped at the
+               pause dialog — its artifacts are nul and the run
+               continues past it. */
+            if (isPausableStep(ctx) && ctx.stepSkips && ctx.stepSkips[stepPauseKey(ctx, stmt, stmt.name)]) {
+              var skippedVal = skippedStepValue(stmt, ctx);
+              env[stmt.name] = skippedVal;
+              if (rec) { rec.status = "skipped"; rec.outputs = skippedVal; }
+              if (iterRec) { iterRec.status = "skipped"; iterRec.outputs = cloneValue(skippedVal); }
+              logStepSkip(ctx, stmt, stmt.name, stepTargetName);
+              return;
+            }
             var stepCtx = ctx;
-            if (stmt.expr.t === "call") {
+            if (stmt.expr.t === "call" || isConnector) {
               stepCtx = {};
               Object.keys(ctx).forEach(function (k) { stepCtx[k] = ctx[k]; });
               stepCtx.currentStepName = stmt.name;
@@ -3757,7 +4176,8 @@
             if (rec) { rec.status = "done"; rec.outputs = v; }
             if (iterRec) { iterRec.status = "done"; iterRec.outputs = cloneValue(v); }
           } catch (e) {
-            if (rec) { rec.status = "failed"; rec.error = e; }
+            e = maybeStepPause(e, ctx, stmt, stmt.name, stepTargetName);
+            if (rec) { rec.status = (e.isAskPause || e.isStepPause) ? "paused" : "failed"; rec.error = e; }
             if (iterRec) { iterRec.status = "failed"; iterRec.error = e; }
             throw e;
           }
@@ -3817,7 +4237,21 @@
           return;
         }
         case "feh": {
-          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
+          if (ctx.entryKind === "pipp") {
+            /* Decision 18a: a loop step that throws pauses like
+               any step (the threshold keeps its own Stop /
+               Continue); skipping it gives the named loop an
+               empty turn record and continues. */
+            var loopStepName = stmt.loopName || stmt.t;
+            if (isPausableStep(ctx) && ctx.stepSkips && ctx.stepSkips[stepPauseKey(ctx, stmt, loopStepName)]) {
+              if (stmt.loopName) env[stmt.loopName] = [];
+              logStepSkip(ctx, stmt, loopStepName, "loop");
+              return;
+            }
+            try { execPippLoop(stmt, env, ctx); }
+            catch (e) { throw maybeStepPause(e, ctx, stmt, loopStepName, "loop"); }
+            return;
+          }
           var list = evalExpr(stmt.list, env, ctx);
           if (!Array.isArray(list)) throw CSError("feh loops over a list — got a " + typeName(list), stmt.line);
           var had = Object.prototype.hasOwnProperty.call(env, stmt.varName), old = env[stmt.varName];
@@ -3831,7 +4265,21 @@
           return;
         }
         case "for": {
-          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
+          if (ctx.entryKind === "pipp") {
+            /* Decision 18a: a loop step that throws pauses like
+               any step (the threshold keeps its own Stop /
+               Continue); skipping it gives the named loop an
+               empty turn record and continues. */
+            var loopStepName = stmt.loopName || stmt.t;
+            if (isPausableStep(ctx) && ctx.stepSkips && ctx.stepSkips[stepPauseKey(ctx, stmt, loopStepName)]) {
+              if (stmt.loopName) env[stmt.loopName] = [];
+              logStepSkip(ctx, stmt, loopStepName, "loop");
+              return;
+            }
+            try { execPippLoop(stmt, env, ctx); }
+            catch (e) { throw maybeStepPause(e, ctx, stmt, loopStepName, "loop"); }
+            return;
+          }
           execStmt(stmt.init, env, ctx);
           var guard = 0;
           while (truthy(evalExpr(stmt.cond, env, ctx))) {
@@ -3844,7 +4292,21 @@
           return;
         }
         case "whl": {
-          if (ctx.entryKind === "pipp") { execPippLoop(stmt, env, ctx); return; }
+          if (ctx.entryKind === "pipp") {
+            /* Decision 18a: a loop step that throws pauses like
+               any step (the threshold keeps its own Stop /
+               Continue); skipping it gives the named loop an
+               empty turn record and continues. */
+            var loopStepName = stmt.loopName || stmt.t;
+            if (isPausableStep(ctx) && ctx.stepSkips && ctx.stepSkips[stepPauseKey(ctx, stmt, loopStepName)]) {
+              if (stmt.loopName) env[stmt.loopName] = [];
+              logStepSkip(ctx, stmt, loopStepName, "loop");
+              return;
+            }
+            try { execPippLoop(stmt, env, ctx); }
+            catch (e) { throw maybeStepPause(e, ctx, stmt, loopStepName, "loop"); }
+            return;
+          }
           var g2 = 0;
           while (truthy(evalExpr(stmt.cond, env, ctx))) {
             if (++g2 > (stmt.maxExpr ? Math.max(1, Math.floor(evalExpr(stmt.maxExpr, env, ctx)) || 200000) : 200000)) throw CSError("Loop ran " + g2.toLocaleString("en-US") + " times — stopped it at its limit", stmt.line);
@@ -3929,6 +4391,8 @@
                   getPrev: overrides.getPrev || (prevStore ? prevStore.get : null),
                   putPrev: overrides.putPrev || (prevStore ? prevStore.put : null),
                   freshPrev: !!overrides.freshPrev, loopAllowance: overrides.loopAllowance || {},
+                  askAnswers: overrides.askAnswers || {}, askLog: [], exceptionLog: [],
+                  stepSkips: overrides.stepSkips || {},
                   instances: [], instancePath: [], pippInstanceKey: null, currentStepName: null };
       for (i = 0; i < parm.values.length; i++) {
         values[parm.values[i].name] = evalExpr(parm.values[i].expr, baseEnv(), ctx);
@@ -3938,6 +4402,7 @@
         var av = overrides.asks ? overrides.asks[ak.name] : undefined;
         if (av === undefined || av === null)
           throw CSError("This run needs a value for \"" + ak.prompt + "\" — human inputs are collected at the start, in the form", ak.line);
+        if (ak.choices) av = coerceAskAnswer(av, "str", ak.choices, ak.line, ak.name);
         asks[ak.name] = av; values[ak.name] = av;
       }
       var results = [];
@@ -3954,10 +4419,11 @@
         }
         var out;
         try { out = evalExpr(runLine.call, baseEnv(), ctx); }
-        catch (e) { e.trace = ctx.trace; e.instances = ctx.instances; throw e; }
+        catch (e) { e.trace = ctx.trace; e.instances = ctx.instances; e.askLog = ctx.askLog; e.exceptionLog = ctx.exceptionLog; throw e; }
         ctx.freshPrev = false;
         var entry = registry[target];
         results.push({ target: target, outPorts: entry ? entry.outPorts : Object.keys(out).map(function (k) { return { name: k, type: "any" }; }), bundle: out });
       }
-      return { results: results, trace: ctx.trace, savs: parm.savs, parmName: parm.name, warnings: ctx.warnings, instances: ctx.instances };
+      return { results: results, trace: ctx.trace, savs: parm.savs, parmName: parm.name, warnings: ctx.warnings, instances: ctx.instances,
+               askLog: ctx.askLog, exceptionLog: ctx.exceptionLog };
     }

@@ -192,7 +192,19 @@
        demo.Counter.add rides along as an extra bundle file. */
     { key: "demo_play_game", id: "demo.play_game", name: "demo_play_game: shipped named-loop game returns total 12 in 3 turns", args: { moves: [3, 4, 5] }, prevKey: "demo.play_game",
       extra: ["ns demo Counter\nmapp add\n  in int step\n  out demo.Counter next\n  next = ths wth total as ths.total + step\n  next = next wth turns as ths.turns + 1\n  ret\n"],
-      short: function (v) { return "final total = " + v.final.total + ", turns_played = " + v.turns_played; } }
+      short: function (v) { return "final total = " + v.final.total + ", turns_played = " + v.turns_played; } },
+    /* Decision 18b, executed: cards.auto_review — keep with no
+       bad cards, nul when a human must decide. */
+    { key: "auto_review", id: "cards.auto_review", name: "auto_review: no bad cards returns \u201ckeep\u201d", args: { bad: [] }, single: "decision",
+      short: function (v) { return "decision = " + JSON.stringify(v); } },
+    /* Decisions 18b + 23, executed: the shipped
+       check_deck_review on a clean deck — auto decides keep, so
+       the connector ask never prompts, in the interpreter and in
+       the executed JavaScript (whose ask host is emitted but, by
+       ?? short-circuit, never called). The bad-deck pause is
+       covered by the golden tests and external drivers. */
+    { key: "check_deck_review_clean", id: "cards.check_deck_review", name: "check_deck_review: clean deck auto-decides keep, no prompt", args: { deck: "name,cost,text,art\nEmber Drake,3,Deal 2 damage.,ember.png\nGlass Knight,4,Shimmers.,glass.png" }, prevKey: "cards.check_deck_review",
+      short: function (v) { return "decision = " + JSON.stringify(v.decision) + ", total = " + v.total; } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",
