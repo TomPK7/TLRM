@@ -77,7 +77,33 @@ function portKind(p) {
   if (p.type.indexOf("lst") === 0) { var e = p.type.split(" ")[1] || "any"; return { kind: "lst", elemKind: e === "row" ? "row" : "scalar" }; }
   if (p.type === "row") return { kind: "row" };
   if (p.type === "str") return { kind: "str" };
+  /* A class-typed port is an instance (the map/dict/dynamic
+     representation), not a scalar: member reads/writes on it
+     emit as field access, exactly as on ths. */
+  if (p.type.indexOf(".") > 0 || /^[A-Z]/.test(p.type)) return { kind: "cls", clsId: p.type };
   return { kind: "scalar" };
+}
+/* Copy-in purity (Dec 13, 2026): a mutable in-port type — list,
+   row, dict, any/obj, or a class type (dotted or bare) — is
+   deep-copied at the top of the generated function, exactly as
+   the interpreter copies it in invoke, so generated code may
+   mutate instances/lists/rows in scope without touching the
+   caller's value. Scalars are not copied. The COPY_HELP helper
+   is emitted only when a file actually copies something (a
+   mutable in port / receiver, a mutable ask. answer, a parm.
+   read, or a prev. read), like PREV_HELP / ASK_HELP. */
+function mutablePortType(type) {
+  var base = String(type || "any").split(" ")[0];
+  if (base === "lst" || base === "row" || base === "dct" || base === "any" || base === "obj" || base === "var" || base === "dyn") return true;
+  if (base.indexOf(".") > 0) return true;
+  if (/^[A-Z]/.test(base)) return true;
+  return false;
+}
+function copyInWrap(expr, type, lang) {
+  if (lang === "py") return "cs_copy_in(" + expr + ")";
+  if (lang === "js") return "csCopyIn(" + expr + ")";
+  if (lang === "java") return "(" + tType(type || "any", "java") + ") CsCopy.copyIn(" + expr + ")";
+  return "CsCopy.CopyIn(" + expr + ")";
 }
 function Em(lang) { this.lang = lang; this.lines = []; }
 Em.prototype.add = function (text, csLine, ind) {
@@ -659,11 +685,20 @@ function emitE(node, ctx) {
          only reached when evaluation reaches it, so a ?? right
          side prompts only when the left was nul. parm. / in.
          keep their up-front bag reads. */
-      if (isAskNode(node)) return askEmit(node, ctx);
+      if (isAskNode(node)) {
+        var askE = askEmit(node, ctx);
+        /* Copy-in: a mutable ask. answer is deep-copied into
+           scope, like an in port (Dec 13, 2026). */
+        return mutablePortType(node.askType || "any") ? copyInWrap(askE, node.askType || "any", lang) : askE;
+      }
       if (node.obj.t === "ident" && (node.obj.name === "ask" || node.obj.name === "parm" || node.obj.name === "in")) {
-        if (lang === "py") return node.obj.name + "[" + JSON.stringify(name) + "]";
-        if (lang === "java") return node.obj.name + ".get(" + JSON.stringify(name) + ")";
-        return objE + "." + name;
+        var bagE = lang === "py" ? node.obj.name + "[" + JSON.stringify(name) + "]"
+          : lang === "java" ? node.obj.name + ".get(" + JSON.stringify(name) + ")"
+          : objE + "." + name;
+        /* Copy-in: parm. / in. values are deep-copied into scope
+           (their type is not declared here, so the copy helper
+           passes scalars through unchanged). */
+        return (node.obj.name === "parm" || node.obj.name === "in") ? copyInWrap(bagE, "any", lang) : bagE;
       }
       /* A single-out call returns the bare value, so reading its
          sole out port off the call itself (s.add(step: m).next)
@@ -704,6 +739,15 @@ function emitE(node, ctx) {
          from a one-out mapp is just lab. */
       if (objEnv && objEnv.kind === "bundle" && objEnv.single && objEnv.single === name) return objE;
       var memberClsId = clsOfEnv(objEnv);
+      if (!memberClsId || !(ctx.registry || {})[memberClsId]) {
+        /* A bare class type (in GameState state) or a nested
+           container (state.players[0].name): resolve the
+           container's declared type through the namespace chain
+           so the field read emits as map/dict access in every
+           target, not a .field the representation does not have. */
+        var objClsEntry = resolveClassEntry(ctx.registry || {}, typeOfExpr(node.obj, ctx), ctx.file ? ctx.file.ns : null);
+        if (objClsEntry) memberClsId = objClsEntry.id;
+      }
       if (memberClsId) {
         var clsFile = ctx.registry[memberClsId];
         if (clsFile && clsFile.kind === "cls") {
@@ -1692,6 +1736,53 @@ function emitStmt(stmt, em, ctx, ind) {
         return;
       }
       iaHelper();
+      return;
+    }
+    case "fieldassign": {
+      /* Field assignment (Dec 13, 2026): obj.field as v sets the
+         field in place on the same instance/row representation
+         the member read uses — JS object .name, Python dict
+         ["name"], C# Dictionary/dynamic ["name"], Java Map
+         .put("name", v) — nested through indexes
+         (gameState.players[i].name as v) because the container
+         is just the emitted target expression. The checker has
+         already validated a declared field and its type where
+         the container type is known (checkDeclaredTypes runs
+         before emission); the value converts to the declared
+         field type in Java/C# like an index-assignment element.
+         prev. / ask. / parm. / in. roots and .len refuse,
+         matching the checker and interpreter. A multi-out
+         bundle variable is a record/tuple in Java/Python/C# —
+         immutable there — so setting a field on it is a
+         transpile-time error naming the fix (read the port into
+         a variable first); JS bundles are objects and set
+         natively, as the interpreter's bundle row does. */
+      var faLabel3 = targetLabel(stmt.target);
+      var faRoot3 = targetRootName(stmt.target);
+      if (faRoot3 === "prev")
+        throw CSError("Transpiler: prev. is the frozen previous-run snapshot — '" + faLabel3 + " as …' cannot change it. Copy the value into a variable first, set the field there, and return it as this run's artifact", stmt.line);
+      if (faRoot3 === "ask" || faRoot3 === "parm" || faRoot3 === "in")
+        throw CSError("Transpiler: '" + faLabel3 + " as …' sets a field on an input — " + faRoot3 + ". values are read, not changed. Copy it into a variable first, set fields on the copy, and return that", stmt.line);
+      if (stmt.target.name === "len")
+        throw CSError("Transpiler: '" + faLabel3 + " as …' sets a field — len is the length read, not a field, and it is read-only", stmt.line);
+      var faEnv3 = stmt.target.obj.t === "ident" ? (ctx.env[stmt.target.obj.name] || null) : null;
+      if (faEnv3 && faEnv3.kind === "bundle" && lang !== "js")
+        throw CSError("Transpiler: '" + faLabel3 + " as …' sets a field on a call bundle — a bundle is an immutable record in this target. Read the port into a variable first (value = bundle.<port>), then set the field on that", stmt.line);
+      var faContType3 = typeOfExpr(stmt.target.obj, ctx);
+      var faCls3 = resolveClassEntry(ctx.registry || {}, faContType3, ctx.file ? ctx.file.ns : null);
+      var faFieldType3 = null;
+      if (faCls3) faCls3.fields.forEach(function (f) { if (f.name === stmt.target.name) faFieldType3 = f.type; });
+      var faContE3 = emitE(stmt.target.obj, ctx);
+      var faValE3 = emitE(stmt.expr, ctx);
+      if ((lang === "java" || lang === "cs") && faFieldType3 && faFieldType3 !== "any")
+        faValE3 = retConvert(faValE3, stmt.expr, { type: faFieldType3 }, ctx);
+      if (lang === "js") em.add(faContE3 + "." + stmt.target.name + " = " + faValE3 + ";", stmt.line, ind);
+      else if (lang === "py") em.add(faContE3 + "[" + JSON.stringify(stmt.target.name) + "] = " + faValE3, stmt.line, ind);
+      else if (lang === "cs") em.add(faContE3 + "[" + JSON.stringify(stmt.target.name) + "] = " + faValE3 + ";", stmt.line, ind);
+      else {
+        var faJavaCont = stmt.target.obj.t === "ident" && faEnv3 && (faEnv3.kind === "row" || faEnv3.kind === "cls") ? faContE3 : "((Map) (" + faContE3 + "))";
+        em.add(faJavaCont + ".put(" + JSON.stringify(stmt.target.name) + ", " + faValE3 + ");", stmt.line, ind);
+      }
       return;
     }
     case "dynassign": {
@@ -2798,6 +2889,101 @@ function transpileClass(file, lang, registry) {
    run start (frozen for the run), write this run's at the end,
    keyed by instance path (call path + step segment). Plain
    mapps and pipps emit exactly as before — no host, no wrap. */
+/* Copy-in helper (Dec 13, 2026): deep-copies lists, rows, and
+   class instances (the map/dict/object representation) so a
+   generated function mutates only its own copy of every mutable
+   in port / receiver, exactly as the interpreter's invoke does.
+   One seen-map per invocation preserves sharing inside the call
+   and copies cycles to cycles. Scalars pass through. Emitted
+   only when the file copies something (ctx.copyHost), like
+   PREV_HELP / ASK_HELP; no CShort namespace name appears. */
+var COPY_HELP = {
+  cs: [
+    "static class CsCopy {",
+    "  public static T CopyIn<T>(T v, System.Collections.Generic.Dictionary<object, object> seen) { return (T)Value(v, seen); }",
+    "  public static T CopyIn<T>(T v) { return (T)Value(v, new System.Collections.Generic.Dictionary<object, object>(System.Collections.Generic.ReferenceEqualityComparer.Instance)); }",
+    "  static object Value(object v, System.Collections.Generic.Dictionary<object, object> seen) {",
+    "    if (v == null || v is string || v.GetType().IsValueType) return v;",
+    "    object prior; if (seen.TryGetValue(v, out prior)) return prior;",
+    "    if (v is System.Collections.IDictionary d) {",
+    "      System.Collections.IDictionary copy;",
+    "      if (v is System.Dynamic.ExpandoObject) copy = new System.Dynamic.ExpandoObject();",
+    "      else { try { copy = (System.Collections.IDictionary)System.Activator.CreateInstance(v.GetType()); } catch { copy = new System.Collections.Generic.Dictionary<string, dynamic>(); } }",
+    "      seen[v] = copy;",
+    "      foreach (System.Collections.DictionaryEntry e in d) copy[e.Key] = Value(e.Value, seen);",
+    "      return copy;",
+    "    }",
+    "    if (v is System.Collections.IList l) {",
+    "      System.Collections.IList copy;",
+    "      try { copy = (System.Collections.IList)System.Activator.CreateInstance(v.GetType()); } catch { copy = new System.Collections.Generic.List<dynamic>(); }",
+    "      seen[v] = copy;",
+    "      foreach (var item in l) copy.Add(Value(item, seen));",
+    "      return copy;",
+    "    }",
+    "    return v;",
+    "  }",
+    "}"
+  ],
+  py: [
+    "def cs_copy_in(v, seen=None):",
+    "    if seen is None:",
+    "        seen = {}",
+    "    if isinstance(v, list):",
+    "        if id(v) in seen:",
+    "            return seen[id(v)]",
+    "        out = []",
+    "        seen[id(v)] = out",
+    "        out.extend(cs_copy_in(x, seen) for x in v)",
+    "        return out",
+    "    if isinstance(v, dict):",
+    "        if id(v) in seen:",
+    "            return seen[id(v)]",
+    "        out = {}",
+    "        seen[id(v)] = out",
+    "        for k, x in v.items():",
+    "            out[k] = cs_copy_in(x, seen)",
+    "        return out",
+    "    if isinstance(v, tuple):",
+    "        return tuple(cs_copy_in(x, seen) for x in v)",
+    "    return v",
+    ""
+  ],
+  java: [
+    "class CsCopy {",
+    "  static Object copyIn(Object v) { return value(v, new java.util.IdentityHashMap<>()); }",
+    "  static Object copyIn(Object v, java.util.IdentityHashMap<Object, Object> seen) { return value(v, seen); }",
+    "  static Object value(Object v, java.util.IdentityHashMap<Object, Object> seen) {",
+    "    if (v == null || v instanceof String || v instanceof Number || v instanceof Boolean || v instanceof Character) return v;",
+    "    if (seen.containsKey(v)) return seen.get(v);",
+    "    if (v instanceof java.util.Map) {",
+    "      java.util.Map<Object, Object> copy = new java.util.HashMap<>();",
+    "      seen.put(v, copy);",
+    "      for (java.util.Map.Entry<?, ?> e : ((java.util.Map<?, ?>) v).entrySet()) copy.put(e.getKey(), value(e.getValue(), seen));",
+    "      return copy;",
+    "    }",
+    "    if (v instanceof java.util.List) {",
+    "      java.util.List<Object> copy = new java.util.ArrayList<>();",
+    "      seen.put(v, copy);",
+    "      for (Object item : (java.util.List<?>) v) copy.add(value(item, seen));",
+    "      return copy;",
+    "    }",
+    "    return v;",
+    "  }",
+    "}"
+  ],
+  js: [
+    "function csCopyIn(v, seen) {",
+    "  if (v === null || typeof v !== 'object') return v;",
+    "  seen = seen || new Map();",
+    "  if (seen.has(v)) return seen.get(v);",
+    "  const out = Array.isArray(v) ? [] : {};",
+    "  seen.set(v, out);",
+    "  if (Array.isArray(v)) { for (const x of v) out.push(csCopyIn(x, seen)); }",
+    "  else { for (const k of Object.keys(v)) out[k] = csCopyIn(v[k], seen); }",
+    "  return out;",
+    "}"
+  ]
+};
 var PREV_HELP = {
   js: [
     "var _prevStack = globalThis.__tlrmPrevStack || (globalThis.__tlrmPrevStack = []);",
@@ -3331,8 +3517,10 @@ function prevGetEmit(node, ctx) {
     return pt.kind === "member" ? JSON.stringify(pt.name) : emitE(pt.expr, ctx);
   }).join(", ");
   var type = ctx.prevCatalog ? prevRefType(parts, ctx.prevCatalog, ctx.registry) : "any";
-  if (lang === "py") return "prev_host_get(prev, " + args + ")";
-  if (lang === "js") return "prevHostGet(prev, " + args + ")";
+  /* Frozen snapshot: a mutable prev. value is deep-copied into
+     scope, so mutating the copy never reaches the snapshot. */
+  if (lang === "py") { var pyPrev = "prev_host_get(prev, " + args + ")"; return mutablePortType(type) ? copyInWrap(pyPrev, type, lang) : pyPrev; }
+  if (lang === "js") { var jsPrev = "prevHostGet(prev, " + args + ")"; return mutablePortType(type) ? copyInWrap(jsPrev, type, lang) : jsPrev; }
   if (lang === "java") {
     var jm = type === "str" || type === "chr" ? "getStr"
       : type === "bln" ? "getBool"
@@ -3341,7 +3529,8 @@ function prevGetEmit(node, ctx) {
       : type.indexOf("lst ") === 0 ? "getList"
       : (type === "row" || type === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "getMap"
       : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(type) >= 0 ? "getInt" : "get";
-    return "PrevHost." + jm + "(prev, " + args + ")";
+    var javaPrev = "PrevHost." + jm + "(prev, " + args + ")";
+    return mutablePortType(type) ? copyInWrap(javaPrev, type, lang) : javaPrev;
   }
   var cm = type === "str" || type === "chr" ? "GetStr"
     : type === "bln" ? "GetBool"
@@ -3350,7 +3539,8 @@ function prevGetEmit(node, ctx) {
     : type.indexOf("lst ") === 0 ? "GetList"
     : (type === "row" || type === "dct" || (type.indexOf(".") > 0 && type.indexOf(" ") < 0)) ? "GetMap"
     : ["int", "sht", "byt", "sbt", "ush", "uin"].indexOf(type) >= 0 ? "GetInt" : "Get";
-  return "PrevHost." + cm + "(prev, " + args + ")";
+  var csPrev = "PrevHost." + cm + "(prev, " + args + ")";
+  return mutablePortType(type) ? copyInWrap(csPrev, type, lang) : csPrev;
 }
 function mapLiteralEmit(entries, ctx) {
   var lang = ctx.lang;
@@ -3429,7 +3619,7 @@ function iterationEntriesEmit(stmt, ctx) {
     }
     if ((st.t === "whl" || st.t === "feh" || st.t === "for") && st.loopName) put(st.loopName, safeName(st.loopName, ctx.lang));
     if ((st.t === "listop" || st.t === "dynassign") && st.name) put(st.name, safeName(st.name, ctx.lang));
-    if (st.t === "idxassign") { var iaRoot = targetRootName(st.target); if (iaRoot && iaRoot !== "prev" && iaRoot !== "ask" && iaRoot !== "parm" && iaRoot !== "in") put(iaRoot, safeName(iaRoot, ctx.lang)); }
+    if (st.t === "idxassign" || st.t === "fieldassign") { var iaRoot = targetRootName(st.target); if (iaRoot && iaRoot !== "prev" && iaRoot !== "ask" && iaRoot !== "parm" && iaRoot !== "in") put(iaRoot, safeName(iaRoot, ctx.lang)); }
   });
   return order.map(function (n) { return { name: n, expr: byName[n] }; });
 }
@@ -3472,6 +3662,20 @@ function transpileFile(file, lang, registry) {
   /* Decision 23: the ask host is emitted only when this file
      actually reads ask. — plain files are unchanged. */
   ctx.askHost = scanAskUse(file.body);
+  /* Copy-in (Dec 13, 2026): the mutable in ports (and a mutable
+     receiver) copied at the top of the generated function, under
+     one seen-map per invocation. The helper is emitted only
+     when something copies: those ports, a mutable ask. answer,
+     a parm. / in. read, or a prev. read. */
+  ctx.copyIn = [];
+  if (file.className) {
+    var thsType = primClassOf(file) || file.clsId;
+    if (mutablePortType(thsType)) ctx.copyIn.push({ name: "ths", type: thsType });
+  }
+  file.inPorts.forEach(function (p) { if (mutablePortType(p.type)) ctx.copyIn.push({ name: p.name, type: p.type }); });
+  ctx.copyHost = ctx.copyIn.length > 0 || ctx.usesPrev
+    || collectAskNodes(file.body, false, []).some(function (a) { return mutablePortType(a.node.askType || "any"); })
+    || (function () { var found = false; (function walk(n) { if (found || !n || typeof n !== "object") return; if (Array.isArray(n)) { n.forEach(walk); return; } if (n.t === "member" && n.obj && n.obj.t === "ident" && (n.obj.name === "parm" || n.obj.name === "in")) { found = true; return; } Object.keys(n).forEach(function (k) { walk(n[k]); }); })(file.body); return found; })();
   if (file.className) {
     /* A primitive receiver (sys.str → str) types ths as the
        primitive kind, not a class instance, so member reads,
@@ -3559,6 +3763,21 @@ function transpileFile(file, lang, registry) {
         return;
       }
     }
+    if (ctx.copyIn.length) {
+      var seenDecl = lang === "py" ? "_cs_seen = {}"
+        : lang === "js" ? "const _csSeen = new Map();"
+        : lang === "java" ? "java.util.IdentityHashMap<Object, Object> _csSeen = new java.util.IdentityHashMap<>();"
+        : "var _csSeen = new System.Collections.Generic.Dictionary<object, object>(System.Collections.Generic.ReferenceEqualityComparer.Instance);";
+      em.add(seenDecl, sigLine, ind);
+      ctx.copyIn.forEach(function (cp) {
+        var nm = safeName(cp.name, lang);
+        var line = lang === "py" ? nm + " = cs_copy_in(" + nm + ", _cs_seen)"
+          : lang === "js" ? nm + " = csCopyIn(" + nm + ", _csSeen);"
+          : lang === "java" ? nm + " = (" + tType(cp.type, "java") + ") CsCopy.copyIn(" + nm + ", _csSeen);"
+          : nm + " = CsCopy.CopyIn(" + nm + ", _csSeen);";
+        em.add(line, sigLine, ind);
+      });
+    }
     if (!ctx.prevHost) { emitBlock(file.body, em, ctx, ind); return; }
     /* The fall-off snapshot write is skipped when the body ends
        in a bare ret (that ret writes before returning) — an
@@ -3613,6 +3832,7 @@ function transpileFile(file, lang, registry) {
     HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.copyHost) COPY_HELP.cs.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     var wcs2 = openWrapper(em, file, lang, 1);
     var wind = wcs2.ind;
@@ -3638,6 +3858,7 @@ function transpileFile(file, lang, registry) {
     HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.py.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.copyHost) COPY_HELP.py.forEach(function (l) { em.add(l, null, 0); });
     if (multi) {
       em.add("class " + resultName + "(NamedTuple):", sigLine, 0);
       file.outPorts.forEach(function (p) { em.add(p.name + ": " + tType(p.type, lang), sigLine, 1); });
@@ -3669,6 +3890,7 @@ function transpileFile(file, lang, registry) {
     HELP.java.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.java.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.copyHost) COPY_HELP.java.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     var wj2 = openWrapper(em, file, lang, 1);
     if (multi) em.add("public record " + resultName + "(" + file.outPorts.map(function (p) { return tType(p.type, lang) + " " + safeName(p.name, lang); }).join(", ") + ") {}", sigLine, 1);
@@ -3700,6 +3922,7 @@ function transpileFile(file, lang, registry) {
     HELP.js.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.prevHost) PREV_HELP.js.forEach(function (l) { em.add(l, null, 0); });
     if (ctx.askHost) ASK_HELP.js.forEach(function (l) { em.add(l, null, 0); });
+    if (ctx.copyHost) COPY_HELP.js.forEach(function (l) { em.add(l, null, 0); });
     em.add("", null, 0);
     var jsparams = file.inPorts.map(function (p) { var d = literalDefault(p, ctx); return safeName(p.name, lang) + (d !== null ? " = " + d : ""); }).join(", ");
     if (file.className) jsparams = "ths" + (jsparams ? ", " + jsparams : "");

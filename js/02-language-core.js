@@ -1448,10 +1448,15 @@
          name, row position — is decided by the target value
          and the index value at run time (and statically where
          the checker knows the types), never by the spelling.
-         A member target (obj.field as v) is NOT this form:
-         class fields change on a copy with wth, so it errors
-         naming that instead of reading as a cast and silently
-         doing nothing. Compound forms (items[i] += v) are not
+         A member target (obj.field as v) is the sibling field-
+         assignment form (Dec 13, 2026): it sets a declared
+         class field (or a row field) on the instance in scope,
+         in place like the list forms. Purity is kept at the
+         call boundary instead — in ports are deep-copied in
+         (see copyInValue) — so mutating an instance in scope
+         can never reach the caller's copy. wth stays the
+         explicit copying form. Compound forms (items[i] += v)
+         are not
          a form either — write items[i] as items[i] + v.
          This scan sits with the listop scan, before the
          typed-declaration trap below, which would otherwise
@@ -1491,12 +1496,19 @@
             return { t: "idxassign", target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
           }
           if (lhs.t === "member" && isAssignOp) {
-            var rootM = lhs;
-            while (rootM && (rootM.t === "member" || rootM.t === "index")) rootM = rootM.obj;
-            if (rootM && rootM.t === "ident" && (rootM.name === "ask" || rootM.name === "parm" || rootM.name === "in" || rootM.name === "prev")) continue;
-            throw CSError("Assigning to a field is not a form — '" + targetLabel(lhs) + " as …' does not change the field. Class fields change on a copy: copy = obj wth " + lhs.name + " as … (wth is the copying operation). To set one element of a list field write " + targetLabel(lhs) + "[i] as …, and to set a row field by name write r[name] as …", lineNo,
-              { stage: "check", token: lhs.name, expected: "obj wth " + lhs.name + " as … for a field copy, or " + targetLabel(lhs) + "[i] as … for a list element", found: "'" + targetLabel(lhs) + " as …'",
-                hint: "In-place forms are the list ones: app / prp / pop / pul and items[i] as v. A field itself is replaced only on a wth copy." });
+            /* Field assignment (Dec 13, 2026): obj.field as v /
+               obj.field = v / alpha obj dt field as v, nested
+               through indexes (gameState.players[i].name as v).
+               The cast guard above keeps obj.field as str a cast
+               read. ask. / parm. / in. / prev. roots still parse
+               here so the checker and executor can refuse them
+               with a named reason instead of a stray-token error. */
+            return { t: "fieldassign", target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
+          }
+          if (lhs.t === "member" && isCompoundOp) {
+            throw CSError("Compound assignment to a field is not a form — write the value out: obj.field as obj.field + v (field assignment sets one field in place)", lineNo,
+              { stage: "check", token: at2.value, col: at2.col, expected: "obj.field as <value>", found: "'" + at2.value + "'",
+                hint: "obj.field as obj.field + v reads the field, adds, and sets it back." });
           }
         }
         return null;
@@ -2359,13 +2371,15 @@
       if (ctx.ask && Object.prototype.hasOwnProperty.call(ctx.ask, name) && ctx.ask[name] !== undefined && ctx.ask[name] !== null) {
         var supplied = coerceAskAnswer(ctx.ask[name], type, choices, node.line, name);
         logAnswer("up-front|ask." + name, supplied, "up-front");
-        return supplied;
+        /* Copy-in: the answer handed to scope is a deep copy, so
+           mutating it cannot reach the supplied / recorded answer. */
+        return copyInValue(supplied);
       }
       var key = (ctx.pippInstanceKey || ctx.entryId || "parm") + "|" + (ctx.entryId || "") + "|" + (node.line || 0) + "|ask." + name;
       if (ctx.askAnswers && Object.prototype.hasOwnProperty.call(ctx.askAnswers, key)) {
         var answered = coerceAskAnswer(ctx.askAnswers[key], type, choices, node.line, name);
         logAnswer(key, answered, "connector");
-        return answered;
+        return copyInValue(answered);
       }
       if (ctx.entryKind === "mapp")
         throw CSError("ask." + name + " has no value — a mapp never prompts mid-run (Decision 18b), so its asks are collected up front: pin it in the parm (who = ask \"…\") or pull the decision into the calling pipp as a connector step (decision = auto.decision ?? ask." + name + ") and pass the result in.", node.line,
@@ -2867,7 +2881,11 @@
             }
             return null;
           }
-          return cur === undefined ? null : cur;
+          /* Frozen means frozen: the value handed to scope is a
+             deep copy, so s = prev.next then s.field as … (or an
+             app on s) changes this run's copy, never the snapshot
+             a later prev. read in the same run sees. */
+          return cur === undefined ? null : copyInValue(cur);
         }
       }
       /* Decision 18b: an ask. chain — ask.review, or a member read
@@ -2892,7 +2910,13 @@
           throw CSError("Unknown name '" + node.name + "' — it is not a port, a local, or a step" + (unkSug ? ". Did you mean '" + unkSug + "'?" : ""), node.line,
             { hint: unkSug ? "Did you mean '" + unkSug + "'? It is declared in this file." : "Declare it first: an in / out port, or a typed local like `str " + node.name + " as …`, or a plain assignment `" + node.name + " as …`.",
               expected: "a name declared in this file", found: "'" + node.name + "'" });
-        case "member": return getMember(evalExpr(node.obj, env, ctx), node.name, node.line, ctx);
+        case "member": {
+          var memVal = getMember(evalExpr(node.obj, env, ctx), node.name, node.line, ctx);
+          /* parm. / in. are inputs: hand scope a deep copy, like
+             an in port, so mutating it cannot reach the parm set. */
+          if (node.obj.t === "ident" && (node.obj.name === "parm" || node.obj.name === "in")) return copyInValue(memVal);
+          return memVal;
+        }
         case "index": {
           var o = evalExpr(node.obj, env, ctx), ix = evalExpr(node.idx, env, ctx);
           if (typeof o === "string") {
@@ -4074,8 +4098,8 @@
                   "Index assignment needs a list (items[i] as v) or a row (r[name] as v); a str index only reads a character.");
               var contCls = resolveClassEntry(registry, contType, entry ? entry.ns : null);
               if (contCls)
-                checkFail("'" + idxLabel + " as …' sets a list element or a row field — '" + targetLabel(st.target.obj) + "' is a " + contCls.id + " instance, not a list or a row. Class fields are fixed by the cls file; change one on a copy with wth, or set an element of a list field: " + targetLabel(st.target.obj) + ".<listField>[i] as …", st.line, null,
-                  "wth is the copying operation for fields; items[i] as v is the in-place operation for list elements.");
+                checkFail("'" + idxLabel + " as …' sets a list element or a row field — '" + targetLabel(st.target.obj) + "' is a " + contCls.id + " instance, not a list or a row. Class fields are fixed by the cls file; set one with field assignment (" + targetLabel(st.target.obj) + ".<field> as …), or set an element of a list field: " + targetLabel(st.target.obj) + ".<listField>[i] as …", st.line, null,
+                  "obj.field as v is the in-place operation for fields; items[i] as v is the in-place operation for list elements; wth makes an explicit copy.");
               checkFail("'" + idxLabel + " as …' sets a list element or a row field — '" + targetLabel(st.target.obj) + "' is " + contType + ", not a list or a row. Index assignment needs a list (items[i] as v) or a row (r[name] as v); assign a scalar with a plain name as value.", st.line, null,
                 "Add to a list with app / prp, set an element with items[i] as v, set a row field with r[name] as v.");
             }
@@ -4089,6 +4113,63 @@
                 throw CSError("Type mismatch — the element set by '" + idxLabel + " as …' is declared " + elemType + " (the list is " + contType + "), but this value is " + valType + ". Expected: a " + elemType + " value; found: a " + valType + " value.", st.line,
                   { stage: "check", fileId: entry.id, expected: elemType + " for the element of '" + targetLabel(st.target.obj) + "'", found: valType,
                     hint: "Change the value to a " + elemType + ", cast it (`value as " + checkTypeBase(elemType) + "`), or change the declared element type of the list." });
+            }
+            return;
+          }
+          if (st.t === "fieldassign") {
+            /* Field assignment (Dec 13, 2026): obj.field as v sets
+               a declared class field in place on the instance in
+               scope — nested through indexes too
+               (gameState.players[i].name as v) — or a row field,
+               consistent with r[name] as v. The field must be
+               declared on the class (unknown-field check error
+               naming the fields), the value type is checked
+               against the declaration, a get field is read-only,
+               and prev. / ask. / parm. / in. roots refuse: those
+               are inputs and snapshots, not scope. Copy-in purity
+               is what makes this safe: the instance here is this
+               invocation's own copy, never the caller's. */
+            var faLabel = targetLabel(st.target);
+            var faRoot = targetRootName(st.target);
+            if (faRoot === "prev")
+              checkFail("prev. is the frozen previous-run snapshot — '" + faLabel + " as …' cannot change it. Copy the value into a variable first (state = prev.<artifact>), set the field there, and return it as this run's artifact.", st.line, "prev",
+                "prev. reads the previous run (Decision 14); field assignment mutates this run's own instance in place.");
+            if (faRoot === "ask" || faRoot === "parm" || faRoot === "in")
+              checkFail("'" + faLabel + " as …' sets a field on an input — " + faRoot + ". values are read, not changed. Copy it into a variable first (value = " + faRoot + "." + st.target.name + "), set fields on the copy, and return that.", st.line, faRoot,
+                faRoot + ". is an input source; field assignment needs an instance or row in scope.");
+            checkExpr(st.target.obj, scopes, inLoop);
+            var faContType = inferCheckType(st.target.obj, T, entry, registry);
+            var faFieldType = null;
+            var faCls = resolveClassEntry(registry, faContType, entry ? entry.ns : null);
+            if (faCls) {
+              var faFld = null, faGet = null;
+              faCls.fields.forEach(function (f) { if (f.name === st.target.name) faFld = f; });
+              faCls.gets.forEach(function (g) { if (g.name === st.target.name) faGet = g; });
+              if (faGet)
+                checkFail("'" + st.target.name + "' is a get field on " + faCls.id + " — computed from the other fields, so it is read-only and '" + faLabel + " as …' cannot set it. Change the fields it reads instead.", st.line, st.target.name,
+                  "get fields are read, not assigned; the declared fields of " + faCls.id + " are: " + (faCls.fields.map(function (f) { return f.name; }).join(", ") || "(none)") + ".");
+              if (!faFld)
+                checkFail("'" + st.target.name + "' is not a field of " + faCls.id + " — '" + faLabel + " as …' sets a declared field, and class fields are fixed by the cls file. The fields of " + faCls.id + " are: " + (faCls.fields.map(function (f) { return f.name; }).join(", ") || "(none)") + (faCls.gets.length ? "; its get fields (read-only) are: " + faCls.gets.map(function (g) { return g.name; }).join(", ") : "") + ".", st.line, st.target.name,
+                  "Add 'in <type> " + st.target.name + "' to the " + faCls.id + " class file to declare it, or set one of the declared fields.");
+              faFieldType = faFld.type;
+            } else if (faContType === "row" || faContType.indexOf("dct") === 0 || faContType === "any" || faContType === "nul" || faContType === "bundle") {
+              faFieldType = null; /* row field: set/create, like r[name] as v */
+            } else if (st.target.name === "len") {
+              checkFail("'" + faLabel + " as …' sets a field — len is the length read, not a field, and it is read-only. Grow or shrink the list with app / prp / pop / pul instead.", st.line, "len",
+                "words.len reads a length; it cannot be assigned.");
+            } else {
+              checkFail("'" + faLabel + " as …' sets a field — '" + targetLabel(st.target.obj) + "' is " + faContType + ", not a class instance or a row. Field assignment needs an instance (obj.field as v) or a row (r.field as v); assign a scalar with a plain name as value.", st.line, null,
+                "Set a list element with items[i] as v, a field with obj.field as v, a whole value with name as v.");
+            }
+            annotateAsks(st.target.obj, null);
+            annotateAsks(st.expr, faFieldType);
+            checkExpr(st.expr, scopes, inLoop);
+            if (faFieldType !== null) {
+              var faValType = inferCheckType(st.expr, T, entry, registry);
+              if (!typesFit(faFieldType, faValType))
+                throw CSError("Type mismatch — the field set by '" + faLabel + " as …' is declared " + faFieldType + " (on " + faCls.id + "), but this value is " + faValType + ". Expected: a " + faFieldType + " value; found: a " + faValType + " value.", st.line,
+                  { stage: "check", fileId: entry.id, expected: faFieldType + " for '" + faLabel + "'", found: faValType,
+                    hint: "Change the value to a " + faFieldType + ", cast it (`value as " + checkTypeBase(faFieldType) + "`), or change the declared field type in the " + faCls.id + " class file." });
             }
             return;
           }
@@ -4121,6 +4202,34 @@
     function cloneValue(v) {
       if (v === null || v === undefined || typeof v !== "object") return v === undefined ? null : v;
       return JSON.parse(JSON.stringify(v));
+    }
+    /* Copy-in purity (Dec 13, 2026, Tom approved): every mapp /
+       pipp invocation deep-copies its mutable in-port values (and
+       a method's receiver) before binding, so a callee may freely
+       mutate class instances, lists, and rows in its own scope —
+       field assignment, app / pop, index assignment — without
+       ever touching the caller's value, a step artifact, or the
+       prev. snapshot. The copy is deep, not shallow: a nested
+       list or instance inside the copied value is copied too, or
+       gameState.players[i].name as … would leak through the
+       shared players list. Scalars (str / num / bln / nul) pass
+       as-is. One seen-map per invocation preserves sharing inside
+       the call: the same object passed to two ports arrives as
+       one copied object, and a cycle copies to a cycle instead of
+       recursing forever (a cycle still cannot be stored in an
+       artifact or prev. history, which are JSON-shaped — the
+       existing cloneValue boundary). wth is unchanged: it stays
+       the explicit, shallow copy (nested lists / instances are
+       shared unless replaced) for making a variant in scope. */
+    function copyInValue(v, seen) {
+      if (v === null || v === undefined || typeof v !== "object") return v === undefined ? null : v;
+      seen = seen || new Map();
+      if (seen.has(v)) return seen.get(v);
+      var out = Array.isArray(v) ? [] : {};
+      seen.set(v, out);
+      if (Array.isArray(v)) v.forEach(function (x) { out.push(copyInValue(x, seen)); });
+      else Object.keys(v).forEach(function (k) { out[k] = copyInValue(v[k], seen); });
+      return out;
     }
     function makeMemoryPrevStore() {
       var data = {};
@@ -4158,6 +4267,18 @@
       }
       if (entry.overloads && entry.overloads.length > 1) entry = selectOverload(entry.overloads, argVals, line, entry.id);
       var bound = bindArgs(entry, argVals, ctx, line);
+      /* Copy-in (Dec 13, 2026): deep-copy every bound in-port
+         value and the receiver under one seen-map, before
+         binding, so callee mutation stays in the callee. This
+         covers plain calls, shorthand / plain-form method calls
+         (receiver), pipp steps passing artifacts, all multi-calls
+         (one invoke per element), and parm / ask values handed in
+         as ports. Out ports are not copied on the way back: the
+         caller receives the callee's objects, and any later call
+         copies in again, so artifacts stay safe. */
+      var copySeen = new Map();
+      Object.keys(bound).forEach(function (k) { bound[k] = copyInValue(bound[k], copySeen); });
+      if (receiver !== undefined && receiver !== null) receiver = copyInValue(receiver, copySeen);
       var env = {};
       if (entry.className && receiver !== undefined && receiver !== null) {
         /* A method body sees its instance two ways: as ths, and as
@@ -4554,7 +4675,7 @@
             if (isPausableStep(ctx) && ctx.stepSkips && ctx.stepSkips[stepPauseKey(ctx, stmt, stmt.name)]) {
               var skippedVal = skippedStepValue(stmt, ctx);
               env[stmt.name] = skippedVal;
-              if (rec) { rec.status = "skipped"; rec.outputs = skippedVal; }
+              if (rec) { rec.status = "skipped"; rec.outputs = copyInValue(skippedVal); }
               if (iterRec) { iterRec.status = "skipped"; iterRec.outputs = cloneValue(skippedVal); }
               logStepSkip(ctx, stmt, stmt.name, stepTargetName);
               return;
@@ -4579,7 +4700,11 @@
             }
             if (stmt.op) v = compoundApply(stmt.op, env[stmt.name], v, stmt.line);
             env[stmt.name] = v;
-            if (rec) { rec.status = "done"; rec.outputs = v; }
+            /* The artifact record holds its own copy: later steps
+               mutating the variable in scope (or a callee, though
+               copy-in already covers that) cannot rewrite the
+               artifact this step produced. */
+            if (rec) { rec.status = "done"; rec.outputs = copyInValue(v); }
             if (iterRec) { iterRec.status = "done"; iterRec.outputs = cloneValue(v); }
           } catch (e) {
             e = maybeStepPause(e, ctx, stmt, stmt.name, stepTargetName);
@@ -4656,7 +4781,7 @@
           if (typeof iaCont === "string")
             throw CSError("'" + iaLabel + " as …' sets a list element — '" + targetLabel(stmt.target.obj) + "' is a str, and strings do not change in place. Build the new string and assign the whole value, or split it into a lst str, set the element, and join it back", stmt.line);
           if (isInstance(iaCont))
-            throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + iaCont.__cls + " instance, not a list or a row. Class fields are fixed by the cls file; change one on a copy with wth, or set an element of a list field: " + targetLabel(stmt.target.obj) + ".<listField>[i] as …", stmt.line);
+            throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + iaCont.__cls + " instance, not a list or a row. Class fields are fixed by the cls file; set one with field assignment (" + targetLabel(st.target.obj) + ".<field> as …), or set an element of a list field: " + targetLabel(stmt.target.obj) + ".<listField>[i] as …", stmt.line);
           if (iaCont && typeof iaCont === "object") {
             if (typeof iaIdx === "string") { iaCont[iaIdx] = evalExpr(stmt.expr, env, ctx); return; }
             if (typeof iaIdx === "number" && Number.isInteger(iaIdx)) {
@@ -4667,6 +4792,45 @@
             throw CSError("The field name in '" + iaLabel + " as …' must be a string (or an int position on a positional row) — got " + display(iaIdx) + " (a " + typeName(iaIdx) + ")", stmt.line);
           }
           throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + typeName(iaCont) + ", not a list or a row. Index assignment needs a list (items[i] as v) or a row (r[name] as v)", stmt.line);
+        }
+        case "fieldassign": {
+          /* Field assignment (Dec 13, 2026): obj.field as v sets
+             the field in place on the instance (or row) in scope,
+             nested through indexes (gameState.players[i].name
+             as v). A class field must be declared — unknown and
+             get fields error naming the declared fields, matching
+             the checker; a row field is set or created, consistent
+             with r[name] as v. prev. / ask. / parm. / in. roots
+             refuse. Copy-in purity keeps this local: the instance
+             mutated here is this invocation's copy. */
+          var faLabel2 = targetLabel(stmt.target);
+          var faRoot2 = targetRootName(stmt.target);
+          if (faRoot2 === "prev")
+            throw CSError("prev. is the frozen previous-run snapshot — '" + faLabel2 + " as …' cannot change it. Copy the value into a variable first, set the field there, and return it as this run's artifact", stmt.line);
+          if (faRoot2 === "ask" || faRoot2 === "parm" || faRoot2 === "in")
+            throw CSError("'" + faLabel2 + " as …' sets a field on an input — " + faRoot2 + ". values are read, not changed. Copy it into a variable first, set fields on the copy, and return that", stmt.line);
+          var faCont = evalExpr(stmt.target.obj, env, ctx);
+          if (isInstance(faCont)) {
+            var faCls2 = classDef(ctx, faCont.__cls);
+            if (!faCls2)
+              throw CSError("'" + faCont.__cls + "' is not a class in the library — '" + faLabel2 + " as …' cannot set a field on an instance of a missing class", stmt.line);
+            var faFld2 = null, faGet2 = null;
+            faCls2.fields.forEach(function (f) { if (f.name === stmt.target.name) faFld2 = f; });
+            faCls2.gets.forEach(function (g) { if (g.name === stmt.target.name) faGet2 = g; });
+            if (faGet2)
+              throw CSError("'" + stmt.target.name + "' is a get field on " + faCls2.id + " — computed from the other fields, so it is read-only and '" + faLabel2 + " as …' cannot set it. Change the fields it reads instead", stmt.line);
+            if (!faFld2)
+              throw CSError("'" + stmt.target.name + "' is not a field of " + faCls2.id + " — '" + faLabel2 + " as …' sets a declared field, and class fields are fixed by the cls file. The fields of " + faCls2.id + " are: " + (faCls2.fields.map(function (f) { return f.name; }).join(", ") || "(none)") + (faCls2.gets.length ? "; its get fields (read-only) are: " + faCls2.gets.map(function (g) { return g.name; }).join(", ") : ""), stmt.line);
+            faCont[stmt.target.name] = evalExpr(stmt.expr, env, ctx);
+            return;
+          }
+          if (faCont && typeof faCont === "object" && !Array.isArray(faCont)) {
+            faCont[stmt.target.name] = evalExpr(stmt.expr, env, ctx);
+            return;
+          }
+          if (stmt.target.name === "len")
+            throw CSError("'" + faLabel2 + " as …' sets a field — len is the length read, not a field, and it is read-only. Grow or shrink the list with app / prp / pop / pul instead", stmt.line);
+          throw CSError("'" + faLabel2 + " as …' sets a field — '" + targetLabel(stmt.target.obj) + "' is a " + typeName(faCont) + ", not a class instance or a row. Field assignment needs an instance (obj.field as v) or a row (r.field as v)", stmt.line);
         }
         case "dynassign": {
           /* Dynamic field assignment (sys-migration v2 §5a.3):
@@ -4682,7 +4846,7 @@
             throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
           var drow = env[stmt.name];
           if (isInstance(drow))
-            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + drow.__cls + " instance, not a row. Class fields are fixed by the cls file; change one on a copy with '" + stmt.name + " wth field as …', or build a row with new d … b", stmt.line);
+            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + drow.__cls + " instance, not a row. Class fields are fixed by the cls file; set one with '" + stmt.name + ".field as …', copy with '" + stmt.name + " wth field as …', or build a row with new d … b", stmt.line);
           if (Array.isArray(drow))
             throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a list, so its index must be an int position: '" + stmt.name + "[i] as …' sets an element. Add an item with '" + stmt.name + " app …' / '" + stmt.name + " prp …'; to set fields by name, the target must be a row (new d … b)", stmt.line);
           if (!drow || typeof drow !== "object")

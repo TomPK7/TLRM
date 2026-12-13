@@ -2802,7 +2802,7 @@ function seedFilledRegistry(reg) {
         if (gameJs.indexOf("turns.push(") < 0) fails.push("js iteration recording missing");
         var gamePy = transpileFile(reg["demo.play_game"], "py", reg).code;
         if (gamePy.indexOf("for move in moves:") < 0) fails.push("py feh spelling missing");
-        if (gamePy.indexOf("_cs_nco := prev_host_get") < 0) fails.push("py prev ?? walrus (single evaluation) missing");
+        if (gamePy.indexOf("_cs_nco := cs_copy_in(prev_host_get") < 0) fails.push("py prev ?? walrus (single evaluation, copy-in of the frozen snapshot) missing");
         var gameJava = transpileFile(reg["demo.play_game"], "java", reg).code;
         if (gameJava.indexOf("for (var move : moves)") < 0) fails.push("java feh spelling missing");
         var gameCs = transpileFile(reg["demo.play_game"], "cs", reg).code;
@@ -3543,7 +3543,7 @@ function seedFilledRegistry(reg) {
     },
     {
       name: "Index assignment: bounds, types, prev. refusal, and a Fisher-Yates shuffle in pure CShort",
-      expected: "out-of-range (negative, == length, empty), fractional, and non-int indexes error naming index/length/line; a str / scalar / class-instance target, a member-field assignment, and items[i] += v error naming the form that works; lst Player element assigned a str and lst lst str inner assigned an int are check mismatches naming the types; prev.r[0] as v refuses the frozen snapshot; a test-fixture shuffle (not a shipped sys.shuffle — none is in the shipped seed) swapping with sys.random(seed:, min:, max:) threading shuffles [a..h] with seed 42 to exactly [b, f, e, d, h, a, g, c], next seed 1027135860, leaving the input list untouched",
+      expected: "out-of-range (negative, == length, empty), fractional, and non-int indexes error naming index/length/line; a str / scalar / class-instance target and items[i] += v error naming the form that works (member-field assignment is its own form since Dec 13, 2026 — see the field-assignment test); lst Player element assigned a str and lst lst str inner assigned an int are check mismatches naming the types; prev.r[0] as v refuses the frozen snapshot; a test-fixture shuffle (not a shipped sys.shuffle — none is in the shipped seed) swapping with sys.random(seed:, min:, max:) threading shuffles [a..h] with seed 42 to exactly [b, f, e, d, h, a, g, c], next seed 1027135860, leaving the input list untouched",
       run: function (reg) {
         var fails = [];
         function expectErr(src, args, frag, label) {
@@ -3575,7 +3575,8 @@ function seedFilledRegistry(reg) {
         expectErr2("ns Games\nmapp probe\n  in lst Player team\n  out lst Player r\n  team[0] as \"Ada\"\n  r = team\n  ret\n", { team: [] }, "declared Player", "lst Player mismatch");
         expectErr2("ns demo\nmapp probe\n  in lst lst str grid\n  out lst lst str r\n  grid[0][0] as 1\n  r = grid\n  ret\n", { grid: [["a"]] }, "declared str", "lst lst str inner mismatch");
         expectErr2("ns Games\nmapp probe\n  out str r\n  GameState state as new GameState()\n  state[0] as \"x\"\n  r = \"\"\n  ret\n", {}, "instance, not a list or a row", "instance target");
-        expectErr2("ns Games\nmapp probe\n  out str r\n  Player p as new Player(name: \"Ada\")\n  p.name as \"Bo\"\n  r = p.name\n  ret\n", {}, "Assigning to a field is not a form", "member field");
+        var faB = runProbe(r2, "ns Games\nmapp probe\n  out str r\n  Player p as new Player(name: \"Ada\")\n  p.name as \"Bo\"\n  r = p.name\n  ret\n", {}).bundle;
+        if (faB.r !== "Bo") fails.push("member field assignment r=" + faB.r);
         expectErr("ns demo\npipp prev_probe\n  in lst str items\n  out lst str r\n  prev.r[0] as \"z\"\n  r = prev.r ?? items\n  ret\n", { items: ["a"] }, "frozen previous-run snapshot", "prev refusal");
         if (typeof shippedLibrarySeed !== "undefined" &&
             shippedLibrarySeed.some(function (x) { return x.id === "sys.shuffle" || x.id === "sys.pick" || x.id === "sys.weighted"; }))
@@ -3594,7 +3595,167 @@ function seedFilledRegistry(reg) {
           var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
           if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " fixture.shuffle");
         });
-        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list/compound/member errors name index, length, line · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list/compound errors name index, length, line · member field assignment sets in place · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
+      }
+    },
+    {
+      name: "Field assignment + copy-in purity: mutate in scope, caller untouched (Dec 13, 2026)",
+      expected: "obj.field as v / = v / alpha dt set declared fields in place, nested gameState.players[i].name as sys.str.format(...) included (single-out call is already the bare string — no .formatted); unknown field, get field, wrong type, prev./ask./parm. roots error naming the fields/form; every invocation deep-copies mutable in ports + receiver (nested instance/list/row), so callee field-assign/app/index-assign never reaches caller, artifact, prev. snapshot, ask/parm value; wth still explicit shallow copy; sharing preserved inside one call, cycles copy to cycles; transpiled copy-in + field-set spellings in all four targets, helper only when needed, no sys",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns probeFA\npub cls Player\n  in str name = \"\"\n  in lst str cardSets\n  get shout\n    ret name + \"!\"\n",
+         "ns probeFA\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
+         "ns probeFA\nmapp mutate\n  in GameState state, lst str items, row r\n  out str changedName, int changedItems, str changedRow, int changedTags\n  state.players[0].name as \"Changed\"\n  state.cardSets app [\"z\"]\n  items app \"z\"\n  items[0] as \"z\"\n  r.name as \"Changed\"\n  r.tags app \"z\"\n  changedName = state.players[0].name\n  changedItems = items.len\n  changedRow = r.name\n  changedTags = r.tags.len\n  ret\n",
+         "ns probeFA Player\nmapp rename\n  in str newName\n  out Player r, str was\n  was = ths.name\n  ths.name as newName\n  r = ths\n  ret\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        function expectErr(src, args, frag, label) {
+          var e = probeError(r2, src, args);
+          if (!e || e.message.indexOf(frag) < 0 || !e.csLine) fails.push(label + ": " + (e ? e.message : "no error"));
+        }
+        /* Tom's exact line shape (probe names): nested field
+           assignment from sys.str.format. The call is single-out,
+           so it is already the bare formatted string — writing
+           .formatted on it errors ("No member .formatted on a
+           string"), which is why the line has no bundle dot. */
+        var setup = runProbe(r2,
+          "ns probeFA\nmapp setup\n  in int playerCount\n  out GameState gameState\n" +
+          "  gameState as new GameState()\n  gameState.cardSets app new str[]\n" +
+          "  for(int i as 0, i < playerCount, i inc) d\n" +
+          "    gameState.players app new Player()\n" +
+          "    gameState.players[i].name as sys.str.format(\"player{0}\", i)\n  b\n  ret\n",
+          { playerCount: 3 }).bundle;
+        if (!eq(setup.gameState.players.map(function (x) { return x.name; }), ["player0", "player1", "player2"]))
+          fails.push("setup names " + JSON.stringify(setup.gameState.players));
+        /* = form, alpha dt form, row field set/create, cast read
+           still a cast (obj.field as str is not an assignment). */
+        var forms = runProbe(r2,
+          "ns probeFA\nmapp forms\n  out str a, str b, str c, str d\n" +
+          "  Player p as new Player(name: \"Ada\", cardSets: [])\n  p.name = \"Bo\"\n  a = p.name\n" +
+          "  p dt name as \"Cy\"\n  b = p.name\n" +
+          "  row r as new d name as \"Ember\" b\n  r.name as \"Moss\"\n  r.extra as \"new\"\n  c = r.name + \"/\" + r.extra\n" +
+          "  d = p.name as str\n  ret\n", {}).bundle;
+        if (!eq([forms.a, forms.b, forms.c, forms.d], ["Bo", "Cy", "Moss/new", "Cy"]))
+          fails.push("forms " + JSON.stringify(forms));
+        /* Errors: unknown / get / type / roots / len / scalar. */
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.nope as \"x\"\n  r = \"\"\n  ret\n", {}, "is not a field of probeFA.Player", "unknown field");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.nope as \"x\"\n  r = \"\"\n  ret\n", {}, "The fields of probeFA.Player are: name, cardSets", "unknown names fields");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.shout as \"x\"\n  r = \"\"\n  ret\n", {}, "get field on probeFA.Player", "get read-only");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.name as 3\n  r = \"\"\n  ret\n", {}, "declared str", "field type mismatch");
+        expectErr("ns probeFA\npipp probe\n  out str r\n  prev.state.name as \"x\"\n  r = \"\"\n  ret\n", {}, "frozen previous-run snapshot", "prev root");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  ask.card.name as \"x\"\n  r = \"\"\n  ret\n", {}, "sets a field on an input", "ask root");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  parm.card.name as \"x\"\n  r = \"\"\n  ret\n", {}, "sets a field on an input", "parm root");
+        expectErr("ns probeFA\nmapp probe\n  in lst str items\n  out str r\n  items.len as 3\n  r = \"\"\n  ret\n", { items: [] }, "len is the length read", "len read-only");
+        expectErr("ns probeFA\nmapp probe\n  in int n\n  out str r\n  n.name as \"x\"\n  r = \"\"\n  ret\n", { n: 3 }, "not a class instance or a row", "scalar container");
+        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.name += \"x\"\n  r = \"\"\n  ret\n", {}, "Compound assignment to a field is not a form", "compound field");
+        /* Copy-in isolation, direct: nested instance, nested
+           list, row + nested list all mutated by the callee;
+           the caller's objects are byte-identical afterwards. */
+        var stateIn = { __cls: "probeFA.GameState", __v: 1,
+          players: [{ __cls: "probeFA.Player", __v: 1, name: "Ada", cardSets: ["a"] }],
+          cardSets: [["x"]] };
+        var itemsIn = ["a", "b"];
+        var rowIn = { name: "Ember", tags: ["t"] };
+        var before = JSON.stringify([stateIn, itemsIn, rowIn]);
+        var mut = invoke(r2["probeFA.mutate"], named({ state: stateIn, items: itemsIn, r: rowIn }), gtCtx(r2), 1);
+        if (JSON.stringify([stateIn, itemsIn, rowIn]) !== before)
+          fails.push("copy-in leaked: " + JSON.stringify([stateIn, itemsIn, rowIn]));
+        if (!eq([mut.changedName, mut.changedItems, mut.changedRow, mut.changedTags], ["Changed", 3, "Changed", 2]))
+          fails.push("mutate bundle " + JSON.stringify(mut));
+        /* Caller-scope view: originals read back unchanged after
+           the call, changed values arrive only via out ports. */
+        var caller = runProbe(r2,
+          "ns probeFA\nmapp caller\n  out str origName, str newName, int origItems\n" +
+          "  GameState state as new GameState()\n  state.players app new Player(name: \"Ada\", cardSets: [])\n" +
+          "  lst str items = [\"a\"]\n  row r as new d name as \"Ember\" tags as [\"t\"] b\n" +
+          "  m = mutate(state: state, items: items, r: r)\n" +
+          "  origName = state.players[0].name\n  newName = m.changedName\n  origItems = items.len\n  ret\n", {}).bundle;
+        if (!eq([caller.origName, caller.newName, caller.origItems], ["Ada", "Changed", 1]))
+          fails.push("caller " + JSON.stringify(caller));
+        /* Receiver copy-in: rename mutates ths, caller's p keeps
+           its name; the renamed instance comes back as an out. */
+        var ren = runProbe(r2,
+          "ns probeFA\nmapp ren_probe\n  out str orig, str renamed, str was\n" +
+          "  Player p as new Player(name: \"Ada\", cardSets: [])\n  m = p.rename(newName: \"Bo\")\n" +
+          "  orig = p.name\n  renamed = m.r.name\n  was = m.was\n  ret\n", {}).bundle;
+        if (!eq([ren.orig, ren.renamed, ren.was], ["Ada", "Bo", "Ada"]))
+          fails.push("rename " + JSON.stringify(ren));
+        /* wth unchanged: explicit shallow copy — top field
+           replaced on the copy only, nested list shared. */
+        var wthB = runProbe(r2,
+          "ns probeFA\nmapp wth_probe\n  out str orig, str copy, int sharedLen\n" +
+          "  Player p as new Player(name: \"Ada\", cardSets: [])\n  p.cardSets app \"a\"\n" +
+          "  Player copyP as p wth name as \"Bo\"\n  copyP.cardSets app \"z\"\n" +
+          "  orig = p.name\n  copy = copyP.name\n  sharedLen = p.cardSets.len\n  ret\n", {}).bundle;
+        if (!eq([wthB.orig, wthB.copy, wthB.sharedLen], ["Ada", "Bo", 2]))
+          fails.push("wth " + JSON.stringify(wthB));
+        /* Sharing inside one call + cycles: the same list in two
+           ports arrives as one copy; a self-referencing row
+           copies to a cycle and the caller is untouched. */
+        var sharedList = ["x"];
+        var shareB = invoke(parseFile("ns probeFA\nmapp share_probe\n  in lst str a, lst str b\n  out int n\n  a app \"z\"\n  n = b.len\n  ret\n"),
+          named({ a: sharedList, b: sharedList }), gtCtx(r2), 1);
+        if (shareB.n !== 2 || sharedList.length !== 1) fails.push("shared ports n=" + shareB.n + " caller len=" + sharedList.length);
+        var cyc = { name: "a" }; cyc.self = cyc;
+        var cycB = invoke(parseFile("ns probeFA\nmapp cyc_probe\n  in any box\n  out any r\n  box.name as \"z\"\n  r = box\n  ret\n"),
+          named({ box: cyc }), gtCtx(r2), 1);
+        if (cyc.name !== "a" || cycB.r.name !== "z" || cycB.r.self !== cycB.r)
+          fails.push("cycle copy-in failed");
+        /* prev. indirect: s = prev.state, mutate s — the stored
+           snapshot and a second prev. read stay frozen. */
+        var store = makeMemoryPrevStore();
+        store.put("k", { snapshot: { state: { __cls: "probeFA.GameState", __v: 1,
+          players: [{ __cls: "probeFA.Player", __v: 1, name: "Ada", cardSets: [] }], cardSets: [] } } });
+        var prevCtx = gtCtx(r2); prevCtx.getPrev = function () { return store.get("k"); };
+        var prevPipp = parseFile("ns probeFA\npipp prev_probe\n  out GameState state, str again\n" +
+          "  state = prev.state\n  state.players[0].name as \"Changed\"\n" +
+          "  again = prev.state.players[0].name\n  ret\n");
+        r2[prevPipp.id] = prevPipp;
+        var prevB = invoke(prevPipp, [], prevCtx, 1);
+        if (!eq([prevB.state.players[0].name, prevB.again], ["Changed", "Ada"]))
+          fails.push("prev indirect " + JSON.stringify(prevB));
+        if (store.data.k.snapshot.state.players[0].name !== "Ada")
+          fails.push("prev store mutated");
+        /* ask / parm values copy in the same way. */
+        var askObj = { name: "Ada" }, parmObj = { name: "Ada" };
+        var apCtx = gtCtx(r2); apCtx.ask = { card: askObj }; apCtx.parm = { card: parmObj };
+        var apB = invoke(parseFile("ns probeFA\nmapp ap_probe\n  out str a, str p\n" +
+          "  c1 = ask.card\n  c1.name as \"z\"\n  a = ask.card.name\n" +
+          "  c2 = parm.card\n  c2.name as \"z\"\n  p = parm.card.name\n  ret\n"), [], apCtx, 1);
+        if (!eq([apB.a, apB.p], ["Ada", "Ada"]) || askObj.name !== "Ada" || parmObj.name !== "Ada")
+          fails.push("ask/parm copy-in " + JSON.stringify(apB));
+        /* Pipp artifact: a later step mutating the step variable
+           does not rewrite the recorded artifact. */
+        var artCtx = gtCtx(r2);
+        var artPipp = parseFile("ns probeFA\npipp art_probe\n  out str now\n" +
+          "  a = probeFA.setup(playerCount: 1)\n  a.gameState.players[0].name as \"Later\"\n" +
+          "  now = a.gameState.players[0].name\n  ret\n");
+        r2[artPipp.id] = artPipp;
+        var setupEntry = parseFile("ns probeFA\nmapp setup\n  in int playerCount\n  out GameState gameState\n" +
+          "  gameState as new GameState()\n  gameState.players app new Player(name: \"player0\", cardSets: [])\n  ret\n");
+        r2[setupEntry.id] = setupEntry;
+        var artB = invoke(artPipp, [], artCtx, 1);
+        var artRec = artCtx.trace.filter(function (x) { return x.step === "a"; })[0];
+        if (artB.now !== "Later" || !artRec || artRec.outputs.gameState.players[0].name !== "player0")
+          fails.push("artifact record rewritten: " + JSON.stringify(artRec && artRec.outputs));
+        /* Transpiled spellings: copy-in at the top, field set in
+           place, helper only when a file copies, no sys leak. */
+        var spell = {
+          js: ["state = csCopyIn(state, _csSeen);", "items = csCopyIn(items, _csSeen);", "csIdx(state.players, 0).name = \"Changed\";", "function csCopyIn"],
+          py: ["state = cs_copy_in(state, _cs_seen)", "state[\"players\"][0][\"name\"] = \"Changed\"", "def cs_copy_in"],
+          java: ["CsCopy.copyIn(state, _csSeen)", "((Map) (Cs.idx((List) state.get(\"players\"), 0))).put(\"name\"", "class CsCopy"],
+          cs: ["state = CsCopy.CopyIn(state, _csSeen);", "state[\"players\"]", "[\"name\"] = (string) \"Changed\";", "static class CsCopy"]
+        };
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(r2["probeFA.mutate"], lang, r2).code;
+          spell[lang].forEach(function (frag) { if (code.indexOf(frag) < 0) fails.push(lang + " spelling missing " + frag); });
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " probeFA.mutate");
+          var scalar = transpileFile(parseFile("ns probeFA\nmapp scalar_only\n  in int n\n  out int r\n  r = n + 1\n  ret\n"), lang, r2).code;
+          if (/CsCopy|csCopyIn|cs_copy_in/.test(scalar)) fails.push(lang + " scalar-only file gained the copy helper");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "exact nested line player0..2 · =/dt/row/cast forms · unknown/get/type/root errors named · deep copy-in isolation (instance/list/row/receiver/ask/parm/prev/artifact) · wth shallow explicit · shared ports one copy, cycle copies · copy-in + field-set spellings ×4, helper only when needed, no sys" };
       }
     },
     {

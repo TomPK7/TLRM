@@ -256,7 +256,19 @@
        seed 42 exact order in interpreter and executed JS. */
     { key: "exec_shuffle_fixture", id: "fixture.shuffle", name: "exec_shuffle_fixture: Fisher-Yates swap + sys.random threading, seed 42 exact order agrees", args: { items: ["a", "b", "c", "d", "e", "f", "g", "h"], seed: 42 },
       probe: "ns fixture\nmapp shuffle\n  in lst str items, int seed\n  out lst str r, int next\n  r = []\n  feh x in items\n    r app x\n  int i as r.len - 1\n  whl i gte 1\n    roll = sys.random(seed: seed, min: 0, max: i + 1)\n    seed = roll.seed\n    int j as roll.value\n    tmp = r[i]\n    r[i] as r[j]\n    r[j] as tmp\n    i dec\n  next = seed\n  ret\n",
-      short: function (v) { return "r = " + JSON.stringify(v.r) + ", next = " + v.next; } }
+      short: function (v) { return "r = " + JSON.stringify(v.r) + ", next = " + v.next; } },
+    /* Field assignment + copy-in purity (Dec 13, 2026), executed:
+       the caller builds a GameState, the callee mutates its copy
+       (nested field assignment, member append, list append, row
+       field), and the caller's originals read back unchanged —
+       interpreter and generated JavaScript (copy-in helper at the
+       top of the callee) must agree on both sides. */
+    { key: "exec_fieldassign_copyin", id: "probeFA.exec_caller", name: "exec_fieldassign_copyin: nested field assign + callee mutation leaves caller untouched, agrees", args: { dummy: "x" },
+      extra: ["ns probeFA\npub cls Player\n  in str name = \"\"\n  in lst str cardSets\n",
+              "ns probeFA\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
+              "ns probeFA\nmapp exec_mutate\n  in GameState state, lst str items, row r\n  out str changedName, int changedItems, str changedRow\n  state.players[0].name as \"Changed\"\n  state.cardSets app [\"z\"]\n  items app \"z\"\n  r.name as \"Changed\"\n  changedName = state.players[0].name\n  changedItems = items.len\n  changedRow = r.name\n  ret\n"],
+      probe: "ns probeFA\nmapp exec_caller\n  in str dummy\n  out str origName, str newName, int origItems, str origRow, int origSets\n  GameState gameState as new GameState()\n  gameState.players app new Player()\n  gameState.players[0].name as sys.str.format(\"player{0}\", 0)\n  lst str items = [\"a\"]\n  row r as new d name as \"Ember\" b\n  m = exec_mutate(state: gameState, items: items, r: r)\n  origName = gameState.players[0].name\n  newName = m.changedName\n  origItems = items.len\n  origRow = r.name\n  origSets = gameState.cardSets.len\n  ret\n",
+      short: function (v) { return "orig = " + v.origName + "/" + v.origItems + "/" + v.origRow + "/" + v.origSets + ", changed = " + v.newName; } }
 
   ];
   var TARGET_NOTE = {

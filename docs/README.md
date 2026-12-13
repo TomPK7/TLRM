@@ -77,3 +77,14 @@ host imports recorded like `ask.` answers, WASI file/network denied
 by default, per-language runtime costs, reuse as a per-adapter build
 step), a possible phasing, and the open decisions. `sys.random` was
 built instead meanwhile.
+
+`spec-amendments/field-assignment-and-copy-in-purity-2026-12-13.md`
+records Tom's Dec 13, 2026 decision, built the same day: field
+assignment generally (`obj.field as v`, nested
+`gameState.players[i].name as …`, declared fields only, `get`
+read-only, `prev.`/`ask.`/`parm.` refuse), and purity moved to the
+call boundary — every invocation deep-copies mutable in ports and
+the receiver, so instances/lists/rows mutate freely in scope and
+never reach the caller, an artifact, or the `prev.` snapshot.
+`wth` stays the explicit shallow copy. Transpilers emit the same
+copy-in (helper only when a file copies) and native field sets.
