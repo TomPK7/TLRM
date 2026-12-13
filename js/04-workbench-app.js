@@ -1144,6 +1144,17 @@
     }
 
     function openEntry(id, scrollTarget) {
+      var entry0 = LIBRARY.filter(function (x) { return x.id === id; })[0];
+      if (!entry0) {
+        /* Never fail silently (Dec 13, 2026): a tab/library id with
+           no library entry (stale autosave, renamed file) used to
+           throw on e.source inside the click handler, leaving Run
+           and Close looking dead with no message. Say so under the
+           editor and keep the current file open. */
+        if (typeof renderEditorError === "function")
+          renderEditorError(CSError("Could not open " + id + " — it is not in the library (it may have been renamed or deleted). The current file stays open; pick the file from the Library instead.", null, { stage: "ui" }), null);
+        return;
+      }
       currentId = id;
       if (typeof switchView === "function") switchView("workbench");
       viewingTranspiled = false;
@@ -1214,10 +1225,17 @@
         lastEditorError = err;
         renderEditorError(err, src);
       }
-      buildForm(fromOpen);
-      updateParmPreview();
-      renderLibrary();
-      if (typeof renderFileMeta === "function") renderFileMeta();
+      try {
+        buildForm(fromOpen);
+        updateParmPreview();
+        renderLibrary();
+        if (typeof renderFileMeta === "function") renderFileMeta();
+      } catch (formErr) {
+        /* A form/render throw must not vanish inside the input
+           handler (Dec 13, 2026 silent-failure rule): the editor
+           error box is where Tom looks now. */
+        if (!lastEditorError) renderEditorError(formErr, src);
+      }
     }
 
     function fieldId(name) { return "f_" + name.replace(/[^A-Za-z0-9_]/g, "_"); }
@@ -1950,7 +1968,26 @@
       box.appendChild(actions);
       outEl.appendChild(box);
     }
+    /* No silent Run failures (Dec 13, 2026): the pre-run steps
+       (flushLibrarySave, buildRegistry, generateParm/collectForm)
+       used to sit outside the try, so a throw there — e.g. the
+       manifest render inside the save — aborted the click handler
+       before anything was shown: Run looked dead, no message.
+       The wrapper catches anything the inner run did not already
+       turn into a visible error and shows it in the Run card. */
     function doRun(useParmText, opts) {
+      try { doRunInner(useParmText, opts); }
+      catch (err) {
+        try {
+          outEl.innerHTML = "";
+          showError(err && err.message ? err : CSError("Run failed: " + String(err), null), null);
+        } catch (showErr) {
+          outEl.textContent = "Run error — " + (err && err.message ? err.message : String(err));
+        }
+        if (typeof renderLibrary === "function") { try { renderLibrary(); } catch (e2) { /* error already shown */ } }
+      }
+    }
+    function doRunInner(useParmText, opts) {
       opts = opts || {};
       /* Commit any pending library edit first, so the run uses the
          current saved library and its record can note the exact
@@ -2083,7 +2120,7 @@
     function buildErrorBox(err, src) {
       var box = document.createElement("div");
       box.className = "err-box";
-      var stageLabel = err && err.stage === "parse" ? "Parse error" : err && err.stage === "check" ? "Check error" : "Run error";
+      var stageLabel = err && err.stage === "parse" ? "Parse error" : err && err.stage === "check" ? "Check error" : err && err.stage === "ui" ? "Note" : "Run error";
       var m = document.createElement("div");
       m.className = "emsg";
       m.textContent = stageLabel + " — " + (err && err.message ? err.message : String(err));

@@ -3596,8 +3596,53 @@ function seedFilledRegistry(reg) {
         });
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list/compound/member errors name index, length, line · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
       }
+    },
+    {
+      name: "Silent failures: string-time records, Run/close always surface errors (Dec 13, 2026)",
+      expected: "run/artifact records whose time is an ISO string (JSON round trip) render in manifest/artifacts and survive doLibrarySave without throwing; a pre-run throw (generateParm) shows in the Run card instead of aborting the click; a close-time flush throw keeps the tab open and shows under the editor; closing the last tab explains itself visibly",
+      run: function (reg) {
+        var fails = [];
+        var savedRecords = runRecords, savedBench = benchArtifacts, savedTabs = openTabs;
+        var savedFile = currentFile, savedId = currentId;
+        currentFile = parseFile("ns probe\nmapp zz_silent\n  out int r\n  r = 1\n  ret\n");
+        currentId = "probe.zz_silent";
+        var ee = document.getElementById("editorError"), ro = document.getElementById("runOutput");
+        var savedEE = ee ? ee.innerHTML : "", savedRO = ro ? ro.innerHTML : "";
+        try {
+          runRecords = [{ n: 99, time: "2026-12-13T12:00:00.000Z", file: "probe.zz_silent", status: "done", note: "", warnings: [], libraryVersions: [], pauses: { asks: [], exceptions: [], dialog: [] } }];
+          benchArtifacts = [{ key: "probe|zz", producer: "probe", name: "zz", value: 1, runN: 99, time: "2026-12-13T12:00:00.000Z" }];
+          try { renderManifest(); renderArtifacts(); if (typeof doLibrarySave === "function") doLibrarySave(); }
+          catch (e1) { fails.push("string-time render/save threw: " + e1.message); }
+          var man = document.getElementById("manifest");
+          if (man && man.textContent.indexOf("probe.zz_silent") < 0) fails.push("manifest missing probe record");
+          /* Pre-run throw surfaces in the Run card. */
+          var origGen = generateParm;
+          generateParm = function () { throw new Error("probe pre-run boom"); };
+          try { doRun(false); } catch (e2) { fails.push("doRun threw instead of surfacing: " + e2.message); }
+          generateParm = origGen;
+          if (!ro || ro.textContent.indexOf("probe pre-run boom") < 0) fails.push("run card did not show pre-run error: " + (ro ? ro.textContent : "no runOutput"));
+          /* Close-time flush throw: tab stays, error visible. */
+          openTabs = ["probe.zz_a", "probe.zz_b"];
+          var origCommit = commitLibraryChange;
+          commitLibraryChange = function () { throw new Error("probe flush boom"); };
+          try { closeTab("probe.zz_b"); } catch (e3) { fails.push("closeTab threw instead of surfacing: " + e3.message); }
+          commitLibraryChange = origCommit;
+          if (openTabs.indexOf("probe.zz_b") < 0) fails.push("tab closed despite flush failure");
+          if (!ee || ee.textContent.indexOf("probe flush boom") < 0) fails.push("editor error did not show flush failure: " + (ee ? ee.textContent : "no editorError"));
+          /* Last tab explains itself. */
+          openTabs = ["probe.zz_a"];
+          closeTab("probe.zz_a");
+          if (!ee || ee.textContent.indexOf("Last open tab") < 0) fails.push("last-tab close gave no visible explanation");
+        } finally {
+          runRecords = savedRecords; benchArtifacts = savedBench; openTabs = savedTabs;
+          currentFile = savedFile; currentId = savedId;
+          if (ee) ee.innerHTML = savedEE;
+          if (ro) ro.innerHTML = savedRO;
+          try { renderManifest(); renderArtifacts(); if (typeof renderTabs === "function") renderTabs(); } catch (e4) { /* guard restores too */ }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "string-time records render + save · pre-run throw shown in Run card · flush throw keeps tab + shows under editor · last-tab close explains itself" };
+      }
     }
-
   ];
 
   /* Golden tests auto-run on every load, in the user's real
@@ -3640,10 +3685,21 @@ function seedFilledRegistry(reg) {
       if (typeof shippedSeenIds !== "undefined") shippedSeenIds = snap.seen;
       if (typeof shippedAutoAdded !== "undefined") shippedAutoAdded = snap.autoAdded;
       if (typeof pippInstances !== "undefined") pippInstances = snap.instances;
-      if (typeof runRecords !== "undefined") runRecords = snap.records;
+      if (typeof runRecords !== "undefined") {
+        runRecords = snap.records;
+        runRecords.forEach(function (r) { if (r && !(r.time instanceof Date)) r.time = new Date(r.time); });
+      }
       if (typeof currentId !== "undefined") currentId = snap.currentId;
       if (typeof currentFile !== "undefined") currentFile = snap.currentFile;
-      if (typeof benchArtifacts !== "undefined" && snap.bench !== null) benchArtifacts = snap.bench;
+      if (typeof benchArtifacts !== "undefined" && snap.bench !== null) {
+        benchArtifacts = snap.bench;
+        /* JSON clone turned Date times into ISO strings; revive
+           them, or renderManifest/renderArtifacts threw on
+           .toLocaleTimeString inside doLibrarySave and silently
+           killed Run and tab-close after every load with run
+           history (Dec 13, 2026). */
+        benchArtifacts.forEach(function (a) { if (a && !(a.time instanceof Date)) a.time = new Date(a.time); });
+      }
       if (typeof libraryNoticeMsg !== "undefined") libraryNoticeMsg = snap.notice;
       if (typeof openTabs !== "undefined") openTabs = snap.openTabs;
       if (typeof sessionOverrides !== "undefined") sessionOverrides = snap.overrides;

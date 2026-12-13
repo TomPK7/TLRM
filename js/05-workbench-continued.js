@@ -15,6 +15,16 @@ var exportLang = "cs";
 var lastExport = null;
 var benchArtifacts = [];
 var runRecords = [];
+/* Record times are Date objects in memory but ISO strings after
+   any JSON round trip (autosave restore converts them back; the
+   golden-suite snapshot clone did not — Dec 13, 2026). Formatting
+   must accept both, and never throw: renderManifest sits inside
+   doLibrarySave, which Run and tab-close flush through first, so
+   a throw here silently killed both buttons. */
+function fmtRecordTime(t) {
+  var d = t instanceof Date ? t : new Date(t);
+  return isNaN(d.getTime()) ? "—" : d.toLocaleTimeString();
+}
 var runSeq = 0;
 
 /* ---------------- pipp instance history (Decisions 14, 16, 19) ----------------
@@ -108,6 +118,14 @@ function renderTabs() {
     if (openTabs.length <= 1) {
       x.setAttribute("aria-disabled", "true");
       x.title = "Last open tab — open another file first to close this one";
+      /* Tapping the dimmed × must explain itself visibly — a
+         hover title never shows on a phone, so this read as a
+         dead button (Dec 13, 2026). */
+      x.addEventListener("click", function (ev) {
+        ev.stopPropagation(); ev.preventDefault();
+        if (typeof renderEditorError === "function")
+          renderEditorError(CSError("Last open tab — open another file first (Library → Open), then close this one. The editor always keeps one file open.", null, { stage: "ui" }), null);
+      });
     } else {
       x.setAttribute("role", "button");
       x.tabIndex = 0;
@@ -149,13 +167,28 @@ function renderTabs() {
    The last open tab cannot be closed — see renderTabs. */
 function closeTab(id) {
   if (openTabs.indexOf(id) < 0) return;
-  if (openTabs.length <= 1) return;
+  if (openTabs.length <= 1) {
+    if (typeof renderEditorError === "function")
+      renderEditorError(CSError("Last open tab — open another file first (Library → Open), then close this one. The editor always keeps one file open.", null, { stage: "ui" }), null);
+    return;
+  }
   if (viewingTranspiled && id === currentId) { viewingTranspiled = false; lastExport = null; }
   if (typeof captureCursor === "function") captureCursor();
   /* Flush first: commit any draft (this tab's or another's) to the
-     saved library and the autosave cache before the tab goes away. */
-  if (typeof commitLibraryChange === "function") commitLibraryChange();
-  else if (typeof flushLibrarySave === "function") flushLibrarySave();
+     saved library and the autosave cache before the tab goes away.
+     If the flush throws, say so under the editor and keep the tab
+     open — never abort silently inside the click handler, and
+     never close over an unsaved draft (Dec 13, 2026). */
+  try {
+    if (typeof commitLibraryChange === "function") commitLibraryChange();
+    else if (typeof flushLibrarySave === "function") flushLibrarySave();
+  } catch (flushErr) {
+    if (typeof renderEditorError === "function")
+      renderEditorError(CSError("Could not close " + id + " — saving first failed: " + (flushErr && flushErr.message ? flushErr.message : String(flushErr)) + ". The tab stays open and your draft is untouched.", null, { stage: "ui" }), null);
+    if (typeof setLibraryNotice === "function")
+      setLibraryNotice("Close of " + id + " stopped: saving first failed (" + (flushErr && flushErr.message ? flushErr.message : String(flushErr)) + "). Nothing was closed or lost.");
+    return;
+  }
   var idx = openTabs.indexOf(id);
   var wasCurrent = (id === currentId);
   openTabs.splice(idx, 1);
@@ -504,6 +537,13 @@ function recordRun(status, outcome, err, extra) {
   if (typeof scheduleAutosave === "function") scheduleAutosave();
 }
 function renderArtifacts() {
+  try { renderArtifactsInner(); }
+  catch (err) {
+    var wrap0 = $wb("artifacts");
+    if (wrap0) wrap0.textContent = "Artifacts could not be shown: " + (err && err.message ? err.message : String(err)) + " — your files and run history are untouched.";
+  }
+}
+function renderArtifactsInner() {
   var wrap = $wb("artifacts");
   wrap.innerHTML = "";
   $wb("artEmpty").style.display = benchArtifacts.length ? "none" : "";
@@ -512,7 +552,7 @@ function renderArtifacts() {
     item.className = "art-item";
     var nm = document.createElement("div"); nm.className = "nm"; nm.textContent = a.name;
     var meta = document.createElement("div"); meta.className = "meta";
-    meta.textContent = "from " + a.producer + " · run #" + a.runN + " · " + a.time.toLocaleTimeString();
+    meta.textContent = "from " + a.producer + " · run #" + a.runN + " · " + fmtRecordTime(a.time);
     var actions = document.createElement("div"); actions.className = "lib-actions";
     var viewBtn = document.createElement("button");
     viewBtn.type = "button"; viewBtn.className = "btn small"; viewBtn.textContent = "View as file";
@@ -576,6 +616,15 @@ function viewArtifact(a) {
   box.appendChild(head); box.appendChild(ta);
 }
 function renderManifest() {
+  /* A manifest-view failure must never abort a save, a run, or a
+     tab close (Dec 13, 2026): show it in the manifest itself. */
+  try { renderManifestInner(); }
+  catch (err) {
+    var m0 = $wb("manifest");
+    if (m0) m0.textContent = "Manifest could not be shown: " + (err && err.message ? err.message : String(err)) + " — your files and run history are untouched.";
+  }
+}
+function renderManifestInner() {
   var m = $wb("manifest");
   m.innerHTML = "";
   function section(title) {
@@ -602,7 +651,7 @@ function renderManifest() {
     var used = (r.libraryVersions && r.libraryVersions.length)
       ? " · used " + r.libraryVersions.map(function (v) { return esc(v.kind) + " <span class='mono'>" + esc(v.name) + "</span> v" + v.version; }).join(", ")
       : "";
-    item(runUl, "#" + r.n + " · " + r.time.toLocaleTimeString() + " · <span class='mono'>" + esc(r.file) + "</span> · " + r.status + (r.note ? " — " + esc(r.note) : "") + ((r.warnings && r.warnings.length) ? " — " + r.warnings.map(esc).join("; ") : "") + used);
+    item(runUl, "#" + r.n + " · " + fmtRecordTime(r.time) + " · <span class='mono'>" + esc(r.file) + "</span> · " + r.status + (r.note ? " — " + esc(r.note) : "") + ((r.warnings && r.warnings.length) ? " — " + r.warnings.map(esc).join("; ") : "") + used);
   });
   var artUl = section("Artifact records");
   if (!benchArtifacts.length) item(artUl, "No artifacts on the bench yet.");
