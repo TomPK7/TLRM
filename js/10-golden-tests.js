@@ -3206,6 +3206,58 @@ function seedFilledRegistry(reg) {
       }
     },
     {
+      name: "Nested namespaces: + New Games.PotatoDance.Setup (mixed-case, three segments) end to end",
+      expected: "the real + New form with Kind mapp creates Games.PotatoDance.Setup with header ns Games dt PotatoDance, case preserved; spaces after dots from a mobile keyboard (Games. PotatoDance. Setup) are dropped; a dotted name under Kind parm is refused with a hint to set Kind to mapp; library search finds it by full name with the Games.PotatoDance badge",
+      run: function (reg) {
+        var fails = [];
+        var nameInput = document.getElementById("newName");
+        var kindSel = document.getElementById("newKind");
+        var createBtn = document.getElementById("createBtn");
+        var msg = document.getElementById("newFormMsg");
+        if (!nameInput || !kindSel || !createBtn) return { pass: false, actual: "+ New form missing" };
+        var before = LIBRARY.length;
+        var search = document.getElementById("libSearch");
+        var prevSearch = search ? search.value : "";
+        try {
+          kindSel.value = "mapp"; nameInput.value = "Games.PotatoDance.Setup";
+          createBtn.click();
+          var made = LIBRARY.filter(function (x) { return x.id === "Games.PotatoDance.Setup"; })[0];
+          if (!made) fails.push("not created: " + (msg ? msg.textContent : ""));
+          else {
+            if (made.kind !== "mapp") fails.push("kind " + made.kind);
+            if (made.source.indexOf("ns Games dt PotatoDance\nmapp Setup\n") !== 0) fails.push("header: " + JSON.stringify(made.source.split("\n").slice(0, 2)));
+            var parsed = parseFile(made.source);
+            if (parsed.id !== "Games.PotatoDance.Setup" || parsed.ns !== "Games.PotatoDance" || parsed.className) fails.push("parsed " + parsed.id + " ns " + parsed.ns);
+          }
+          if (search) {
+            search.value = "Games.PotatoDance.Setup";
+            search.dispatchEvent(new Event("input", { bubbles: true }));
+            var libText = document.getElementById("library").textContent;
+            if (libText.indexOf("Setup") < 0 || libText.indexOf("Games.PotatoDance") < 0) fails.push("search/badge missing: " + libText.slice(0, 200));
+            search.value = prevSearch;
+            search.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          /* Mobile-keyboard spaces after dots, same name: collision
+             refusal proves it normalized to the same id. */
+          kindSel.value = "mapp"; nameInput.value = "Games. PotatoDance. Setup";
+          createBtn.click();
+          if (!msg || msg.textContent.indexOf("Games.PotatoDance.Setup is already in the library") < 0)
+            fails.push("spaced name not normalized: " + (msg ? msg.textContent : ""));
+          /* Parm kind trap: dotted name refused, hint names Kind. */
+          kindSel.value = "parm"; nameInput.value = "Games.PotatoDance.Setup";
+          createBtn.click();
+          if (!msg || msg.textContent.indexOf("set Kind to mapp") < 0)
+            fails.push("parm hint missing: " + (msg ? msg.textContent : ""));
+        } finally {
+          LIBRARY = LIBRARY.filter(function (x) { return x.id !== "Games.PotatoDance.Setup"; });
+          if (LIBRARY.length !== before) fails.push("cleanup left library changed");
+          if (typeof commitLibraryChange === "function") commitLibraryChange();
+          if (typeof renderLibrary === "function") renderLibrary();
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "Games.PotatoDance.Setup created via + New, header ns Games dt PotatoDance, search/badge found, spaced dots normalized, parm trap hints Kind mapp" };
+      }
+    },
+    {
       name: "Nested namespaces: transpiled spellings in all four targets, no sys leak, single-level unchanged",
       expected: "a.b.foo becomes namespace a { class b } in C#, package a + class b in Java, a_b_foo in Python/JS; a caller spells a.b.foo / a.b.Cardlabel (C#) / a.b.Card_label (Java) / a_b_Card_label (Python/JS); a.b.Card sits in the same wrapper; no generated code carries a standalone sys; demo.greet still emits class demo with no namespace/package line",
       run: function (reg) {

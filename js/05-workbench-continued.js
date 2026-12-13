@@ -239,9 +239,13 @@ $wb("newBtn").addEventListener("click", function () {
   }
 });
 $wb("cancelNewBtn").addEventListener("click", function () { $wb("newForm").hidden = true; });
+/* Mobile keyboards like to insert a space after a period
+   (Games. PotatoDance. Setup) — names never contain spaces,
+   so spaces around dots are dropped before validating. */
+function normalizeDottedName(name) { return String(name || "").trim().replace(/\s*\.\s*/g, "."); }
 $wb("createBtn").addEventListener("click", function () {
   var kind = $wb("newKind").value;
-  var name = $wb("newName").value.trim();
+  var name = normalizeDottedName($wb("newName").value);
   var msg = $wb("newFormMsg");
   if (typeof libraryStorePaused !== "undefined" && libraryStorePaused) { msg.textContent = "Library saving is paused because the saved library could not be read, so new files cannot be saved yet. See the banner at the top of the Library view to choose what happens next."; return; }
   var source, id;
@@ -263,7 +267,7 @@ $wb("createBtn").addEventListener("click", function () {
     var cNsParts = cparts.slice(0, -1);
     source = (cNsParts.join(".") === DEFAULT_NS ? "" : nsTemplateLine(cNsParts)) + acc + " cls " + cparts[cparts.length - 1] + "\n  in str name\n  use mapp label\n";
   } else if (kind === "parm") {
-    if (!csNamePartOk(name)) { msg.textContent = "A parm name is one word, like deck_check — it starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
+    if (!csNamePartOk(name)) { msg.textContent = "A parm name is one plain word, like deck_check — parms have no namespace. For a nested name like Games.PotatoDance.Setup, set Kind to mapp (or pipp) above. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
     id = name;
     source = "parm " + name + "\n  run \n";
   } else {
@@ -1148,10 +1152,10 @@ function applyRename() {
   if (libraryWritesPaused()) { closeRenameForm(); return; }
   var e = renamingId ? libraryEntry(renamingId) : null;
   if (!e) { closeRenameForm(); return; }
-  var name = $wb("renameName").value.trim();
+  var name = normalizeDottedName($wb("renameName").value);
   var msg = $wb("renameMsg");
   if (e.kind === "parm") {
-    if (!csNamePartOk(name)) { msg.textContent = "A parm name is one word, like deck_check — it starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
+    if (!csNamePartOk(name)) { msg.textContent = "A parm name is one plain word, like deck_check — parms have no namespace. For a nested name like Games.PotatoDance.Setup, set Kind to mapp (or pipp) above. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
   } else if (e.kind === "cls") {
     /* Decision 8: a class rename follows the same mixed-case
        rule as class creation — the class segment may be

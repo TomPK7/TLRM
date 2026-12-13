@@ -606,7 +606,7 @@
                 <option value="cls">cls (class)</option>
               </select>
               <label for="newName">Name (a plain name for the default 'user' namespace, ns.name, or nested a.b.name; parms are a plain name)</label>
-              <input type="text" id="newName" placeholder="my_mapp — or demo.my_mapp — or a.b.my_mapp" />
+              <input type="text" id="newName" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="my_mapp — or demo.my_mapp — or a.b.my_mapp" />
               <div class="hint" data-dismiss-block="newNameHint" style="font-size:12px;color:var(--muted)">A name with no dot lands in the default ’user’ namespace: the file is really user.my_mapp, shown by its short name, and its source needs no ns line. Write ns.name for another namespace, or a.b.name for a nested one (its header reads ns a dt b). <button class="btn small expl-dismiss" type="button" data-dismiss-expl="newNameHint" aria-label="Dismiss this explanation">Dismiss</button></div>
               <label for="newAccess">Access modifier (cls only)</label>
               <select id="newAccess">
@@ -624,7 +624,7 @@
             </div>
             <div class="new-form" id="renameForm" hidden>
               <label for="renameName">New name (a plain name for the default 'user' namespace, ns.name, or nested a.b.name; parms are a plain name)</label>
-              <input type="text" id="renameName" placeholder="my_mapp — or demo.my_mapp — or a.b.my_mapp" />
+              <input type="text" id="renameName" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="my_mapp — or demo.my_mapp — or a.b.my_mapp" />
               <div class="run-actions">
                 <button class="btn primary" id="renameSaveBtn" type="button" style="font-size:13.5px;padding:6px 16px">Rename file</button>
                 <button class="btn" id="renameCancelBtn" type="button">Cancel</button>
