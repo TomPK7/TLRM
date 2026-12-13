@@ -3246,6 +3246,7 @@ function seedFilledRegistry(reg) {
         var createBtn = document.getElementById("createBtn");
         if (nameInput && kindSel && createBtn) {
           var before = LIBRARY.length;
+          var preProbe = LIBRARY.filter(function (x) { return x.id === "a.b.zz_nested_probe" || x.id === "a.b.ZzProbe"; });
           try {
             kindSel.value = "mapp"; nameInput.value = "a.b.zz_nested_probe";
             createBtn.click();
@@ -3258,7 +3259,13 @@ function seedFilledRegistry(reg) {
             if (!madeCls) fails.push("+ New a.b.ZzProbe not created");
             else if (madeCls.source.indexOf("ns a dt b\n") !== 0) fails.push("+ New cls template header: " + JSON.stringify(madeCls.source.split("\n")[0]));
           } finally {
-            LIBRARY = LIBRARY.filter(function (x) { return x.id !== "a.b.zz_nested_probe" && x.id !== "a.b.ZzProbe"; });
+            /* Non-destructive cleanup (Dec 12, 2026 data-loss bug):
+               only remove probe files this test created. A file the
+               user already had with a probe name is theirs — keep it. */
+            LIBRARY = LIBRARY.filter(function (x) {
+              return !((x.id === "a.b.zz_nested_probe" || x.id === "a.b.ZzProbe") && preProbe.indexOf(x) < 0);
+            });
+            preProbe.forEach(function (x) { if (LIBRARY.indexOf(x) < 0) LIBRARY.push(x); });
             if (LIBRARY.length !== before) fails.push("probe cleanup left library changed");
             if (typeof commitLibraryChange === "function") commitLibraryChange();
             if (typeof renderLibrary === "function") renderLibrary();
@@ -3278,6 +3285,9 @@ function seedFilledRegistry(reg) {
         var msg = document.getElementById("newFormMsg");
         if (!nameInput || !kindSel || !createBtn) return { pass: false, actual: "+ New form missing" };
         var before = LIBRARY.length;
+        var preSetup = LIBRARY.filter(function (x) { return x.id === "Games.PotatoDance.Setup"; })[0] || null;
+        var preSetupSource = preSetup ? preSetup.source : null;
+        var preSetupVersion = preSetup ? preSetup.version : null;
         var search = document.getElementById("libSearch");
         var prevSearch = search ? search.value : "";
         try {
@@ -3285,7 +3295,7 @@ function seedFilledRegistry(reg) {
           createBtn.click();
           var made = LIBRARY.filter(function (x) { return x.id === "Games.PotatoDance.Setup"; })[0];
           if (!made) fails.push("not created: " + (msg ? msg.textContent : ""));
-          else {
+          else if (!preSetup) {
             if (made.kind !== "mapp") fails.push("kind " + made.kind);
             if (made.source.indexOf("ns Games dt PotatoDance\nmapp Setup\n") !== 0) fails.push("header: " + JSON.stringify(made.source.split("\n").slice(0, 2)));
             var parsed = parseFile(made.source);
@@ -3311,7 +3321,14 @@ function seedFilledRegistry(reg) {
           if (!msg || msg.textContent.indexOf("set Kind to mapp") < 0)
             fails.push("parm hint missing: " + (msg ? msg.textContent : ""));
         } finally {
-          LIBRARY = LIBRARY.filter(function (x) { return x.id !== "Games.PotatoDance.Setup"; });
+          /* Non-destructive cleanup (Dec 12, 2026 data-loss bug):
+             this test auto-runs on every load. If the user already
+             has Games.PotatoDance.Setup it is THEIRS — never delete
+             it; only remove the copy this test created. */
+          if (!preSetup) LIBRARY = LIBRARY.filter(function (x) { return x.id !== "Games.PotatoDance.Setup"; });
+          else if (LIBRARY.indexOf(preSetup) < 0) LIBRARY.push(preSetup);
+          if (preSetup && (preSetup.source !== preSetupSource || preSetup.version !== preSetupVersion))
+            fails.push("pre-existing user Setup was modified by the test");
           if (LIBRARY.length !== before) fails.push("cleanup left library changed");
           if (typeof commitLibraryChange === "function") commitLibraryChange();
           if (typeof renderLibrary === "function") renderLibrary();
@@ -3583,7 +3600,78 @@ function seedFilledRegistry(reg) {
 
   ];
 
+  /* Golden tests auto-run on every load, in the user's real
+     profile. They must be non-destructive by construction
+     (Dec 12, 2026 data-loss bug: a + New test's cleanup deleted
+     the user's own Games.PotatoDance.Setup and committed the
+     deletion, on every load). Snapshot all user state the suite
+     could touch and restore it exactly afterwards, whatever
+     individual tests do. */
+  function snapshotUserState() {
+    function clone(v) { try { return JSON.parse(JSON.stringify(v)); } catch (e) { return v; } }
+    function raw(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    var ed = document.getElementById("editor");
+    var search = document.getElementById("libSearch");
+    return {
+      library: clone(typeof LIBRARY !== "undefined" ? LIBRARY : []),
+      trash: clone(typeof LIBRARY_TRASH !== "undefined" ? LIBRARY_TRASH : []),
+      seen: clone(typeof shippedSeenIds !== "undefined" ? shippedSeenIds : []),
+      autoAdded: clone(typeof shippedAutoAdded !== "undefined" ? shippedAutoAdded : []),
+      instances: clone(typeof pippInstances !== "undefined" ? pippInstances : {}),
+      records: clone(typeof runRecords !== "undefined" ? runRecords : []),
+      currentId: typeof currentId !== "undefined" ? currentId : null,
+      currentFile: clone(typeof currentFile !== "undefined" ? currentFile : null),
+      bench: clone(typeof benchArtifacts !== "undefined" ? benchArtifacts : null),
+      notice: typeof libraryNoticeMsg !== "undefined" ? libraryNoticeMsg : "",
+      openTabs: clone(typeof openTabs !== "undefined" ? openTabs : []),
+      overrides: clone(typeof sessionOverrides !== "undefined" ? sessionOverrides : {}),
+      editor: ed ? ed.value : null,
+      search: search ? search.value : null,
+      rawLibrary: raw("app.library.v1"),
+      rawAutosave: raw("app.workspace.autosave.v1"),
+      rawDismissed: raw("app.dismissedExplanations.v1")
+    };
+  }
+  function restoreUserState(snap) {
+    if (!snap) return;
+    try {
+      if (typeof LIBRARY !== "undefined") LIBRARY = snap.library;
+      if (typeof LIBRARY_TRASH !== "undefined") LIBRARY_TRASH = snap.trash;
+      if (typeof shippedSeenIds !== "undefined") shippedSeenIds = snap.seen;
+      if (typeof shippedAutoAdded !== "undefined") shippedAutoAdded = snap.autoAdded;
+      if (typeof pippInstances !== "undefined") pippInstances = snap.instances;
+      if (typeof runRecords !== "undefined") runRecords = snap.records;
+      if (typeof currentId !== "undefined") currentId = snap.currentId;
+      if (typeof currentFile !== "undefined") currentFile = snap.currentFile;
+      if (typeof benchArtifacts !== "undefined" && snap.bench !== null) benchArtifacts = snap.bench;
+      if (typeof libraryNoticeMsg !== "undefined") libraryNoticeMsg = snap.notice;
+      if (typeof openTabs !== "undefined") openTabs = snap.openTabs;
+      if (typeof sessionOverrides !== "undefined") sessionOverrides = snap.overrides;
+      function put(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+      put("app.library.v1", snap.rawLibrary);
+      put("app.workspace.autosave.v1", snap.rawAutosave);
+      put("app.dismissedExplanations.v1", snap.rawDismissed);
+      var ed = document.getElementById("editor");
+      if (ed && snap.editor !== null && ed.value !== snap.editor) ed.value = snap.editor;
+      var search = document.getElementById("libSearch");
+      if (search && snap.search !== null && search.value !== snap.search) {
+        search.value = snap.search;
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      if (typeof renderLibrary === "function") renderLibrary();
+      if (typeof renderTrash === "function") renderTrash();
+      if (typeof renderTabs === "function") renderTabs();
+      if (typeof renderLibraryStoreNote === "function") renderLibraryStoreNote();
+      if (typeof renderFileMeta === "function") renderFileMeta();
+    } catch (e) { /* restore is best-effort; individual tests are also non-destructive */ }
+  }
+
   function runGoldenTests() {
+    var userSnap = snapshotUserState();
+    try { runGoldenTestsInner(); }
+    finally { restoreUserState(userSnap); }
+  }
+  function runGoldenTestsInner() {
     var reg = seedFilledRegistry(buildRegistry());
     resultsEl.innerHTML = "";
     var passed = 0;

@@ -1860,11 +1860,20 @@ function applyAutosaveManifest(m) {
     }
     if (f.content !== entry.source) {
       /* The saved library holds the durable copy; a differing
-         cached content is an uncommitted working draft. Restore
-         it as a draft and let the library write-through commit
-         it as the next version. */
-      sessionOverrides[id] = f.content;
-      pendingLibraryCommit = true;
+         cached content is an uncommitted working draft ONLY if
+         the cache is at least as new as the library copy. A
+         stale cache (older recorded version — e.g. reload inside
+         the autosave debounce after the library already committed
+         a newer edit) must never overwrite the newer library
+         source (Dec 12, 2026 data-loss investigation). */
+      var cacheVer = (typeof f.version === "number" && f.version >= 1) ? f.version : null;
+      var libVer = (typeof entry.version === "number" && entry.version >= 1) ? entry.version : 1;
+      if (cacheVer !== null && cacheVer < libVer) {
+        delete sessionOverrides[id];
+      } else {
+        sessionOverrides[id] = f.content;
+        pendingLibraryCommit = true;
+      }
     }
     else delete sessionOverrides[id];
   });
