@@ -64,3 +64,16 @@ pausing ask connector (18b), Fresh run / Clear history, the
 constructor model, loops in pipps, and paired brackets defining a
 block (block calls and bracket blocks, queued for the next build),
 and the transpiler host class for `prev.` and connector `ask.`.
+
+`spec-amendments/adapters-wasm-parked-2026-12-12.md` is a **parked**
+design note (Dec 12, 2026, nothing built): Tom's adapter model — a
+black-box declaration referencing an outside framework (dlls for
+.NET), accessed in CShort syntax, returned values becoming artifacts
+while everything outside the box stays pure — why the browser cannot
+load a dll or execute `System.Random` while transpiled desktop C#
+can, the JS shim / desktop bridge / transpile-only / WASM options,
+the WASM assessment (module + declaration signatures, sandboxed,
+host imports recorded like `ask.` answers, WASI file/network denied
+by default, per-language runtime costs, reuse as a per-adapter build
+step), a possible phasing, and the open decisions. `sys.random` was
+built instead meanwhile.

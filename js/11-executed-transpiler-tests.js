@@ -88,6 +88,14 @@
     { key: "exec_parse", id: "demo.exec_parse", name: "exec_parse: sys.str.parse returns 2 rows with numeric costs", args: { csv: "name,cost\nEmber,3\nMoss,1" }, single: "rows",
       probe: "ns demo\nmapp exec_parse\n  in str csv\n  out lst row rows\n  rows = sys.str.parse(csv)\n  ret\n",
       short: function (v) { return "rows = " + v.length + ", first = " + v[0].name + " / " + v[0].cost; } },
+    /* sys.random (Dec 12, 2026), executed: the seeded sequence
+       threaded through a probe — deterministic, so the interpreter
+       and the generated JavaScript must agree exactly on the value
+       and the next seed. The unseeded overload reads the clock and
+       is covered by the golden tests' spelling scan, not here. */
+    { key: "exec_random", id: "demo.exec_random", name: "exec_random: sys.random(seed: 42) threaded twice agrees exactly", args: { seed: 42 },
+      probe: "ns demo\nmapp exec_random\n  in int seed\n  out dbl value, int next\n  r = sys.random(seed: seed)\n  r2 = sys.random(seed: r.seed)\n  value = r2.value\n  next = r2.seed\n  ret\n",
+      short: function (v) { return "value = " + v.value + ", next seed = " + v.next; } },
     /* Step 14 (Decisions 6–7 amendment, §6.1): cast, list-op, and
        codepoint cases with starter-shaped inputs. */
     { key: "exec_cast", id: "demo.exec_cast", name: "exec_cast: \"3.7\" as int truncates to 3", args: { x: "3.7" }, single: "r",
@@ -258,7 +266,10 @@
          cards.Card.label. */
       Object.keys(reg2).forEach(function (id) {
         var e2 = reg2[id];
-        if (e2 && e2.kind === "mapp" && isSysPrim(e2)) parts.push(transpileFile(e2, "js", reg2).code);
+        /* Plain sys mapps (sys.random) ride along with the sys.*
+           primitive methods: a probe calling one names its
+           generated function (random2), which must be in the bundle. */
+        if (e2 && e2.kind === "mapp" && (isSysPrim(e2) || isSysPlain(e2))) parts.push(transpileFile(e2, "js", reg2).code);
       });
       CASES.forEach(function (c) {
         (c.extra || []).forEach(function (src) {

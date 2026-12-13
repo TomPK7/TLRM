@@ -923,6 +923,68 @@ function seedFilledRegistry(reg) {
       }
     },
     {
+      name: "sys.random: seeded Park–Miller is deterministic and threads, range stays in [min, max), zero/negative/huge seeds are not stuck, unseeded takes the host time, and no sys identifier or seeded time call is emitted",
+      expected: "seed 42 threads through the exact sequence (0.2568094233315482, 551494037), (0.9669704167018507, 2076553157), (0.042058948912685246, 90320905); the same seed repeats exactly and a different seed differs; range seed 42 min 1 max 7 gives 2 with the same next seed, values stay in [1, 7) over 200 threaded calls, and max <= min gives min while the seed advances; seeds 0, -1, and 9999999999 give in-range values with a changed seed and thread onward; sys.random() with no seed gives an in-range value and a usable seed, and threading from that seed is deterministic; the Run card lists (), (int seed), (int seed, int min, int max) and highlights the seeded overload for the sample seed 42 and the range overload when min/max are filled; transpiled seeded/range definitions and a seeded caller contain no native time call, the unseeded definition contains each target's native time spelling (Date.now / time.time / System.currentTimeMillis / DateTimeOffset.UtcNow), and the Decision 2 scan is clean in all four targets",
+      run: function (reg) {
+        var fails = [];
+        function inv(args) { return invoke(reg["sys.random"], named(args), gtCtx(reg), 1); }
+        try {
+          if (!reg["sys.random"]) fails.push("sys.random is not in the registry");
+          var want = [[0.2568094233315482, 551494037], [0.9669704167018507, 2076553157], [0.042058948912685246, 90320905]];
+          var s = 42, seq = [];
+          for (var i = 0; i < 3; i++) { var r = inv({ seed: s }); seq.push([r.value, r.seed]); s = r.seed; }
+          if (!eq(seq, want)) fails.push("seed 42 sequence got " + JSON.stringify(seq));
+          if (!eq(inv({ seed: 42 }), inv({ seed: 42 }))) fails.push("same seed did not repeat exactly");
+          if (eq(inv({ seed: 42 }), inv({ seed: 43 }))) fails.push("different seeds gave the same result");
+          var range = inv({ seed: 42, min: 1, max: 7 });
+          if (range.value !== 2 || range.seed !== 551494037) fails.push("range seed 42 got " + JSON.stringify(range));
+          var rs = 7, inRange = true;
+          for (var j = 0; j < 200; j++) { var rr = inv({ seed: rs, min: 1, max: 7 }); if (!(rr.value >= 1 && rr.value < 7 && Math.floor(rr.value) === rr.value)) inRange = false; rs = rr.seed; }
+          if (!inRange) fails.push("range value escaped [1, 7) while threading");
+          var flat = inv({ seed: 42, min: 5, max: 5 });
+          if (flat.value !== 5 || flat.seed === 42) fails.push("max <= min got " + JSON.stringify(flat));
+          [0, -1, 9999999999].forEach(function (seed) {
+            var a = inv({ seed: seed }), b = inv({ seed: a.seed });
+            if (!(a.value >= 0 && a.value < 1)) fails.push("seed " + seed + " value out of range: " + a.value);
+            if (a.seed === seed || b.seed === a.seed || b.value === a.value) fails.push("seed " + seed + " looks stuck: " + JSON.stringify([a, b]));
+          });
+          var un = inv({});
+          if (!(un.value >= 0 && un.value < 1 && typeof un.seed === "number")) fails.push("unseeded got " + JSON.stringify(un));
+          if (!eq(inv({ seed: un.seed }), inv({ seed: un.seed }))) fails.push("threading from the unseeded seed is not deterministic");
+          /* Threading through a caller mapp, the documented shape. */
+          var threaded = runProbe(reg, "ns demo\nmapp probe\n  in int s\n  out dbl v, int next, int die\n  r = sys.random(seed: s)\n  v = r.value\n  next = r.seed\n  d = sys.random(seed: s, min: 1, max: 7)\n  die = d.value\n  ret\n", { s: 42 }).bundle;
+          if (threaded.v !== want[0][0] || threaded.next !== want[0][1] || threaded.die !== 2) fails.push("caller threading got " + JSON.stringify(threaded));
+          var warned = runProbe(reg, "ns demo\nmapp probe\n  in int s\n  out int die\n  d = sys.random(seed: s, min: 1, max: 7)\n  die = d.value\n  ret\n", { s: 42 });
+          if (warned.warnings.length) fails.push("range call warned: " + JSON.stringify(warned.warnings));
+        } catch (e) { fails.push("threw: " + e.message); }
+        try {
+          var info = overloadDisplayInfo(reg["sys.random"]);
+          if (!info || !eq(info.signatures, ["()", "(int seed)", "(int seed, int min, int max)"]))
+            fails.push("signatures got " + JSON.stringify(info && info.signatures));
+          if (overloadHighlightIndex(reg["sys.random"], { seed: "42" }) !== 1) fails.push("sample seed does not highlight the seeded overload");
+          if (overloadHighlightIndex(reg["sys.random"], { seed: "42", min: "1", max: "7" }) !== 2) fails.push("min/max do not highlight the range overload");
+        } catch (e) { fails.push("Run card display threw: " + e.message); }
+        var scanFail = sysScan(reg, "sys.random");
+        if (scanFail) fails.push("Decision 2 scan: " + scanFail);
+        try {
+          var timeSpelling = { js: "Date.now()", py: "time.time()", java: "System.currentTimeMillis()", cs: "DateTimeOffset.UtcNow" };
+          ["js", "py", "java", "cs"].forEach(function (lang) {
+            var code = transpileFile(reg["sys.random"], lang, reg).code;
+            if (code.indexOf(timeSpelling[lang]) < 0) fails.push(lang + " unseeded definition has no native time call");
+            if (code.split(timeSpelling[lang]).length !== 2) fails.push(lang + " time call appears more than once (seeded definitions must not read the clock)");
+            var caller = parseFile("ns demo\nmapp probe\n  in int s\n  out dbl v, int next\n  r = sys.random(seed: s)\n  v = r.value\n  next = r.seed\n  ret\n");
+            var callerCode = transpileFile(caller, lang, reg).code;
+            if (callerCode.indexOf(timeSpelling[lang]) >= 0) fails.push(lang + " seeded caller emits a time call");
+          });
+        } catch (e) { fails.push("transpile scan threw: " + e.message); }
+        return {
+          pass: fails.length === 0,
+          actual: fails.length ? fails.join("; ") : "seed 42 exact sequence · same seed repeats, different seed differs · range in [1, 7) over 200 threaded calls, max <= min gives min · 0 / -1 / 9999999999 not stuck · unseeded in range with a deterministic thread onward · Run card signatures + highlight · native time only in the unseeded definition · Decision 2 scan clean in C#, Python, Java, JavaScript",
+          note: "C#, Python, and Java outputs are scanned here and executed outside the browser during verification, like the other sys.* tests; the executed panel runs the seeded sequence in JavaScript."
+        };
+      }
+    },
+    {
       name: "shorthand switch: every shorthand resolves to its library file, proven by the §3.4 discriminators",
       expected: "txt.split(\"\") on \"abc\" → [\"abc\"], txt.replace(\"\", \"-\") on \"abc\" → \"abc\", and txt.trim() on \"\\fhello\\f\" → \"\\fhello\\f\" unchanged (the library answers, not the old built-in's); shorthand and plain form agree for split / upper / join / contains / format; csv.parse (member read) returns the sys.str.parse rows; txt.len() is an error naming the .len member read",
       run: function (reg) {
@@ -3057,7 +3119,7 @@ function seedFilledRegistry(reg) {
     ,
     {
       name: "Nested namespaces: declaration forms — dt joins segments, the space word is a method's class, sys stays single-level",
-      expected: "ns a dt b + mapp foo is plain a.b.foo (not a method on b); ns a.b and ns a dt b dt c parse to the same dotted ids; ns a dt b + cls Card is a.b.Card; ns a dt b Card + mapp label is method a.b.Card.label; mixed-case segments keep case while NS/DT syntax is case-insensitive; trailing dt, extra space words, a class word on a cls file, and ns sys dt x / plain sys mapp / sys cls all error naming the rule",
+      expected: "ns a dt b + mapp foo is plain a.b.foo (not a method on b); ns a.b and ns a dt b dt c parse to the same dotted ids; ns a dt b + cls Card is a.b.Card; ns a dt b Card + mapp label is method a.b.Card.label; mixed-case segments keep case while NS/DT syntax is case-insensitive; trailing dt, extra space words, a class word on a cls file, and ns sys dt x / sys cls error naming the rule; a plain sys mapp (ns sys + mapp foo, the sys.random shape) parses as sys.foo",
       run: function (reg) {
         var fails = [];
         function idOf(src) { try { return parseFile(src).id; } catch (e) { return "ERR: " + e.message; } }
@@ -3075,12 +3137,12 @@ function seedFilledRegistry(reg) {
          ["ns a b c\nmapp foo\n" + body, "dt"],
          ["ns a Card\ncls Card\n  in str name\n", "dt"],
          ["ns sys dt str\nmapp split\n" + body, "single-level"],
-         ["ns sys\nmapp foo\n" + body, "framework namespace"],
          ["ns sys\ncls Thing\n  in str name\n", "framework namespace"]].forEach(function (pair) {
           var got = idOf(pair[0]);
           if (got.indexOf("ERR:") !== 0 || got.indexOf(pair[1]) < 0) fails.push("should error naming " + pair[1] + ": " + JSON.stringify(pair[0].split("\n")[0]) + " -> " + got);
         });
-        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "a.b.foo plain · a.b.c.foo deep · a.b.Card cls · a.b.Card.label method · case kept, syntax insensitive · bad forms + sys nesting refused" };
+        if (idOf("ns sys\nmapp foo\n" + body) !== "sys.foo") fails.push("plain sys mapp: " + idOf("ns sys\nmapp foo\n" + body));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "a.b.foo plain · a.b.c.foo deep · a.b.Card cls · a.b.Card.label method · sys.foo plain framework mapp · case kept, syntax insensitive · bad forms + sys nesting refused" };
       }
     },
     {

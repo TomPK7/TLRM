@@ -1622,9 +1622,10 @@
            nested mapp (ns a dt b + mapp foo = a.b.foo). A cls
            file's ns line is the namespace only; its class name is
            on the cls line. sys stays single-level (Decision 2):
-           only the method form ns sys <Class> may use it, so no
-           plain sys.* file can ever make an emitter write a sys
-           identifier. */
+           the method form ns sys <Class> and plain framework
+           functions (ns sys + mapp random) may use it, and the
+           emitters drop sys for both, so no sys.* file can make
+           an emitter write a sys identifier. */
         var expectSeg = true;
         for (var si = 1; si < ft.length; si++) {
           var stk = ft[si];
@@ -1681,7 +1682,7 @@
           throw CSError("A cls file's ns line is the namespace only — the class name is on the cls line. For a class in a nested namespace join the segments with dt: ns " + segs.concat([nsClassTok]).join(" dt ") + " then cls " + clsNameTok.value, first.lineNo,
             { stage: "check", hint: "ns a dt b + cls Card declares a.b.Card. The space-separated class word (ns a Card) belongs to a method mapp file." });
         if (segs[0] === "sys")
-          throw CSError("sys is the framework namespace for primitive-receiver methods (ns sys str + mapp split) — a class cannot be declared in it. Pick another namespace for cls " + clsNameTok.value, first.lineNo, { stage: "check" });
+          throw CSError("sys is the framework namespace (ns sys str + mapp split, ns sys + mapp random) — a class cannot be declared in it. Pick another namespace for cls " + clsNameTok.value, first.lineNo, { stage: "check" });
         var clsFile = { kind: "cls", ns: segs.join("."), nsParts: segs.slice(), name: clsNameTok.value, access: clsAccess, className: null, nsImplicit: nsImplicit,
                         fields: [], methods: [], gets: [], ctors: [], inPorts: [], outPorts: [], body: [], lineMap: {} };
         clsFile.id = clsFile.ns + "." + clsFile.name;
@@ -1778,9 +1779,15 @@
       if (!(st[0].type === "word" && (st[0].value === "mapp" || st[0].value === "pipp")) || !st[1])
         throw CSError("Second line reads: mapp <name>, pipp <name>, or cls <Name> (a class line may start with one access modifier: pub, pri, pro, or itl — as in pri cls <Name>)", second.lineNo);
       var className = nsClassTok, ns = segs.join(".");
-      if (segs[0] === "sys" && !className)
-        throw CSError("sys is the framework namespace for primitive-receiver methods — a plain mapp cannot live in it. State the receiver type as the class word (ns sys str + mapp split), or pick another namespace", first.lineNo,
-          { stage: "check", hint: "This keeps sys single-level and keeps every emitter free of a sys identifier (Decision 2)." });
+      /* A plain mapp may live in sys (sys.random, Dec 12, 2026):
+         the framework namespace holds primitive-receiver methods
+         (ns sys str + mapp split) and plain framework functions
+         (ns sys + mapp random) alike. This used to be refused to
+         keep emitters free of a sys identifier (Decision 2); the
+         emitters now drop sys for plain sys mapps exactly as they
+         do for primitive methods, so the refusal is gone. sys
+         stays single-level (ns sys dt x is still refused above),
+         and a class still cannot be declared in it. */
       /* One file per mapp name; all of its overloads live in the
          file as repeated mapp blocks with the same name and
          different in ports (Decision 4). The first block is the
@@ -3258,6 +3265,46 @@
       }
       return null;
     }
+    /* The out ports a call's bundle carries, overload-aware
+       (sys.random, Dec 12, 2026): overloads may differ in their
+       out types — sys.random's value is dbl seeded and int ranged
+       — so typing the bundle from the first overload made the
+       range call's int value read as dbl and a correct caller
+       failed the check. Candidates are the overloads the call's
+       argument names/count could mean (named args are ports of
+       it, positional count fits, required ports covered — the
+       transpiler's static reading; the interpreter's typed
+       selection is the runtime one). One candidate: its ports.
+       Several: ports merged, a name whose type differs across
+       candidates reading as any. None: the entry's own ports. */
+    function checkCallOutPorts(node, ce) {
+      var overloads = ce && ce.overloads && ce.overloads.length > 1 ? ce.overloads : (ce ? [ce] : []);
+      if (overloads.length < 2) return ce ? ce.outPorts : null;
+      var named = {}, posCount = 0;
+      (node.args || []).forEach(function (a) { if (a.name) named[a.name] = true; else posCount++; });
+      var cands = overloads.filter(function (ov) {
+        var covered = {};
+        for (var n in named) {
+          if (!Object.prototype.hasOwnProperty.call(named, n)) continue;
+          if (!ov.inPorts.some(function (p) { return p.name === n; })) return false;
+          covered[n] = true;
+        }
+        var open = ov.inPorts.filter(function (p) { return !covered[p.name]; });
+        if (posCount > open.length) return false;
+        open.slice(0, posCount).forEach(function (p) { covered[p.name] = true; });
+        return ov.inPorts.every(function (p) { return covered[p.name] || p.def || p.opt; });
+      });
+      if (!cands.length) return ce.outPorts;
+      if (cands.length === 1) return cands[0].outPorts;
+      var merged = [], byName = {};
+      cands.forEach(function (ov) {
+        ov.outPorts.forEach(function (p) {
+          if (!byName[p.name]) { byName[p.name] = { name: p.name, type: p.type }; merged.push(byName[p.name]); }
+          else if (byName[p.name].type !== p.type) byName[p.name].type = "any";
+        });
+      });
+      return merged;
+    }
     function inferCheckType(e, T, entry, registry) {
       if (!e || typeof e !== "object") return "any";
       /* prev. references type from the catalog (Decisions 14, 21):
@@ -3322,8 +3369,9 @@
         case "call": {
           var ce = resolveCheckCall(e, T, entry, registry);
           if (!ce) return "any";
-          if (ce.outPorts.length === 1) return e.all ? "lst " + ce.outPorts[0].type : ce.outPorts[0].type;
-          if (ce.outPorts.length > 1) return "bundle";
+          var callPorts3 = checkCallOutPorts(e, ce);
+          if (callPorts3.length === 1) return e.all ? "lst " + callPorts3[0].type : callPorts3[0].type;
+          if (callPorts3.length > 1) return "bundle";
           return "any";
         }
         case "listpop": {
@@ -3382,7 +3430,8 @@
           if (st.t === "assign") {
             if (st.expr && st.expr.t === "call") {
               var ce = resolveCheckCall(st.expr, Tx, entry, registry);
-              var ports = ce ? (st.expr.all ? ce.outPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; }) : ce.outPorts) : null;
+              var callPorts = ce ? checkCallOutPorts(st.expr, ce) : null;
+              var ports = callPorts ? (st.expr.all ? callPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; }) : callPorts) : null;
               var prevStep = container.steps[st.name];
               container.steps[st.name] = { ports: ports, count: (prevStep ? prevStep.count : 0) + 1 };
               if (ports) Tx.bundles[st.name] = ports;
@@ -3778,9 +3827,9 @@
             else if (!T.declared[st.name]) T.types[st.name] = rt;
             if (rt === "bundle" && st.expr.t === "call") {
               var ce = resolveCheckCall(st.expr, T, entry, registry);
-              if (ce) T.bundles[st.name] = st.expr.all
-                ? ce.outPorts.map(function (p) { return { name: p.name, type: "lst " + p.type }; })
-                : ce.outPorts;
+              if (ce) { var callPorts2 = checkCallOutPorts(st.expr, ce); T.bundles[st.name] = st.expr.all
+                ? callPorts2.map(function (p) { return { name: p.name, type: "lst " + p.type }; })
+                : callPorts2; }
             }
             if (st.declType || !isDeclared(scopes, st.name)) {
               scopes[scopes.length - 1][st.name] = true;
@@ -3893,6 +3942,25 @@
     function invoke(entry, argVals, ctx, line, receiver) {
       if (ctx.depth > 60) throw CSError("Calls nested too deep — a mapp is probably calling itself", line);
       checkRunDeadline(ctx, line, entry.id);
+      /* sys.random with no seed (Dec 12, 2026): the one impure
+         boundary in the sys library. The seeded overloads are a
+         pure Park–Miller mapp; the unseeded overload's initial
+         seed is the host's current time in milliseconds, supplied
+         here — the same place ask. answers and prev. snapshots
+         cross from the host — and from the returned seed onward
+         threading is pure and deterministic. The shipped body of
+         the unseeded overload shows the shape of the call with a
+         placeholder 0; this intercept replaces that 0 with the
+         time, exactly as the transpilers emit the native time
+         call in the unseeded definition. If the seeded overload
+         is not in the file (the user edited it away), there is no
+         intercept and the body runs as written. */
+      if (entry.id === "sys.random" && entry.overloads && entry.overloads.length > 1) {
+        var pickedRandom = selectOverload(entry.overloads, argVals, line, entry.id);
+        var seededRandom = entry.overloads.filter(function (e) { return e.inPorts.length === 1 && e.inPorts[0].name === "seed"; })[0];
+        if (pickedRandom.inPorts.length === 0 && seededRandom)
+          return invoke(entry, [{ name: "seed", value: Date.now() }], ctx, line, receiver);
+      }
       if (entry.overloads && entry.overloads.length > 1) entry = selectOverload(entry.overloads, argVals, line, entry.id);
       var bound = bindArgs(entry, argVals, ctx, line);
       var env = {};

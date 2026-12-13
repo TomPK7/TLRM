@@ -126,6 +126,24 @@ function ovSuffix(entry, lang) {
 var PRIM_CLASS_TYPES = { str: true, chr: true, int: true, num: true, dbl: true, flt: true, lng: true, dec: true, bool: true, bln: true, lst: true, row: true };
 function primClassOf(entry) { return entry && entry.className && PRIM_CLASS_TYPES[entry.className] ? entry.className : null; }
 function isSysPrim(entry) { return !!(entry && entry.ns === "sys" && primClassOf(entry)); }
+/* A plain sys mapp with no class (sys.random, Dec 12, 2026) drops
+   the sys namespace the same way sys.* primitive methods do
+   (Decision 2: no sys identifier in generated code). Its generated
+   name is the mapp name alone — random / random_2 in Python and
+   JavaScript, and in C# / Java a wrapper class named after the
+   mapp holding the method of the same name (random.random),
+   paralleling sys.str.split's class str. */
+function isSysPlain(entry) { return !!(entry && entry.ns === "sys" && !entry.className); }
+/* The C# wrapper class for a plain sys mapp capitalises the mapp
+   name (Random.random): C# forbids a member with the same name as
+   its enclosing type, so random.random would not compile there.
+   Java allows it and keeps the name as typed. A name already
+   capitalised takes a Class suffix in C# for the same reason. */
+function sysPlainWrapper(entry, lang) {
+  if (lang !== "cs") return entry.name;
+  var w = entry.name.charAt(0).toUpperCase() + entry.name.slice(1);
+  return w === entry.name ? w + "Class" : w;
+}
 /* Decision 8: generated names carry the CShort name exactly as
    typed, in every target — no PascalCase / camelCase / lowercase
    conversion. Names are case-sensitive, so a case-converting
@@ -152,13 +170,17 @@ function isSysPrim(entry) { return !!(entry && entry.ns === "sys" && primClassOf
 function flatNs(ns) { return String(ns || "").split(".").join("_"); }
 function wrapperClassOf(file) {
   if (isSysPrim(file)) return file.className;
+  if (isSysPlain(file)) return file.name;
   var parts = String(file.ns || "").split(".");
   return parts[parts.length - 1];
 }
 function qualifierOf(file) {
   /* The dotted prefix a call writes before the generated name:
-     the full namespace path, or the primitive type for sys.*. */
-  return isSysPrim(file) ? file.className : file.ns;
+     the full namespace path, the primitive type for sys.* methods,
+     or the mapp name itself for a plain sys mapp. */
+  if (isSysPrim(file)) return file.className;
+  if (isSysPlain(file)) return file.name;
+  return file.ns;
 }
 function callName(entry, lang) {
   var sfx = ovSuffix(entry, lang);
@@ -173,6 +195,10 @@ function callName(entry, lang) {
     if (lang === "java") return entry.ns + "." + entry.className + "_" + entry.name + sfx;
     if (lang === "py") return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
     return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
+  }
+  if (isSysPlain(entry)) {
+    if (lang === "cs" || lang === "java") return sysPlainWrapper(entry, lang) + "." + entry.name + sfx;
+    return entry.name + sfx;
   }
   if (lang === "cs") return entry.ns + "." + entry.name + sfx;
   if (lang === "java") return entry.ns + "." + entry.name + sfx;
@@ -194,6 +220,7 @@ function defName(entry, lang) {
     if (lang === "py") return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
     return flatNs(entry.ns) + "_" + entry.className + "_" + entry.name + sfx;
   }
+  if (isSysPlain(entry)) return entry.name + sfx;
   if (lang === "cs") return entry.name + sfx;
   if (lang === "java") return entry.name + sfx;
   if (lang === "py") return flatNs(entry.ns) + "_" + entry.name + sfx;
@@ -205,7 +232,7 @@ function defName(entry, lang) {
    Single-segment namespaces (and sys.* primitive methods) emit
    no namespace/package line and indent exactly as before. */
 function openWrapper(em, file, lang, csLine) {
-  var parts = isSysPrim(file) ? [file.className] : String(file.ns || "").split(".");
+  var parts = isSysPrim(file) ? [file.className] : isSysPlain(file) ? [sysPlainWrapper(file, lang)] : String(file.ns || "").split(".");
   var wrapper = parts[parts.length - 1];
   var parent = parts.slice(0, -1).join(".");
   if (lang === "cs") {
@@ -223,7 +250,7 @@ function openWrapper(em, file, lang, csLine) {
   return { ind: 1, close: function () { em.add("}", null, 0); } };
 }
 function javaPackageLine(file) {
-  var parts = isSysPrim(file) ? [file.className] : String(file.ns || "").split(".");
+  var parts = isSysPrim(file) ? [file.className] : isSysPlain(file) ? [file.name] : String(file.ns || "").split(".");
   var parent = parts.slice(0, -1).join(".");
   return parent ? "package " + parent + ";" : null;
 }
@@ -1476,7 +1503,31 @@ function emitStmt(stmt, em, ctx, ind) {
          — remember that on the env entry, so retConvert does not
          mistake the variable for a typed List<elem> at a ret. */
       if (lang === "cs" && stmt.expr.t === "list") { var de2 = ctx.env[stmt.name] || {}; de2.dynElem = true; ctx.env[stmt.name] = de2; }
-      em.add(declarePrefix(stmt.name, ctx) + safeName(stmt.name, lang) + " = " + rhs + term, stmt.line, ind);
+      /* sys.random (Dec 12, 2026) exposed two emitter gaps in the
+         typed targets. (1) A cast helper returns Object / dynamic,
+         so assigning a cast to a declared int port or typed local
+         (seed = s as int) did not compile in Java; convert the
+         cast result to the target's declared type, the same
+         conversion retConvert applies at a ret. (2) A typed scalar
+         local (dbl s = …) was declared with var, so Java / C#
+         inferred int from the first assignment and the Park–Miller
+         multiply overflowed 32 bits; a declared scalar type now
+         declares with that type in C# / Java. Python and
+         JavaScript numbers do not overflow this way and are
+         unchanged. */
+      if ((lang === "java" || lang === "cs") && stmt.expr.t === "cast") {
+        var castTargetType = stmt.declType || (ctx.varTypes || {})[stmt.name] || null;
+        if (castTargetType && castTargetType !== "any" && castTargetType !== "bundle" && castTargetType !== "chr")
+          rhs = retConvert(rhs, stmt.expr, { type: castTargetType }, ctx);
+      }
+      var declPrefix = null;
+      if ((lang === "java" || lang === "cs") && stmt.declType && !ctx.declared[stmt.name] &&
+          ["int", "lng", "sht", "byt", "sbt", "ush", "uin", "ulg", "num", "dbl", "flt", "dec", "bln", "bool", "str"].indexOf(stmt.declType) >= 0 &&
+          stmt.expr.t !== "nul") {
+        ctx.declared[stmt.name] = true;
+        declPrefix = tType(stmt.declType, lang) + " ";
+      }
+      em.add((declPrefix !== null ? declPrefix : declarePrefix(stmt.name, ctx)) + safeName(stmt.name, lang) + " = " + rhs + term, stmt.line, ind);
       return;
     }
     case "listop": {
@@ -2067,8 +2118,8 @@ function collectHoisted(file, ctx) {
   (function walk(stmts, depth) {
     (stmts || []).forEach(function (s) {
       if (!s) return;
-      if (s.t === "assign" && !first[s.name]) { first[s.name] = { depth: depth, expr: s.expr, all: !!(s.expr && s.expr.t === "call" && s.expr.all) }; order.push(s.name); }
-      if (s.t === "for" && s.init && s.init.t === "assign" && !first[s.init.name]) { first[s.init.name] = { depth: depth + 1, expr: s.init.expr, all: false }; order.push(s.init.name); }
+      if (s.t === "assign" && !first[s.name]) { first[s.name] = { depth: depth, expr: s.expr, declType: s.declType || null, all: !!(s.expr && s.expr.t === "call" && s.expr.all) }; order.push(s.name); }
+      if (s.t === "for" && s.init && s.init.t === "assign" && !first[s.init.name]) { first[s.init.name] = { depth: depth + 1, expr: s.init.expr, declType: s.init.declType || null, all: false }; order.push(s.init.name); }
       if (s.t === "if") { (s.arms || []).forEach(function (a) { walk(a.block, depth + 1); }); walk(s.elseBlock, depth + 1); }
       else if (s.t === "try") { walk(s.block, depth + 1); walk(s.catchBlock, depth + 1); walk(s.finBlock, depth + 1); }
       else if (s.t === "swi") { (s.cases || []).forEach(function (c) { walk(c.block, depth + 1); }); walk(s.defBlock, depth + 1); }
@@ -2076,12 +2127,17 @@ function collectHoisted(file, ctx) {
     });
   })(file.body, 0);
   return order.filter(function (n) { var f = first[n]; return f.depth >= 1 && !f.all && !ctx.declared[n] && !fehVars[n] && !loopNames[n]; })
-    .map(function (n) { return { name: n, expr: first[n].expr }; });
+    .map(function (n) { return { name: n, expr: first[n].expr, declType: first[n].declType }; });
 }
 function hoistDeclText(h, ctx) {
   var lang = ctx.lang, name = h.name;
   if (lang === "js") return "let " + name + ";";
-  var ct = typeOfExpr(h.expr, ctx);
+  /* A typed local first assigned inside a block (sys.random's
+     dbl scaled, inside the range if) hoists with its declared
+     type — inferring from the first assignment alone read the
+     multiply as any and hoisted an Object, which then refused
+     arithmetic in Java. */
+  var ct = h.declType || typeOfExpr(h.expr, ctx);
   if (ct === "bundle") {
     var en = findEntry(flattenCallee(h.expr.callee), ctx);
     if (lang === "java") {
@@ -3238,7 +3294,7 @@ function transpileFile(file, lang, registry) {
   batchEntries.forEach(function (e) {
     var base = e.name + "ResultBatch";
     var nm = base;
-    if (batchEntries.some(function (o) { return o !== e && o.name === e.name; })) nm = flatNs(e.ns) + "_" + base;
+    if (batchEntries.some(function (o) { return o !== e && o.name === e.name; })) nm = (isSysPlain(e) ? e.name : flatNs(e.ns)) + "_" + base;
     batchNameById[e.id] = nm;
   });
   ctx.batchNameById = batchNameById;
@@ -3276,6 +3332,35 @@ function transpileFile(file, lang, registry) {
   var hoisted = lang === "py" ? [] : collectHoisted(file, ctx);
   hoisted.forEach(function (h) { ctx.declared[h.name] = true; });
   function emitBody(ind) {
+    /* sys.random with no seed (Dec 12, 2026): the unseeded
+       definition is the one impure boundary — it calls the seeded
+       overload with the target's native current time in
+       milliseconds as the initial seed, mirroring the
+       interpreter's host intercept. Java / C# reduce the
+       millisecond count mod 2147483646 first because their seeded
+       parameter is a 32-bit int that cannot hold it; the seeded
+       normalisation makes the resulting state identical to
+       seeding with the full count. The seeded and range
+       definitions emit no time call at all. If the seeded overload
+       is not in the registry (the file was edited), the body emits
+       as written. */
+    if (file.id === "sys.random" && file.inPorts.length === 0 && registry && registry[file.id] && registry[file.id].overloads) {
+      var seededIdx = -1;
+      registry[file.id].overloads.forEach(function (e, i) {
+        if (e.inPorts.length === 1 && e.inPorts[0].name === "seed") seededIdx = i;
+      });
+      if (seededIdx >= 0) {
+        var seededCopy = {};
+        Object.keys(registry[file.id].overloads[seededIdx]).forEach(function (k) { seededCopy[k] = registry[file.id].overloads[seededIdx][k]; });
+        seededCopy._ovIdx = seededIdx;
+        var timeExpr = lang === "js" ? "Date.now()"
+          : lang === "py" ? "int(time.time() * 1000)"
+          : lang === "java" ? "(int) (System.currentTimeMillis() % 2147483646L)"
+          : "(int) (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() % 2147483646L)";
+        em.add("return " + callName(seededCopy, lang) + "(" + timeExpr + ")" + (lang === "py" ? "" : ";"), sigLine, ind);
+        return;
+      }
+    }
     if (!ctx.prevHost) { emitBlock(file.body, em, ctx, ind); return; }
     /* The fall-off snapshot write is skipped when the body ends
        in a bare ret (that ret writes before returning) — an
@@ -3347,6 +3432,8 @@ function transpileFile(file, lang, registry) {
   } else if (lang === "py") {
     em.add("# Transpiled from CShort: " + file.id + " (" + file.kind + ")", 1, 0);
     em.add("import csv, io", null, 0);
+    /* The unseeded sys.random definition reads the native clock. */
+    if (file.id === "sys.random" && file.inPorts.length === 0) em.add("import time", null, 0);
     em.add("from typing import NamedTuple, Any", null, 0);
     em.add("from decimal import Decimal", null, 0);
     em.add("", null, 0);

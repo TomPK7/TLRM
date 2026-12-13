@@ -473,6 +473,57 @@
 "    rows[] += row\n" +
 "    r = r + 1\n" +
 "  ret\n" },
+      { id: "sys.random", kind: "mapp", group: "Mapp files",
+        desc: "A seeded random number, written as a pure library mapp (Park–Miller: state = state * 48271 mod 2147483647, advanced three steps per call so small seeds do not all roll the minimum first). sys.random(seed: 42) is deterministic — the same seed always gives the same value and next seed, in the interpreter and in every transpiled target; thread it with r = sys.random(seed: s), s = r.seed. sys.random(seed: s, min: 1, max: 7) gives an int in [min, max). sys.random() with no seed is the one impure boundary: the host supplies the current time in milliseconds as the initial seed (a surprise the first time), and from the returned seed onward everything is pure again. Sample: seed 42; clear the seed field to run unseeded, or fill min and max for the range overload.",
+        source:
+"ns sys\n" +
+"mapp random\n" +
+"  out dbl value, int seed\n" +
+"  cmt No seed given: the host supplies the current time in\n" +
+"  cmt milliseconds as the initial seed — the one impure\n" +
+"  cmt boundary. The body below is the shape of the call;\n" +
+"  cmt the interpreter and the transpilers replace the 0\n" +
+"  cmt with the native current time. From the returned\n" +
+"  cmt seed onward, threading is pure and deterministic.\n" +
+"  r = sys.random(seed: 0)\n" +
+"  value = r.value\n" +
+"  seed = r.seed\n" +
+"  ret\n" +
+"mapp random\n" +
+"  in int seed\n" +
+"  out dbl value, int seed\n" +
+"  cmt Park-Miller (48271 mod 2147483647), three advances\n" +
+"  cmt per call. The state lives in a dbl: the product\n" +
+"  cmt stays under 2^53, so it is exact in every target\n" +
+"  cmt and the sequence matches everywhere. Any int seed\n" +
+"  cmt is normalised into 1..2147483646 first, so zero\n" +
+"  cmt and negative seeds are valid and never stuck.\n" +
+"  dbl s = seed mod 2147483646\n" +
+"  if s lte 0\n" +
+"    s = s + 2147483646\n" +
+"  s = (s * 48271) mod 2147483647\n" +
+"  s = (s * 48271) mod 2147483647\n" +
+"  s = (s * 48271) mod 2147483647\n" +
+"  value = s / 2147483647\n" +
+"  seed = s as int\n" +
+"  ret\n" +
+"mapp random\n" +
+"  in int seed, int min, int max\n" +
+"  out int value, int seed\n" +
+"  cmt An int in [min, max): min plus the seeded value\n" +
+"  cmt scaled by the span, truncated. A span of zero or\n" +
+"  cmt less gives min; the seed still advances. The\n" +
+"  cmt mod 1 drops the fraction before the cast, so the\n" +
+"  cmt cast itself is exact and warns about nothing.\n" +
+"  r = sys.random(seed: seed)\n" +
+"  seed = r.seed\n" +
+"  if max gt min\n" +
+"    dbl scaled = r.value * (max - min)\n" +
+"    int offset = (scaled - (scaled mod 1)) as int\n" +
+"    value = min + offset\n" +
+"  els\n" +
+"    value = min\n" +
+"  ret\n" },
       { id: "cards.Card", kind: "cls", group: "Class files",
         desc: "The first class: a declaration — fields name and cost, a computed get is_expensive, and one declared method, label, implemented by its own mapp file (cards.Card.label).",
         source:
@@ -661,6 +712,7 @@
       "sys.lst.join": { ths: ["a", "b", "c"], sep: ", " },
       "sys.str.format": { ths: "Hello, {0}", v0: "Tom" },
       "sys.str.parse": { ths: "name,cost\nEmber,3" },
+      "sys.random": { seed: 42 },
       "cards.names_only": { csv: SAMPLE_CSV },
       "cards.Card.label": { ths: { name: "Glass Knight", cost: 150 } },
       "demo.celsius_to_fahrenheit": { celsius: 100 },
