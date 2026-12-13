@@ -95,6 +95,7 @@
               <button class="btn small section-toggle" type="button" aria-expanded="true" aria-controls="wbBodyEdit" aria-label="Toggle Edit section">Hide</button>
             </div>
             <div id="wbBodyEdit"><textarea class="editor" id="editor" spellcheck="false" aria-label="CShort source editor"></textarea>
+            <div id="editorError" aria-live="polite"></div>
             <div class="editor-foot" id="editorFoot"></div>
             <div class="autostyle-bar" id="autostyleBar">
               <span class="as-title">Autostyle</span>
@@ -273,9 +274,10 @@
           <div class="qr-row"><span class="term">txt.split(&quot; &quot;)</span><span class="desc">Shorthand for sys.str.split(txt, &quot; &quot;) — see the sys rows below.</span></div>
           <div class="qr-row"><span class="term">csv.parse</span><span class="desc">Parse CSV text into a list of rows — written without a call, as in the spec examples.</span></div>
           <div class="qr-row"><span class="term">words.len</span><span class="desc">Length of a list or string, read as a member, not a call.</span></div>
-          <div class="qr-row"><span class="term">items app x · items[] += x</span><span class="desc">Add one item at the end of a list — the same statement in letters-only and symbol form. It is a statement, not a value, and there is no bare items += x: that is an error, so a list never silently turns into text.</span></div>
-          <div class="qr-row"><span class="term">items prp x</span><span class="desc">Add one item at the front of a list.</span></div>
-          <div class="qr-row"><span class="term">last = items pop · first = items pul</span><span class="desc">Take an item off a list and return it: pop takes the last item, pul the first. Taking from an empty list is an error naming the line.</span></div>
+          <div class="qr-row"><span class="term">items app x · items[] += x · gameState.players app p</span><span class="desc">Add one item at the end of a list — letters-only and symbol form, on a plain name, a class field (gameState.players app p, gameState.players[] += p), or an index (grid[0] app 2). In place: the list itself changes, the instance is not copied (wth is the copying form). A statement, not a value; no bare items += x — that is an error, so a list never silently turns into text.</span></div>
+          <div class="qr-row"><span class="term">items prp x · gameState.players prp p</span><span class="desc">Add one item at the front of a list — plain name, field, or index, in place like app.</span></div>
+          <div class="qr-row"><span class="term">last = items pop · first = items pul · p = gameState.players pop</span><span class="desc">Take an item off a list and return it: pop takes the last item, pul the first — plain name, field, or index, in place. Taking from an empty list is an error naming the line.</span></div>
+          <div class="qr-row"><span class="term">new str[] · new Player[] · []</span><span class="desc">An empty list. new str[] states the element type (new lst str[] and the letters-only new str u n read the same); [] is the untyped empty list. Lists are not fixed-size arrays: new str[3] is an error — start with new str[] and app items onto it.</span></div>
           <div class="qr-row"><span class="term">s.trim · s.upper · s.lower · s.replace</span><span class="desc">String tidy-ups; s.contains(x) tests for a substring.</span></div>
           <div class="qr-row"><span class="term">string.format(&quot;{0}…&quot;, v)</span><span class="desc">The old static spelling — gone. Use sys.str.format with the format string as the first value, or the shorthand &quot;{0}…&quot;.format(v) — see the sys rows below.</span></div>
           <div class="qr-row"><span class="term">rows where cost gte 0</span><span class="desc">Filter a list of rows by a field comparison.</span></div>

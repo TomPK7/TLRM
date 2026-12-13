@@ -3444,6 +3444,49 @@ function seedFilledRegistry(reg) {
         });
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "GamesState parses · Setup total 4 first Ada · defaults [] · mismatch checked · traps kept · List<List<…>> all targets, no sys" };
       }
+    }    ,
+    {
+      name: "Member list ops + new str[] + cmd hint + editor error (Tom's PotatoDance Setup, Dec 12 2026)",
+      expected: "Tom's exact Games.PotatoDance.Setup (cmd corrected to cmt) runs: out port assigned new GameState(), gameState.cardSets app new str[] gives [[]], capital For(int i = 0, i < playerCount, i inc){ } appends 3 Players; the cmd spelling errors suggesting cmt at its line; member prp/pop/pul, index app/pop, and desktop gameState.players[] += work in place (an alias sees the append, a wth copy with a fresh list does not); new str[3] errors naming new str[]; all four targets emit the member append with no sys; the editor-error element sits below the editor",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns Games\npub cls Player\n  in str name = \"\"\n",
+         "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        var setup = "ns Games dt PotatoDance\nmapp Setup\n  In int playerCount\n  out GameState gameState\n  gameState as new GameState()\n\n  cmt Create and shuffle deck\n  gameState.cardSets app new str[]\n\n  cmt Add players and deal cards\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n  }\n  ret\n";
+        var fSetup = parseFile(setup); r2[fSetup.id] = fSetup;
+        var b = invoke(fSetup, named({ playerCount: 3 }), gtCtx(r2), 1);
+        if (!b.gameState || b.gameState.__cls !== "Games.GameState" || b.gameState.players.length !== 3 ||
+            b.gameState.players[0].__cls !== "Games.Player" || JSON.stringify(b.gameState.cardSets) !== "[[]]")
+          fails.push("Setup bundle: " + JSON.stringify(b));
+        var cmdErr = probeError(r2, setup.replace("cmt Add players", "cmd Add players"), { playerCount: 3 });
+        if (!cmdErr || cmdErr.message.indexOf("did you mean 'cmt'") < 0 || !cmdErr.hint || cmdErr.hint.indexOf("cmt Add players") < 0)
+          fails.push("cmd hint: " + (cmdErr && cmdErr.message));
+        var ops = runProbe(r2, "ns Games dt PotatoDance\nmapp Ops\n  out int n, int sets, int gridN, int aliasN, int copyN\n  GameState gameState as new GameState()\n  gameState.players app new Player(name: \"Bo\")\n  gameState.players prp new Player(name: \"Ada\")\n  gameState.players[] += new Player(name: \"Cy\")\n  Player last as gameState.players pop\n  Player first as gameState.players pul\n  gameState.cardSets app new lst str[]\n  grid as [[1]]\n  grid[0] app 2\n  int g as grid[0] pop\n  GameState alias as gameState\n  gameState.players app new Player(name: \"Di\")\n  GameState copy as gameState wth players as []\n  copy.players app new Player(name: \"Ed\")\n  n = gameState.players.len + first.name.len + last.name.len + g\n  sets = gameState.cardSets.len\n  gridN = grid[0].len\n  aliasN = alias.players.len\n  copyN = copy.players.len\n  ret\n", {}).bundle;
+        if (!(ops.n === 2 + 3 + 2 + 2 && ops.sets === 1 && ops.gridN === 1 && ops.aliasN === 2 && ops.copyN === 1))
+          fails.push("member ops: " + JSON.stringify(ops));
+        var sizedErr = probeError(r2, "ns demo\nmapp probe\n  out lst str xs\n  xs as new str[3]\n  ret\n", {});
+        if (!sizedErr || sizedErr.message.indexOf("new str[]") < 0) fails.push("new str[3] hint: " + (sizedErr && sizedErr.message));
+        var spell = { js: ".players.push(", py: ".append(", cs: ".Add(", java: ".add(" };
+        ["js", "py", "cs", "java"].forEach(function (lang) {
+          var code = transpileFile(fSetup, lang, r2).code;
+          if (code.indexOf(spell[lang]) < 0) fails.push(lang + " member append spelling");
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " Setup");
+        });
+        if (transpileFile(fSetup, "cs", r2).code.indexOf("new List<string>()") < 0) fails.push("cs new str[] type");
+        if (transpileFile(fSetup, "java", r2).code.indexOf("new ArrayList<String>()") < 0) fails.push("java new str[] type");
+        /* Editor error display element: below the editor in the
+           DOM (live display on input is harness-verified — the
+           golden suite auto-runs during page load, so it must not
+           mutate the editor Tom is about to use). */
+        var ed = document.getElementById("editor"), ee = document.getElementById("editorError");
+        if (!ed || !ee) fails.push("editorError element missing");
+        else if (!(ed.compareDocumentPosition(ee) & Node.DOCUMENT_POSITION_FOLLOWING)) fails.push("editorError is not below the editor");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "Setup 3 players + [[]] · cmd→cmt hint · member/index app/prp/pop/pul + [] += in place, wth copy separate · new str[3] hinted · 4-target member append, no sys · editor-error element below editor" };
+      }
     }
 
   ];

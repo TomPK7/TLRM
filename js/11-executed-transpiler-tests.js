@@ -233,7 +233,15 @@
       extra: ["ns Games\npub cls Player\n  in str name\n  in int score = 0\n",
               "ns Games\npub cls GamesState\n  in lst Player players\n  in lst lst str cardSets\n  cmt in str name\n  cmt use mapp label\n"],
       probe: "ns Games\nmapp Setup\n  in lst str names\n  out int total, str first, int players\n  lst Player team = []\n  feh n in names\n    team app new Player(name: n, score: 2)\n  lst lst Player piles = [team]\n  Player leader = piles[0][0]\n  first = leader.name\n  state = new GamesState(players: team, cardSets: [[\"a\", \"b\"], [\"c\"]])\n  players = state.players.len\n  total = players + state.cardSets[0].len\n  ret\n",
-      short: function (v) { return "total = " + v.total + ", first = " + JSON.stringify(v.first) + ", players = " + v.players; } }
+      short: function (v) { return "total = " + v.total + ", first = " + JSON.stringify(v.first) + ", players = " + v.players; } }    ,
+    /* Tom's PotatoDance Setup, executed: member append on a class
+       field, new str[], capital For with bracket block, out-port
+       assignment — interpreter and executed JavaScript agree. */
+    { key: "member_list_setup", id: "Games.PotatoDance.Setup", name: "member_list_setup: gameState.players app + new str[] + For{ } agrees", args: { playerCount: 3 }, single: "gameState",
+      extra: ["ns Games\npub cls Player\n  in str name = \"\"\n  in int score = 0\n",
+              "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"],
+      probe: "ns Games dt PotatoDance\nmapp Setup\n  In int playerCount\n  out GameState gameState\n  gameState as new GameState()\n  cmt Create and shuffle deck\n  gameState.cardSets app new str[]\n  cmt Add players and deal cards\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n  }\n  ret\n",
+      short: function (v) { return "players = " + v.players.length + ", cardSets = " + JSON.stringify(v.cardSets); } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",

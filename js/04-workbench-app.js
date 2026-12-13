@@ -1158,6 +1158,13 @@
       else if (scrollTarget === "edit") scrollToWorkbenchSection("wbBodyEdit");
     }
 
+    var lastEditorError = null;
+    function renderEditorError(err, src) {
+      var el = $("editorError");
+      if (!el) return;
+      el.innerHTML = "";
+      if (err) el.appendChild(buildErrorBox(err, src));
+    }
     function onEditorChange(fromOpen) {
       if (viewingTranspiled) return;
       var src = editorEl.value;
@@ -1191,11 +1198,21 @@
           : (dispF && dispF.isDefault ? " This file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + "."
             : (currentFile.ns && currentFile.ns.indexOf(".") >= 0 ? " Nested namespace " + currentFile.ns + "; its full name is " + currentFile.id + "." : "")));
         $("runTargetName").textContent = currentFile.kind === "parm" ? currentFile.name : currentFile.id;
+        lastEditorError = null;
+        renderEditorError(null, null);
       } catch (err) {
         currentFile = null;
         $("fileName").textContent = currentId || "untitled";
         $("editorFoot").textContent = "";
         $("runTargetName").textContent = "";
+        /* Tom, Dec 12 2026: the parse/check error for the open
+           file belongs under the editor, live as he types — not
+           only on the Library card. Same box as the Run card
+           (stage, file · line, tap to jump, Details with code /
+           caret / expected / hint); the Library display stays. */
+        if (err && !err.fileId && currentId) err.fileId = currentId;
+        lastEditorError = err;
+        renderEditorError(err, src);
       }
       buildForm(fromOpen);
       updateParmPreview();
@@ -1961,7 +1978,11 @@
         currentFile.asks.forEach(function (ak) { overrides.asks[ak.name] = vals[ak.name]; });
       } else {
         src = generateParm();
-        if (!src) { showError(CSError("Nothing to run — the source doesn't parse yet", null), null); return; }
+        if (!src) {
+          if (lastEditorError) showError(lastEditorError, editorEl.value);
+          else showError(CSError("Nothing to run — the source doesn't parse yet", null), null);
+          return;
+        }
         parmBox.value = src;
       }
       var outcome;
@@ -2059,7 +2080,7 @@
       editorEl.scrollTop = Math.max(0, (err.csLine - 3) * 19);
     }
 
-    function showError(err, src) {
+    function buildErrorBox(err, src) {
       var box = document.createElement("div");
       box.className = "err-box";
       var stageLabel = err && err.stage === "parse" ? "Parse error" : err && err.stage === "check" ? "Check error" : "Run error";
@@ -2121,7 +2142,10 @@
         hasDetails = true;
       }
       if (hasDetails) box.appendChild(det);
-      outEl.appendChild(box);
+      return box;
+    }
+    function showError(err, src) {
+      outEl.appendChild(buildErrorBox(err, src));
     }
 
     function renderOutcome(outcome, opts) {

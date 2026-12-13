@@ -883,6 +883,30 @@
            class name. */
         if (this.isWord("d") || this.isSym("{")) return this.parseRowLit();
         if (this.isWord("row") && (this.isWord("d", 1) || this.isSym("{", 1))) { this.next(); return this.parseRowLit(); }
+        /* Empty typed list (Dec 12, 2026): new str[] / new Player[]
+           / new lst str[] — the C# spelling Tom reached for when
+           appending a card set. It is the empty list literal with
+           its element type stated, so the checker types it
+           lst <elem> instead of lst any; the value is [] in every
+           target. A sized form (new str[3]) is not a form: lists
+           grow by app, they are not fixed arrays. */
+        var typedList = parseTypeAt(this.t, this.i, true, true);
+        if (typedList) {
+          var afterType = this.t[typedList.next], afterType2 = this.t[typedList.next + 1];
+          var emptyBrackets = afterType && afterType2 &&
+            (((afterType.type === "sym" && afterType.value === "[") && (afterType2.type === "sym" && afterType2.value === "]")) ||
+             ((afterType.type === "word" && afterType.value === "u") && (afterType2.type === "word" && afterType2.value === "n")));
+          if (emptyBrackets) {
+            this.i = typedList.next + 2;
+            var elemType = typedList.type.indexOf("lst ") === 0 ? typedList.type.slice(4) : typedList.type;
+            return { t: "list", items: [], elemType: elemType, line: this.line };
+          }
+          if (afterType && ((afterType.type === "sym" && afterType.value === "[") || (afterType.type === "word" && afterType.value === "u")) &&
+              afterType2 && afterType2.type === "num")
+            throw CSError("new " + typedList.type + "[" + afterType2.value + "] is not a form — CShort lists are not fixed-size arrays. Start empty with new " + typedList.type + "[] (or []) and add items with app, or write the items out: [a, b, c]", this.line,
+              { stage: "check", token: afterType.value, col: afterType.col, expected: "new " + typedList.type + "[] for an empty list",
+                found: "a size in the brackets", hint: "Write new " + typedList.type + "[] and app each item, or a list literal with the items in it." });
+        }
         /* Construction: new cards.Card(name: "X", cost: 3). The class
            name is a dotted path; the argument list, when present, uses
            the same named/positional forms as a call. */
@@ -1316,6 +1340,71 @@
       if (!toks.length) throw CSError("Empty statement", lineNo);
       var t0 = toks[0], w0 = t0.type === "word" ? t0.value : null;
       if (w0 === "ret") return { t: "ret", values: toks.length > 1 ? parseListFrom(toks.slice(1), lineNo) : [], line: lineNo };
+      /* cmd is not a word — cmt is (Dec 12, 2026: Tom typed
+         `cmd Add players…` for a comment and got a stray-token
+         error that never mentioned comments). A statement
+         starting cmd followed by more words is that typo, unless
+         cmd is plainly a variable being assigned / appended /
+         read (cmd as 1, cmd app x, cmd.len). */
+      if (w0 && w0.toLowerCase() === "cmd" && toks.length > 1 &&
+          !((toks[1].type === "word" && (toks[1].value === "as" || toks[1].value === "app" || toks[1].value === "prp" || toks[1].value === "pop" || toks[1].value === "pul" || toks[1].value === "inc" || toks[1].value === "dec")) ||
+            (toks[1].type === "sym" && (toks[1].value === "=" || toks[1].value === "." || toks[1].value === "[" || toks[1].value === "(")) ||
+            COMPOUND[toks[1].value]))
+        throw CSError("'cmd' is not a CShort word — did you mean 'cmt'? A comment reads: cmt … to end of line (# works too, in both forms)", lineNo,
+          { stage: "check", token: t0.value, col: t0.col, expected: "cmt … for a comment", found: "'cmd …'",
+            hint: "Change cmd to cmt: cmt " + toks.slice(1).map(function (x) { return x.value; }).join(" ") });
+      /* List add on a member / index target (Dec 12, 2026):
+         gameState.cardSets app new str[], gameState.players app
+         new Player(), grid[0] app 2, and the desktop spellings
+         gameState.players[] += p / grid[0][] += 2. The target is
+         any member/index chain (or a bare name, the original
+         form); app / prp sit at bracket depth zero after it.
+         This scan runs before the typed-declaration trap below,
+         which used to read gameState.cardSets as a dotted type
+         and app as the declared name — the misleading error Tom
+         hit. The list is mutated in place, exactly as a bare
+         items app x mutates items: appending to a list field
+         changes that list object, it does not copy the instance
+         the way wth does (see the listop executor). */
+      var listopStmt = (function () {
+        function depthAt(i) {
+          var d = 0;
+          for (var k = 0; k < i; k++) {
+            var tk = toks[k];
+            if ("bracketRole" in tk && tk.bracketRole) d += tk.bracketRole === "open" ? 1 : -1;
+            else if (tk.type === "sym" && (tk.value === "(" || tk.value === "[" || tk.value === "{")) d++;
+            else if (tk.type === "sym" && (tk.value === ")" || tk.value === "]" || tk.value === "}")) d--;
+          }
+          return d;
+        }
+        function targetOf(upto) {
+          if (upto < 1) return null;
+          try {
+            var tg = parseExprFrom(toks.slice(0, upto), lineNo);
+            if (tg.t === "ident" || tg.t === "member" || tg.t === "index") return tg;
+          } catch (e) { /* not a listop target — fall through */ }
+          return null;
+        }
+        for (var li = 1; li < toks.length - 1; li++) {
+          var lt = toks[li];
+          if (lt.type === "word" && (lt.value === "app" || lt.value === "prp") && depthAt(li) === 0) {
+            var tg1 = targetOf(li);
+            if (tg1) return { t: "listop", op: lt.value, name: tg1.t === "ident" ? tg1.name : null, target: tg1,
+                              expr: parseExprFrom(toks.slice(li + 1), lineNo), line: lineNo };
+          }
+          var isOpenB = (lt.type === "sym" && lt.value === "[") || (lt.type === "word" && lt.value === "u");
+          var ltB = toks[li + 1], ltC = toks[li + 2];
+          var isCloseB = ltB && ((ltB.type === "sym" && ltB.value === "]") || (ltB.type === "word" && ltB.value === "n"));
+          var isPlusEqB = ltC && ((ltC.type === "sym" && ltC.value === "+=") || (ltC.type === "word" && ltC.value === "ada"));
+          if (isOpenB && isCloseB && isPlusEqB && li + 3 < toks.length && depthAt(li) === 0) {
+            var tg2 = targetOf(li);
+            if (tg2) return { t: "listop", op: "app", name: tg2.t === "ident" ? tg2.name : null, target: tg2,
+                              expr: parseExprFrom(toks.slice(li + 3), lineNo), line: lineNo };
+          }
+        }
+        return null;
+      })();
+      if (listopStmt) return listopStmt;
       /* Decision 10: a typed local reads type-first — `dbl tip as
          (bill / 100) * 10` (alpha) / `dbl tip = ...` (desktop) —
          the same `type name` order as ports and class fields. The
@@ -1355,7 +1444,9 @@
               afterNm && ((afterNm.type === "word" && afterNm.value === "as") || (afterNm.type === "sym" && afterNm.value === "="))) {
             return { t: "assign", name: nmTok.value, op: null, declType: declType.type, expr: parseExprFrom(toks.slice(declType.next + 2), lineNo), line: lineNo };
           }
-          if (nmTok && nmTok.type === "word" && !TYPE_WORDS[nmTok.value] && nmTok.value !== "lst" && nmTok.value !== "dct") {
+          if (nmTok && nmTok.type === "word" && !TYPE_WORDS[nmTok.value] && nmTok.value !== "lst" && nmTok.value !== "dct" &&
+              nmTok.value !== "app" && nmTok.value !== "prp" && nmTok.value !== "pop" && nmTok.value !== "pul" &&
+              nmTok.value !== "inc" && nmTok.value !== "dec") {
             throw CSError("A typed declaration reads: " + declType.type + " <name> as <value> — like `dbl tip as 0` (Decision 10: type first, then the name, then as / = and the value)", lineNo,
               { stage: "check", token: nmTok.value, col: nmTok.col, expected: "`as` (or `=`) and a value after the name '" + nmTok.value + "'", found: afterNm ? "'" + afterNm.value + "'" : "the end of the line",
                 hint: "Declarations read `type name as value` everywhere: `dbl tip as (bill / 100) * 10`." });
@@ -1365,31 +1456,6 @@
       if (w0 === "thr") return { t: "thr", expr: parseExprFrom(toks.slice(1), lineNo), line: lineNo };
       if (w0 === "brk") return { t: "brk", line: lineNo };
       if (w0 === "ctn") return { t: "ctn", line: lineNo };
-      /* List add (Decision 6, sys-migration v2 §5a.1/§5a.1b): one
-         statement, two spellings, one AST node ({ t: "listop" }).
-         Alpha: `items app x` (append at the end) and `items prp x`
-         (prepend at the front). Desktop: `items[] += x` — the []
-         marks "the end of the list"; the alpha bracket/compound
-         spellings (u n, ada) name the same node. Append/prepend are
-         statements: they change the list in place and return
-         nothing. psh is not a keyword (it was a duplicate of app)
-         and shf is not one either — both fall through and error as
-         stray tokens. */
-      if (toks.length >= 3 && t0.type === "word") {
-        var lt1 = toks[1];
-        if (lt1.type === "word" && (lt1.value === "app" || lt1.value === "prp")) {
-          return { t: "listop", op: lt1.value, name: t0.value, expr: parseExprFrom(toks.slice(2), lineNo), line: lineNo };
-        }
-        if (toks.length >= 4) {
-          var isOpen = (lt1.type === "sym" && lt1.value === "[") || (lt1.type === "word" && lt1.value === "u");
-          var lt2 = toks[2], lt3 = toks[3];
-          var isClose = (lt2.type === "sym" && lt2.value === "]") || (lt2.type === "word" && lt2.value === "n");
-          var isPlusEq = (lt3.type === "sym" && lt3.value === "+=") || (lt3.type === "word" && lt3.value === "ada");
-          if (isOpen && isClose && isPlusEq) {
-            return { t: "listop", op: "app", name: t0.value, expr: parseExprFrom(toks.slice(4), lineNo), line: lineNo };
-          }
-        }
-      }
       /* Dynamic field assignment (sys-migration v2 §5a.3):
          `r[name] as val` — set the field named by a string
          expression on the row r, creating it if it does not
@@ -3320,7 +3386,7 @@
         case "bool": return "bln";
         case "nul": return "nul";
         case "list": {
-          if (!e.items.length) return "lst any";
+          if (!e.items.length) return e.elemType ? "lst " + e.elemType : "lst any";
           var lt0 = "any";
           for (var li = 0; li < e.items.length; li++) { var it = inferCheckType(e.items[li], T, entry, registry); if (it !== "any") { lt0 = it; break; } }
           return "lst " + lt0;
@@ -3897,7 +3963,14 @@
             walk(st.catchBlock, scopes, inLoop); walk(st.finBlock, scopes, inLoop); return;
           }
           if (st.t === "swi") { annotateAsks(st.expr, null); checkExpr(st.expr, scopes, inLoop); st.cases.forEach(function (c) { checkExpr(c.value, scopes, inLoop); walk(c.block, scopes, inLoop); }); walk(st.defBlock, scopes, inLoop); return; }
-          if (st.t === "listop" || st.t === "dynassign") {
+          if (st.t === "listop") {
+            if (st.target) checkExpr(st.target, scopes, inLoop);
+            else checkIdent(st.name, st.line, scopes);
+            annotateAsks(st.expr, null);
+            checkExpr(st.expr, scopes, inLoop);
+            return;
+          }
+          if (st.t === "dynassign") {
             checkIdent(st.name, st.line, scopes);
             if (st.idx) checkExpr(st.idx, scopes, inLoop);
             annotateAsks(st.expr, null);
@@ -4397,12 +4470,34 @@
         case "listop": {
           /* Decision 6: items app x (end) / items prp x (front) —
              the desktop spelling items[] += x parses to this same
-             node. In place; returns nothing. */
-          if (!Object.prototype.hasOwnProperty.call(env, stmt.name))
-            throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
-          var lst = env[stmt.name];
+             node. The target may be a member / index chain
+             (gameState.players app p, grid[0] app 2 — Dec 12,
+             2026). In place; returns nothing. Semantics: the
+             list object itself is mutated, exactly as a bare
+             items app x mutates items — so appending to a list
+             field of an instance changes that instance's list,
+             and any other reference to the same list sees it.
+             wth is the copying operation; app/prp/pop/pul are
+             the in-place ones, on fields as on variables. To
+             advance state purely, build the new list and wth it
+             in, or append to a fresh instance's list (the Setup
+             shape: gameState as new GameState(), then append). */
+          var lst, lstLabel;
+          if (stmt.target && stmt.target.t !== "ident") {
+            var rootT = stmt.target;
+            while (rootT && (rootT.t === "member" || rootT.t === "index")) rootT = rootT.obj;
+            if (rootT && rootT.t === "ident" && rootT.name === "prev")
+              throw CSError("prev. is the frozen previous-run snapshot — '" + stmt.op + "' cannot change it. Copy the list into a variable first, or append to this run's own list", stmt.line);
+            lst = evalExpr(stmt.target, env, ctx);
+            lstLabel = "the list here";
+          } else {
+            if (!Object.prototype.hasOwnProperty.call(env, stmt.name))
+              throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
+            lst = env[stmt.name];
+            lstLabel = "'" + stmt.name + "'";
+          }
           if (!Array.isArray(lst))
-            throw CSError("'" + stmt.name + " " + stmt.op + " …' needs '" + stmt.name + "' to be a list — it is a " + typeName(lst) + ". " + (stmt.op === "app" ? "app adds one item at the end of a list" : "prp adds one item at the front of a list"), stmt.line);
+            throw CSError(lstLabel + " " + stmt.op + " … needs " + lstLabel + " to be a list — it is a " + typeName(lst) + ". " + (stmt.op === "app" ? "app adds one item at the end of a list" : "prp adds one item at the front of a list"), stmt.line);
           var lval = evalExpr(stmt.expr, env, ctx);
           if (stmt.op === "app") lst.push(lval); else lst.unshift(lval);
           return;

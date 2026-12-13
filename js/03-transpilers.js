@@ -637,6 +637,14 @@ function emitE(node, ctx) {
     case "nul": return lang === "py" ? "None" : "null";
     case "list": {
       var items = node.items.map(function (e) { return emitE(e, ctx); });
+      /* new str[] (Dec 12, 2026): the empty list with its element
+         type stated emits that type in the typed targets, so it
+         appends into a lst lst str field without a conversion. */
+      if (!items.length && node.elemType) {
+        if (lang === "cs") return "new List<" + tType(node.elemType, "cs") + ">()";
+        if (lang === "java") return "new ArrayList<" + tBoxed(tType(node.elemType, "java")) + ">()";
+        return "[]";
+      }
       if (lang === "cs") return items.length ? "new List<dynamic> { " + items.join(", ") + " }" : "new List<dynamic>()";
       if (lang === "java") return items.length ? "new ArrayList<>(List.of(" + items.join(", ") + "))" : "new ArrayList<>()";
       return "[" + items.join(", ") + "]";
@@ -712,6 +720,7 @@ function emitE(node, ctx) {
             if (fld && (fld.type === "int" || fld.type === "lng")) return "((Number) " + raw + ").intValue()";
             if (fld && (fld.type === "num" || fld.type === "dbl" || fld.type === "flt")) return "((Number) " + raw + ").doubleValue()";
             if (fld && fld.type === "bln") return "(Boolean) " + raw;
+            if (fld && fld.type.indexOf("lst") === 0) return "(List) " + raw;
             return raw;
           }
           return objE + "." + name;
@@ -803,7 +812,9 @@ function emitE(node, ctx) {
       if (pk && pk !== "lst") throw CSError("Transpiler: " + node.op + " needs a list — the value here is not a list (" + node.op + " takes " + (node.op === "pop" ? "the last" : "the first") + " item of a list)", node.line);
       if (lang === "py") return (node.op === "pop" ? "cs_pop(" : "cs_pul(") + po + ")";
       if (lang === "cs") return (node.op === "pop" ? "Cs.Pop(" : "Cs.Pul(") + po + ")";
-      if (lang === "java") return (node.op === "pop" ? "Cs.pop(" : "Cs.pul(") + po + ")";
+      if (lang === "java") return node.obj.t === "ident"
+        ? (node.op === "pop" ? "Cs.pop(" : "Cs.pul(") + po + ")"
+        : (node.op === "pop" ? "Cs.pop((List) (" : "Cs.pul((List) (") + po + "))";
       return (node.op === "pop" ? "csPop(" : "csPul(") + po + ")";
     }
     case "cast": {
@@ -1159,6 +1170,12 @@ function kindFromTypeStr(t) {
   if (t.indexOf("lst ") === 0) { var e = t.slice(4); return { kind: "lst", elemKind: e === "row" ? "row" : "scalar", elemType: e }; }
   if (t === "lst") return { kind: "lst", elemKind: "scalar" };
   if (t.indexOf(".") > 0) return { kind: "cls", clsId: t };
+  /* A bare class type (GameState, Dec 12 2026) is a class
+     instance too — a field map in every target, never a scalar.
+     collectVarTypes resolves it to its qualified id where the
+     registry allows; even unresolved, member reads must take the
+     key-access path, not obj.field on a dict/Map/Dictionary. */
+  if (/^[A-Z]/.test(t)) return { kind: "cls", clsId: t };
   return { kind: "scalar" };
 }
 /* The registry entry a call means, for type inference: the plain
@@ -1197,6 +1214,7 @@ function typeOfExpr(e, ctx) {
     case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
     case "bool": return "bln";
     case "list": {
+      if (!e.items.length && e.elemType) return "lst " + e.elemType;
       var ts = e.items.map(function (x) { return typeOfExpr(x, ctx); });
       if (ts.length && ts.every(function (x) { return x === ts[0] && x !== "any"; })) return "lst " + ts[0];
       return "lst any";
@@ -1410,7 +1428,7 @@ function retConvert(vE, node, port, ctx) {
   if (lang === "java") {
     var base = t.split(" ")[0];
     if (base === "any") return vE;
-    if (base === "lst" || base === "row" || base === "dct" || base.indexOf(".") > 0) return "(" + tType(t, lang) + ") " + vE;
+    if (base === "lst" || base === "row" || base === "dct" || base.indexOf(".") > 0 || /^[A-Z]/.test(base)) return "(" + tType(t, lang) + ") " + vE;
     if (base === "str" || base === "chr") return "(String) " + vE;
     if (base === "bln") return "(Boolean) " + vE;
     if (base === "num" || base === "dbl" || base === "dec") return "((Number) " + vE + ").doubleValue()";
@@ -1535,10 +1553,17 @@ function emitStmt(stmt, em, ctx, ind) {
          spelling items[] += x, the same AST node) — the native
          in-place add per target (sys-migration v2 §5a.1: JS push,
          Python append, C# Add, Java add; prp is the front form). */
-      var lk = ctx.env[stmt.name] || null;
+      var lk = stmt.name ? (ctx.env[stmt.name] || null) : null;
       if (lk && lk.kind && lk.kind !== "lst")
         throw CSError("Transpiler: '" + stmt.name + " " + stmt.op + " …' needs '" + stmt.name + "' to be a list — it is not (" + stmt.op + (stmt.op === "app" ? " adds one item at the end of a list" : " adds one item at the front of a list") + ")", stmt.line);
-      var ltgt = safeName(stmt.name, lang), lvalE = emitE(stmt.expr, ctx);
+      /* Member / index target (gameState.players app p, grid[0]
+         app 2 — Dec 12, 2026): emit the target expression and add
+         in place, the same mutation the interpreter makes. Java
+         casts to List (a class field read is Object statically);
+         C# reads it dynamic, Python/JS hold the list directly. */
+      var ltgt = stmt.target && stmt.target.t !== "ident" ? emitE(stmt.target, ctx) : safeName(stmt.name, lang);
+      if (lang === "java" && stmt.target && stmt.target.t !== "ident") ltgt = "((List) (" + ltgt + "))";
+      var lvalE = emitE(stmt.expr, ctx);
       if (stmt.op === "app") {
         if (lang === "py") em.add(ltgt + ".append(" + lvalE + ")", stmt.line, ind);
         else if (lang === "cs") em.add(ltgt + ".Add(" + lvalE + ");", stmt.line, ind);
@@ -1572,7 +1597,16 @@ function emitStmt(stmt, em, ctx, ind) {
       else em.add(dtgt + "[" + dnmE + "] = " + dvlE + term, stmt.line, ind);
       return;
     }
-    case "expr": em.add(emitE(stmt.expr, ctx) + term, stmt.line, ind); return;
+    case "expr": {
+      /* Python has no ++: a bare total inc statement is total += 1
+         (emitE's postinc spelling is the value form, for the
+         other targets' for headers). */
+      if (lang === "py" && stmt.expr.t === "postinc" && stmt.expr.obj.t === "ident") {
+        em.add(safeName(stmt.expr.obj.name, lang) + (stmt.expr.delta > 0 ? " += 1" : " -= 1"), stmt.line, ind);
+        return;
+      }
+      em.add(emitE(stmt.expr, ctx) + term, stmt.line, ind); return;
+    }
     case "ret": {
       /* Decision 23: this run's artifacts become the instance's
          new prev. before returning (bare ret: outs as assigned). */
@@ -1709,6 +1743,8 @@ function emitStmt(stmt, em, ctx, ind) {
         if (stmt.init.t === "assign") { initStr = (ctx.declared[stmt.init.name] ? "" : (lang === "py" ? "" : "var ")) + safeName(stmt.init.name, lang) + " = " + emitE(stmt.init.expr, ctx); ctx.declared[stmt.init.name] = true; ctx.env[stmt.init.name] = { kind: "scalar" }; }
         else initStr = emitE(stmt.init.expr, ctx);
         if (stmt.step.t === "assign") stepStr = safeName(stmt.step.name, lang) + " = " + emitE(stmt.step.expr, ctx);
+        else if (stmt.step.t === "expr" && lang === "py" && stmt.step.expr.t === "postinc" && stmt.step.expr.obj.t === "ident")
+          stepStr = safeName(stmt.step.expr.obj.name, lang) + (stmt.step.expr.delta > 0 ? " += 1" : " -= 1");
         else if (stmt.step.t === "expr") stepStr = emitE(stmt.step.expr, ctx);
         else stepStr = "";
         var cond = emitE(stmt.cond, ctx);
@@ -1972,8 +2008,24 @@ function literalDefault(p, ctx) {
    as a Map key, and ch < "0". Returns { kinds, elems }. */
 function collectVarTypes(file, ctx) {
   var kinds = {}, elems = {}, elemSrc = {};
-  file.inPorts.forEach(function (p) { kinds[p.name] = p.type; });
-  file.outPorts.forEach(function (p) { if (!kinds[p.name]) kinds[p.name] = p.type; });
+  /* A bare class type (out GameState gameState — Tom, Dec 12
+     2026) resolves through the file's namespace chain, then
+     user, exactly as the checker resolves it, so member reads
+     find the cls file (field types, gets) in every target. */
+  function normType(t) {
+    if (!t || typeof t !== "string") return t;
+    if (t.indexOf("lst ") === 0) return "lst " + normType(t.slice(4));
+    if (t.indexOf("dct ") === 0) { var dp = t.split(" "); return "dct " + dp[1] + " " + normType(dp.slice(2).join(" ")); }
+    if (t.indexOf(".") > 0 || t.indexOf(" ") >= 0 || !/^[A-Z]/.test(t)) return t;
+    var reg = ctx.registry || {}, ns = file.ns || "", cands = [];
+    while (ns) { cands.push(ns + "." + t); var dot = ns.lastIndexOf("."); ns = dot > 0 ? ns.slice(0, dot) : ""; }
+    cands.push("user." + t); cands.push(t);
+    for (var ci = 0; ci < cands.length; ci++)
+      if (reg[cands[ci]] && reg[cands[ci]].kind === "cls") return cands[ci];
+    return t;
+  }
+  file.inPorts.forEach(function (p) { kinds[p.name] = normType(p.type); });
+  file.outPorts.forEach(function (p) { if (!kinds[p.name]) kinds[p.name] = normType(p.type); });
   if (file.className) kinds.ths = primClassOf(file) || file.clsId || "any";
   function kindOf(e) {
     if (!e || typeof e !== "object") return "any";
@@ -1999,7 +2051,7 @@ function collectVarTypes(file, ctx) {
         if (rk && rk.indexOf(".") > 0 && rk.indexOf(" ") < 0) en = ctx.registry[rk + "." + e.callee.name] || null;
         if (!en && (rk === "str" || rk === "lst" || rk === "row")) { try { en = primShorthandEmitEntry(ctx, rk, e.callee.name, e); } catch (err) { en = null; } }
       }
-      if (en && en.outPorts.length === 1) return en.outPorts[0].type;
+      if (en && en.outPorts.length === 1) return normType(en.outPorts[0].type);
       return "bundle";
     }
     if (e.t === "bin") {
@@ -2024,8 +2076,8 @@ function collectVarTypes(file, ctx) {
   function walkStmts(stmts) {
     (stmts || []).forEach(function (s) {
       if (!s) return;
-      if (s.t === "assign") { var nk = s.declType || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; if (!s.declType && nk === "any" && kinds[s.name] && kinds[s.name] !== "any") nk = kinds[s.name]; kinds[s.name] = nk; }
-      else if (s.t === "listop") { var ak3 = kindOf(s.expr); if (ak3 === "lst ?" && s.expr.t === "ident" && elems[s.expr.name]) ak3 = "lst " + elems[s.expr.name]; if (ak3 && ak3 !== "any" && ak3 !== "bundle") { elems[s.name] = ak3; if (s.expr.t === "ident") elemSrc[s.name] = s.expr.name; } return; }
+      if (s.t === "assign") { var nk = normType(s.declType) || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; if (!s.declType && nk === "any" && kinds[s.name] && kinds[s.name] !== "any") nk = kinds[s.name]; kinds[s.name] = nk; }
+      else if (s.t === "listop" && s.name) { var ak3 = kindOf(s.expr); if (ak3 === "lst ?" && s.expr.t === "ident" && elems[s.expr.name]) ak3 = "lst " + elems[s.expr.name]; if (ak3 && ak3 !== "any" && ak3 !== "bundle") { elems[s.name] = ak3; if (s.expr.t === "ident") elemSrc[s.name] = s.expr.name; } return; }
       else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); if (ek) kinds[s.varName] = ek; if (s.loopName) kinds[s.loopName] = "lst any"; walkStmts(s.block); return; }
       else if (s.t === "expr" && s.expr && s.expr.t === "call" && s.expr.callee && s.expr.callee.t === "member" && s.expr.callee.name === "add" && s.expr.callee.obj && s.expr.callee.obj.t === "ident" && s.expr.args.length) {
         var ak = kindOf(s.expr.args[0].value);
@@ -3231,7 +3283,7 @@ function iterationEntriesEmit(stmt, ctx) {
       return;
     }
     if ((st.t === "whl" || st.t === "feh" || st.t === "for") && st.loopName) put(st.loopName, safeName(st.loopName, ctx.lang));
-    if (st.t === "listop" || st.t === "dynassign") put(st.name, safeName(st.name, ctx.lang));
+    if ((st.t === "listop" || st.t === "dynassign") && st.name) put(st.name, safeName(st.name, ctx.lang));
   });
   return order.map(function (n) { return { name: n, expr: byName[n] }; });
 }
