@@ -138,7 +138,7 @@ function applyAutostyleToSource(src, settings) {
     if (T[0].type === "word" && T[1] && T[1].type === "word" && T[2] &&
         ((T[2].type === "word" && T[2].value === "as") || (T[2].type === "sym" && T[2].value === "="))) {
       var tAt = null;
-      try { tAt = parseTypeAt(T, 0); } catch (e) { tAt = null; }
+      try { tAt = parseTypeAt(T, 0, false, true); } catch (e) { tAt = null; }
       if (tAt && tAt.next === 1) knownVars[T[1].value] = true;
       else if (tAt && tAt.next > 1 && T[tAt.next] && T[tAt.next].type === "word") knownVars[T[tAt.next].value] = true;
     }
@@ -262,7 +262,7 @@ function applyAutostyleToSource(src, settings) {
       if (gi === 0) { styles[g[0]] = "syntax"; startAt = 1; }
       var gToks = g.slice(startAt).map(function (idx) { return T[idx]; });
       var tp = null;
-      try { tp = parseTypeAt(gToks, 0); } catch (e) { tp = null; }
+      try { tp = parseTypeAt(gToks, 0, false, true); } catch (e) { tp = null; }
       if (!tp) {
         for (var q = startAt; q < g.length; q++) styles[g[q]] = bodyStyleFor(T, g[q]);
         return;
@@ -284,6 +284,9 @@ function applyAutostyleToSource(src, settings) {
             styles[idx2] = idx2 === typeWordIdx[typeWordIdx.length - 1] ? "cls" : "ns";
           else if (isDotTok(T[idx2 - 1])) styles[idx2] = "cls";
           else if (isDotTok(T[idx2 + 1])) styles[idx2] = "ns";
+          /* A bare class type word (Player, lst Player) styles
+             as the class it is, not as syntax. */
+          else if (/^[A-Z]/.test(t2.value)) styles[idx2] = "cls";
           else styles[idx2] = "syntax";
         } else if (q2 === namePos) {
           styles[idx2] = t2.type === "word" ? "variable" : bodyStyleFor(T, idx2);

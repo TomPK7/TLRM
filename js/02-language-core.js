@@ -205,6 +205,22 @@
       }
       return { id: null, entry: null, candidates: [] };
     }
+    /* A class reference (new Player(), a Player / lst Player
+       type) resolves the same way an unqualified call does: exact
+       full name first, then relative to the caller's namespace
+       chain, then user. Returns the class entry or null. */
+    function resolveClassEntry(registry, classId, callerNs) {
+      if (!registry || !classId) return null;
+      var exact = registry[classId];
+      if (exact && exact.kind === "cls") return exact;
+      var chain = nsChainOf(callerNs);
+      if (chain.indexOf(DEFAULT_NS) < 0) chain.push(DEFAULT_NS);
+      for (var i = 0; i < chain.length; i++) {
+        var e = registry[chain[i] + "." + classId];
+        if (e && e.kind === "cls") return e;
+      }
+      return null;
+    }
     function unqualifiedProblemText(name, callerNs, candidates) {
       if (candidates.length > 1)
         return "'" + name + "' is ambiguous — it could mean " + candidates.join(" or ") + ". Write the full name to say which one you mean.";
@@ -1326,6 +1342,13 @@
           }
         }
         var declType = parseTypeAt(toks, 0);
+        /* A bare class type local (Player p = leader): two words
+           then as / = is no other statement form, so the first
+           word is the class. The app / prp guard keeps a list
+           append (Items app x) out of this reading. */
+        if (!declType && toks[1].type === "word" && toks[1].value !== "app" && toks[1].value !== "prp" &&
+            toks[2] && ((toks[2].type === "word" && toks[2].value === "as") || (toks[2].type === "sym" && toks[2].value === "=")))
+          declType = parseTypeAt(toks, 0, false, true);
         if (declType && declType.next < toks.length) {
           var nmTok = toks[declType.next], afterNm = toks[declType.next + 1];
           if (nmTok && nmTok.type === "word" && !TYPE_WORDS[nmTok.value] && nmTok.value !== "lst" && nmTok.value !== "dct" &&
@@ -1426,22 +1449,31 @@
 
     /* Decision 10: read a type at toks[start] — a plain type
        word (str, int, dbl, bln, …), a compound type whose pieces
-       stay together (lst str, dct str int), or a dotted class
-       type (cards.Card, alpha: cards dt Card). Returns
-       { type, next } or null when no type starts there. An
-       element type after lst / dct is consumed only when a
-       further word follows it for the name — `lst parts` is the
-       type lst and the name parts, `lst str parts` is the type
-       lst str and the name parts. With greedy set, element types
-       are consumed regardless (used to name the type in the
-       name-first error message). */
-    function parseTypeAt(toks, start, greedy) {
+       stay together (lst str, dct str int), or a class type,
+       dotted (cards.Card, alpha: cards dt Card) or bare (Player,
+       resolved against the declaring file's namespace chain the
+       way an unqualified call is). Returns { type, next } or
+       null when no type starts there. An element type after
+       lst / dct is consumed only when a further word follows it
+       for the name — `lst parts` is the type lst and the name
+       parts, `lst str parts` is the type lst str and the name
+       parts, `lst Player players` is the type lst Player and
+       the name players. With greedy set, element types are
+       consumed regardless (used to name the type in the
+       name-first error message). A bare class name is read only
+       where allowBare is set — element position after lst / dct,
+       and the declaration positions (ports, fields, typed
+       locals) whose callers pass it — because in open statement
+       position a lone word is a variable, not a type: `Items
+       app x` must stay a list append, never a declaration of
+       Items-typed app. */
+    function parseTypeAt(toks, start, greedy, allowBare) {
       var t0 = toks[start];
       if (!t0 || t0.type !== "word") return null;
       if (t0.value === "lst" || t0.value === "dct") {
         var parts = [t0.value], i = start + 1, maxElem = t0.value === "lst" ? 1 : 2;
         for (var k = 0; k < maxElem; k++) {
-          var sub = parseTypeAt(toks, i, greedy);
+          var sub = parseTypeAt(toks, i, greedy, true);
           if (!sub) break;
           if (!greedy && !(sub.next < toks.length && toks[sub.next].type === "word")) break;
           parts.push(sub.type); i = sub.next;
@@ -1456,6 +1488,7 @@
         segs.push(toks[j + 2].value); j += 2;
       }
       if (segs.length >= 2) return { type: segs.join("."), next: j + 1 };
+      if (allowBare && !CS_SYNTAX_WORDS[t0.value]) return { type: t0.value, next: start + 1 };
       return null;
     }
 
@@ -1473,6 +1506,12 @@
         var gt = groups[g];
         if (!gt.length) continue;
         var tp = parseTypeAt(gt, 0);
+        /* A bare class type (in Player leader): the first word is
+           the class, the second the name — unless the second word
+           starts a type, which is the name-first trap below
+           (in bill dbl), kept as its specific error. */
+        if (!tp && gt.length >= 2 && gt[1].type === "word" && !parseTypeAt(gt, 1))
+          tp = parseTypeAt(gt, 0, false, true);
         if (!tp) {
           if (gt[0].type === "word" && parseTypeAt(gt, 1)) {
             var greedyType = parseTypeAt(gt, 1, true);
@@ -2053,8 +2092,7 @@
        exactly what the interpreter holds. */
     function isInstance(v) { return !!v && typeof v === "object" && !Array.isArray(v) && typeof v.__cls === "string"; }
     function classDef(ctx, clsId) {
-      var c = ctx && ctx.registry ? ctx.registry[clsId] : null;
-      return c && c.kind === "cls" ? c : null;
+      return ctx && ctx.registry ? resolveClassEntry(ctx.registry, clsId, ctx.currentNs || null) : null;
     }
     /* Decision 5 access gate (sys-migration v2 §5f): a class's
        modifier (entry.access, default pub) controls extension only —
@@ -2299,8 +2337,8 @@
     function fieldCoverable(cls, f, registry, visiting) {
       if (f.def || f.opt) return true;
       if (primitiveDefault(f.type).ok) return true;
-      var target = registry ? registry[f.type] : null;
-      if (!target || target.kind !== "cls") return false;
+      var target = registry ? resolveClassEntry(registry, f.type, cls ? cls.ns : null) : null;
+      if (!target) return false;
       return hasUsableParameterless(target, registry, (visiting || []).concat([cls.id]));
     }
     function hasUsableParameterless(cls, registry, visiting) {
@@ -3096,6 +3134,10 @@
       if (base === "int" || base === "lng" || base === "sht" || base === "byt") return (typeof value === "number" && Math.floor(value) === value) ? 2 : -1;
       if (base === "num" || base === "dbl" || base === "flt" || base === "dec" || base === "uin" || base === "ulg" || base === "ush" || base === "sbt") return typeof value === "number" ? 2 : -1;
       if (base.indexOf(".") > 0) return (isInstance(value) && value.__cls === type) ? 2 : -1;
+      /* A bare class type (Player) matches an instance whose
+         class's last segment is that name, the same reading
+         typesFit gives it. */
+      if (!TYPE_WORDS[base]) return (isInstance(value) && String(value.__cls).split(".").pop() === type) ? 2 : -1;
       return 0;
     }
     function overloadSig(e) {
@@ -3172,6 +3214,14 @@
       if (db === "any" || ab === "any") return true;
       if (a === "bundle") return false;
       if (d === a) return true;
+      /* A bare class type (Player) and its qualified form
+         (Games.Player) are the same type: the bare name resolves
+         against the declaring file's namespace chain, which the
+         checker does not re-walk here, so a last-segment match
+         fits. Two different qualified classes still mismatch. */
+      if (d.indexOf(" ") < 0 && a.indexOf(" ") < 0 &&
+          ((d.indexOf(".") < 0 && a.split(".").pop() === d) ||
+           (a.indexOf(".") < 0 && d.split(".").pop() === a))) return true;
       if (db === "lst" || ab === "lst") {
         if (db !== "lst" || ab !== "lst") return false;
         var de = d.slice(4), ae = a.slice(4);
@@ -3229,7 +3279,7 @@
           return "lst " + lt0;
         }
         case "rowlit": return "row";
-        case "new": return e.classId || "any";
+        case "new": { var ncls = resolveClassEntry(registry, e.classId, entry ? entry.ns : null); return ncls ? ncls.id : (e.classId || "any"); }
         case "ident": return T.types[e.name] || "any";
         case "member": {
           if (e.name === "len") return "int";
@@ -3578,8 +3628,8 @@
             return;
           case "new": {
             e.args.forEach(function (a) { checkExpr(a.value, scopes, inLoop); });
-            var cls = registry[e.classId];
-            if (cls && cls.kind === "cls") {
+            var cls = resolveClassEntry(registry, e.classId, entry ? entry.ns : null);
+            if (cls) {
               validateDeclaredCtors(cls, registry);
               var picked = selectCtor(cls, e.args.map(function (a) {
                 return { name: a.name, type: inferCheckType(a.value, T, entry, registry) };
@@ -3665,7 +3715,7 @@
             return;
           }
           case "new": {
-            var cls2 = registry[e.classId];
+            var cls2 = resolveClassEntry(registry, e.classId, entry ? entry.ns : null);
             var npos = 0;
             e.args.forEach(function (a) {
               var ft = null;

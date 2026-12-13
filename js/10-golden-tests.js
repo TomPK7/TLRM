@@ -3336,6 +3336,52 @@ function seedFilledRegistry(reg) {
         if (libraryNamespaceOf({ id: "a.b.foo", kind: "mapp", source: "ns a dt b\nmapp foo\n  out str r\n  r = \"x\"\n  ret\n" }) !== "a.b") fails.push("library namespace not full");
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "segments styled · chain roles kept · dt<->dot ns line · nested paths · dep scan exact" };
       }
+    }    ,
+    {
+      name: "Bare class types: lst Player / lst lst Player fields, ports, locals (GamesState)",
+      expected: "ns Games GamesState with in lst Player players and in lst lst str cardSets parses (Tom's exact class, cmt lines included); lst lst Player, plain Player field/port, lst Player and Player typed locals, and new Player() all resolve against the Games namespace; parameterless GamesState defaults both lists to []; lst str into lst Player is a check mismatch; lst parts still means type lst name parts and the name-first traps still error; all four targets emit nested list types with no sys",
+      run: function (reg) {
+        var fails = [];
+        var srcs = [
+          "ns Games\npub cls Player\n  in str name\n  in int score = 0\n",
+          "ns Games\npub cls GamesState\n  in lst Player players\n  in lst lst str cardSets\n  cmt in str name\n  cmt use mapp label\n",
+          "ns Games\nmapp Setup\n  in lst str names\n  out GamesState state, int total, str first\n  lst Player team = []\n  feh n in names\n    team app new Player(name: n, score: 2)\n  lst lst Player piles = [team]\n  Player leader = piles[0][0]\n  first = leader.name\n  state = new GamesState(players: team, cardSets: [[\"a\", \"b\"], [\"c\"]])\n  total = state.players.len + state.cardSets[0].len\n  ret\n",
+          "ns Games\nmapp Roster\n  in lst Player players\n  in lst lst Player piles\n  in Player leader\n  out int n\n  n = players.len + piles[0].len + leader.score\n  ret\n"
+        ];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        srcs.forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        var gs = r2["Games.GamesState"];
+        if (!gs || gs.fields.map(function (f) { return f.type + " " + f.name; }).join(",") !== "lst Player players,lst lst str cardSets")
+          fails.push("GamesState fields: " + (gs && JSON.stringify(gs.fields)));
+        var b = invoke(r2["Games.Setup"], named({ names: ["Ada", "Bo"] }), gtCtx(r2), 1);
+        if (b.total !== 4 || b.first !== "Ada") fails.push("Setup total/first: " + b.total + "/" + b.first);
+        if (!b.state || b.state.__cls !== "Games.GamesState" || b.state.players.length !== 2 ||
+            b.state.players[0].__cls !== "Games.Player" || b.state.players[1].name !== "Bo")
+          fails.push("Setup state: " + JSON.stringify(b.state));
+        var empty = runProbe(r2, "ns Games\nmapp Empty\n  out int n\n  GamesState s = new GamesState()\n  n = s.players.len + s.cardSets.len\n  ret\n", {}).bundle;
+        if (empty.n !== 0) fails.push("parameterless defaults: n=" + empty.n);
+        var badErr = probeError(r2, "ns Games\nmapp Bad\n  in lst str names\n  out int n\n  lst Player team = names\n  n = team.len\n  ret\n", { names: ["x"] });
+        if (!badErr || badErr.message.indexOf("lst Player") < 0) fails.push("mismatch not a check error: " + (badErr && badErr.message));
+        var noElem = parseFile("ns Games\nmapp M\n  in lst parts\n  out int n\n  n = parts.len\n  ret\n");
+        if (noElem.inPorts[0].type !== "lst" || noElem.inPorts[0].name !== "parts") fails.push("lst parts reading changed");
+        var trapErr = null;
+        try { parseFile("ns Games\nmapp M\n  in bill dbl\n  out dbl r\n  r = bill\n  ret\n"); } catch (e) { trapErr = e; }
+        if (!trapErr || trapErr.message.indexOf("type-first") < 0) fails.push("name-first port trap lost");
+        var cs = transpileFile(r2["Games.Roster"], "cs", r2).code;
+        var java = transpileFile(r2["Games.Roster"], "java", r2).code;
+        var py = transpileFile(r2["Games.Roster"], "py", r2).code;
+        if (cs.indexOf("List<dynamic> players") < 0 || cs.indexOf("List<List<dynamic>> piles") < 0) fails.push("cs list types");
+        if (java.indexOf("List<Map<String, Object>> players") < 0 || java.indexOf("List<List<Map<String, Object>>> piles") < 0) fails.push("java list types");
+        if (py.indexOf("players: list[dict]") < 0 || py.indexOf("piles: list[list[dict]]") < 0) fails.push("py list types");
+        ["cs", "java", "py", "js"].forEach(function (lang) {
+          ["Games.Setup", "Games.Roster", "Games.GamesState"].forEach(function (id) {
+            var body = transpileFile(r2[id], lang, r2).code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+            if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " " + id);
+          });
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "GamesState parses · Setup total 4 first Ada · defaults [] · mismatch checked · traps kept · List<List<…>> all targets, no sys" };
+      }
     }
 
   ];

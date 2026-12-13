@@ -216,7 +216,16 @@
               "ns a dt b\ncls Card\n  in str name\n  use mapp label\n",
               "ns a dt b Card\nmapp label\n  out str r\n  r = ths.name + \"!\"\n  ret\n"],
       probe: "ns a dt b dt c\nmapp caller\n  in str txt\n  out str r, str s\n  h = helper(txt)\n  r = h.r\n  card = new a.b.Card(name: txt)\n  s = card.label().r\n  ret\n",
-      short: function (v) { return "r = " + JSON.stringify(v.r) + ", s = " + JSON.stringify(v.s); } }
+      short: function (v) { return "r = " + JSON.stringify(v.r) + ", s = " + JSON.stringify(v.s); } },
+    /* Bare class types, executed: GamesState with lst Player
+       players (Tom's class) built by a Setup mapp using lst
+       Player / lst lst Player / Player locals and new Player(),
+       agreeing between interpreter and executed JavaScript. */
+    { key: "lst_class_type", id: "Games.Setup", name: "lst_class_type: lst Player GamesState built in Setup agrees", args: { names: ["Ada", "Bo"] },
+      extra: ["ns Games\npub cls Player\n  in str name\n  in int score = 0\n",
+              "ns Games\npub cls GamesState\n  in lst Player players\n  in lst lst str cardSets\n  cmt in str name\n  cmt use mapp label\n"],
+      probe: "ns Games\nmapp Setup\n  in lst str names\n  out int total, str first, int players\n  lst Player team = []\n  feh n in names\n    team app new Player(name: n, score: 2)\n  lst lst Player piles = [team]\n  Player leader = piles[0][0]\n  first = leader.name\n  state = new GamesState(players: team, cardSets: [[\"a\", \"b\"], [\"c\"]])\n  players = state.players.len\n  total = players + state.cardSets[0].len\n  ret\n",
+      short: function (v) { return "total = " + v.total + ", first = " + JSON.stringify(v.first) + ", players = " + v.players; } }
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",

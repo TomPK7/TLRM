@@ -40,6 +40,9 @@ function tType(typeStr, lang) {
      __cls type tag and __v version inside it. No CShort namespace
      name is emitted as an identifier (emitter non-leak rule). */
   if (parts[0].indexOf(".") > 0) return lang === "java" ? "Map<String, Object>" : lang === "cs" ? "dynamic" : lang === "py" ? "dict" : "object";
+  /* A bare class type (Player, lst Player) carries exactly as
+     its qualified form does above. */
+  if (/^[A-Z]/.test(parts[0])) return lang === "java" ? "Map<String, Object>" : lang === "cs" ? "dynamic" : lang === "py" ? "dict" : "object";
   if (parts[0] === "lst") {
     var el = tType(parts.slice(1).join(" ") || "any", lang);
     if (lang === "cs") return "List<" + el + ">";
@@ -873,8 +876,8 @@ function emitE(node, ctx) {
          unoffered or ambiguous construction, and an omitted field
          no default can cover, are transpile-time check errors —
          never emitted code with a silent nul. */
-      var clsN = ctx.registry[node.classId];
-      if (!clsN || clsN.kind !== "cls") throw CSError("Transpiler: '" + node.classId + "' is not a class in the library — not transpiled", node.line);
+      var clsN = resolveClassEntry(ctx.registry, node.classId, ctx.file ? ctx.file.ns : null);
+      if (!clsN) throw CSError("Transpiler: '" + node.classId + "' is not a class in the library — not transpiled", node.line);
       validateDeclaredCtors(clsN, ctx.registry);
       var pickedN = selectCtor(clsN, node.args.map(function (a) {
         return { name: a.name, type: a.value.t === "nul" ? "nul" : typeOfExpr(a.value, ctx), value: a.value };
@@ -883,14 +886,14 @@ function emitE(node, ctx) {
       var pairs = clsN.fields.map(function (f) {
         return { name: f.name, text: pickedN.bound[f.name] ? emitE(pickedN.bound[f.name].value, ctx) : fieldDefaultEmit(clsN, f, ctx, false) };
       });
-      if (lang === "js") return "({ __cls: " + JSON.stringify(node.classId) + ", __v: 1" + (pairs.length ? ", " + pairs.map(function (p) { return p.name + ": " + p.text; }).join(", ") : "") + " })";
-      if (lang === "py") return "({\"__cls\": " + JSON.stringify(node.classId) + ", \"__v\": 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ": " + p.text; }).join(", ") : "") + "})";
-      if (lang === "cs") return "new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(node.classId) + ", [\"__v\"] = 1" + (pairs.length ? ", " + pairs.map(function (p) { return "[\"" + p.name + "\"] = " + p.text; }).join(", ") : "") + " }";
+      if (lang === "js") return "({ __cls: " + JSON.stringify(clsN.id) + ", __v: 1" + (pairs.length ? ", " + pairs.map(function (p) { return p.name + ": " + p.text; }).join(", ") : "") + " })";
+      if (lang === "py") return "({\"__cls\": " + JSON.stringify(clsN.id) + ", \"__v\": 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ": " + p.text; }).join(", ") : "") + "})";
+      if (lang === "cs") return "new Dictionary<string, dynamic> { [\"__cls\"] = " + JSON.stringify(clsN.id) + ", [\"__v\"] = 1" + (pairs.length ? ", " + pairs.map(function (p) { return "[\"" + p.name + "\"] = " + p.text; }).join(", ") : "") + " }";
       /* Java's Map.of stops at ten pairs; a wider class builds
          through the Cs.wth helper instead of not compiling. */
       if (pairs.length > 8)
-        return "Cs.wth(new java.util.HashMap<String, Object>(), \"__cls\", " + JSON.stringify(node.classId) + ", \"__v\", 1" + pairs.map(function (p) { return ", " + JSON.stringify(p.name) + ", " + p.text; }).join("") + ")";
-      return "new java.util.HashMap<String, Object>(java.util.Map.of(\"__cls\", " + JSON.stringify(node.classId) + ", \"__v\", 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ", " + p.text; }).join(", ") : "") + "))";
+        return "Cs.wth(new java.util.HashMap<String, Object>(), \"__cls\", " + JSON.stringify(clsN.id) + ", \"__v\", 1" + pairs.map(function (p) { return ", " + JSON.stringify(p.name) + ", " + p.text; }).join("") + ")";
+      return "new java.util.HashMap<String, Object>(java.util.Map.of(\"__cls\", " + JSON.stringify(clsN.id) + ", \"__v\", 1" + (pairs.length ? ", " + pairs.map(function (p) { return JSON.stringify(p.name) + ", " + p.text; }).join(", ") : "") + "))";
     }
     case "rowlit": {
       /* Row literal (§5a.2): the target's anonymous shape, in the
@@ -2142,9 +2145,9 @@ function fieldDefaultEmit(cls, f, ctx, typedField) {
   if (f.opt) return ctx.lang === "py" ? "None" : "null";
   var prim = primitiveDefaultEmit(f.type, ctx.lang, typedField);
   if (prim !== null) return prim;
-  var target = ctx.registry ? ctx.registry[f.type] : null;
-  if (target && target.kind === "cls" && hasUsableParameterless(target, ctx.registry, [cls.id]))
-    return emitE({ t: "new", classId: f.type, args: [], line: null }, ctx);
+  var target = ctx.registry ? resolveClassEntry(ctx.registry, f.type, cls ? cls.ns : null) : null;
+  if (target && hasUsableParameterless(target, ctx.registry, [cls.id]))
+    return emitE({ t: "new", classId: target.id, args: [], line: null }, ctx);
   throw CSError(uncoverableFieldText(cls, f, null), null, { stage: "check", fileId: cls.id });
 }
 /* The constructors a cls file emits: every effective constructor,
