@@ -241,7 +241,23 @@
       extra: ["ns Games\npub cls Player\n  in str name = \"\"\n  in int score = 0\n",
               "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"],
       probe: "ns Games dt PotatoDance\nmapp Setup\n  In int playerCount\n  out GameState gameState\n  gameState as new GameState()\n  cmt Create and shuffle deck\n  gameState.cardSets app new str[]\n  cmt Add players and deal cards\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n  }\n  ret\n",
-      short: function (v) { return "players = " + v.players.length + ", cardSets = " + JSON.stringify(v.cardSets); } }
+      short: function (v) { return "players = " + v.players.length + ", cardSets = " + JSON.stringify(v.cardSets); } }    ,
+    /* Index assignment (Dec 12, 2026), executed: bare/member/
+       nested element sets and a swap, interpreter and generated
+       JavaScript agreeing in place. */
+    { key: "exec_idxassign", id: "Games.exec_idxassign", name: "exec_idxassign: items[i] / state.players[0] / grid[0][1] sets and a swap agree", args: { items: ["a", "b", "c"] },
+      extra: ["ns Games\npub cls Player\n  in str name = \"\"\n  in int score = 0\n",
+              "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"],
+      probe: "ns Games\nmapp exec_idxassign\n  in lst str items\n  out lst str r, lst lst str grid, str first, str set0\n  grid = [[\"a\", \"b\"], [\"c\", \"d\"]]\n  grid[0][1] as \"z\"\n  GameState state as new GameState()\n  state.players app new Player(name: \"Ada\")\n  state.players[0] as new Player(name: \"Bo\")\n  state.cardSets app [\"x\"]\n  state.cardSets[0][0] as \"y\"\n  tmp = items[0]\n  items[0] as items[2]\n  items[2] as tmp\n  first = state.players[0].name\n  set0 = state.cardSets[0][0]\n  r = items\n  ret\n",
+      short: function (v) { return "r = " + JSON.stringify(v.r) + ", grid = " + JSON.stringify(v.grid) + ", first = " + v.first + ", set0 = " + v.set0; } },
+    /* Fisher-Yates in pure CShort (test fixture only — no
+       sys.shuffle ships; Tom is writing his own in Games):
+       swap via index assignment, sys.random seed threading,
+       seed 42 exact order in interpreter and executed JS. */
+    { key: "exec_shuffle_fixture", id: "fixture.shuffle", name: "exec_shuffle_fixture: Fisher-Yates swap + sys.random threading, seed 42 exact order agrees", args: { items: ["a", "b", "c", "d", "e", "f", "g", "h"], seed: 42 },
+      probe: "ns fixture\nmapp shuffle\n  in lst str items, int seed\n  out lst str r, int next\n  r = []\n  feh x in items\n    r app x\n  int i as r.len - 1\n  whl i gte 1\n    roll = sys.random(seed: seed, min: 0, max: i + 1)\n    seed = roll.seed\n    int j as roll.value\n    tmp = r[i]\n    r[i] as r[j]\n    r[j] as tmp\n    i dec\n  next = seed\n  ret\n",
+      short: function (v) { return "r = " + JSON.stringify(v.r) + ", next = " + v.next; } }
+
   ];
   var TARGET_NOTE = {
     py: "transpiled here \u2014 executed externally with Python 3 during Phase 3 verification (9/9 match)",

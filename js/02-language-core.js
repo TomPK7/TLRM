@@ -1336,6 +1336,25 @@
       return { stmt: stmt, next: cnext };
     }
 
+    /* A short written form of an assignment target, for error
+       messages: items, gameState.players, grid[0][1], r[name]. */
+    function targetLabel(node) {
+      if (!node || typeof node !== "object") return "the value here";
+      if (node.t === "ident") return node.name;
+      if (node.t === "member") return targetLabel(node.obj) + "." + node.name;
+      if (node.t === "index") {
+        var ix = node.idx;
+        var inner = ix.t === "num" ? String(ix.value) : ix.t === "str" ? JSON.stringify(ix.value) : ix.t === "ident" ? ix.name : "…";
+        return targetLabel(node.obj) + "[" + inner + "]";
+      }
+      return "the value here";
+    }
+    function targetRootName(node) {
+      var cur = node;
+      while (cur && (cur.t === "member" || cur.t === "index")) cur = cur.obj;
+      return cur && cur.t === "ident" ? cur.name : null;
+    }
+
     function parseStatementFromToks(toks, lineNo) {
       if (!toks.length) throw CSError("Empty statement", lineNo);
       var t0 = toks[0], w0 = t0.type === "word" ? t0.value : null;
@@ -1405,6 +1424,84 @@
         return null;
       })();
       if (listopStmt) return listopStmt;
+      /* Index assignment (Dec 12, 2026, Tom approved late):
+         items[i] as value / items[i] = value sets one element
+         of a list in place — the same in-place family as
+         app / prp / pop / pul (Decision 6), so a swap is
+         tmp = items[i], items[i] as items[j], items[j] as tmp
+         and a Fisher-Yates shuffle is plain CShort over
+         sys.random threading. Every spelling of an index read
+         is a spelling of the write: desktop items[i] = v,
+         alpha items u i n as v, and items at i as v (at takes
+         one primary operand, exactly as the read does, so a
+         computed index groups: items at q i ad 1 p as v).
+         The target is any index chain — a bare list, a member
+         list (gameState.players[0] as p), a nested list
+         (grid[0][1] as x), a list of class / lst / row / any —
+         because the scan below finds the first top-level
+         as / = whose left side parses as an index expression.
+         The older row form is the same statement: r[name] as
+         val sets the field named by a string value on a row
+         (creating it), and r[0] as val replaces an existing
+         positional field, matching the r.0 read. Which of the
+         three a given line is — list element, row field by
+         name, row position — is decided by the target value
+         and the index value at run time (and statically where
+         the checker knows the types), never by the spelling.
+         A member target (obj.field as v) is NOT this form:
+         class fields change on a copy with wth, so it errors
+         naming that instead of reading as a cast and silently
+         doing nothing. Compound forms (items[i] += v) are not
+         a form either — write items[i] as items[i] + v.
+         This scan sits with the listop scan, before the
+         typed-declaration trap below, which would otherwise
+         read state.players as a dotted type and u / [ as the
+         declared name — the same misleading error the member
+         append scan was moved up to avoid. A typed local
+         (str x as items[0]) never matches: its left side does
+         not parse as an index expression. */
+      var idxAssignStmt = (function () {
+        function depthAt2(i) {
+          var d = 0;
+          for (var k = 0; k < i; k++) {
+            var tk = toks[k];
+            if ("bracketRole" in tk && tk.bracketRole) d += tk.bracketRole === "open" ? 1 : -1;
+            else if (tk.type === "sym" && (tk.value === "(" || tk.value === "[" || tk.value === "{")) d++;
+            else if (tk.type === "sym" && (tk.value === ")" || tk.value === "]" || tk.value === "}")) d--;
+          }
+          return d;
+        }
+        for (var ai = 1; ai < toks.length - 1; ai++) {
+          var at2 = toks[ai];
+          var isAssignOp = (at2.type === "word" && at2.value === "as") || (at2.type === "sym" && at2.value === "=");
+          var isCompoundOp = COMPOUND[at2.value] && (at2.type === "sym" || at2.type === "word");
+          if ((!isAssignOp && !isCompoundOp) || depthAt2(ai) !== 0) continue;
+          var lhs = null;
+          try { lhs = parseExprFrom(toks.slice(0, ai), lineNo); } catch (e) { continue; }
+          /* items[i] as str is a cast read of the element, not
+             an assignment of a type name: an as whose right side
+             starts with a cast type word is the cast form
+             (Decision 7), exactly as obj.field as str is. */
+          if (at2.type === "word" && at2.value === "as" && toks[ai + 1] && toks[ai + 1].type === "word" && CAST_TYPE_WORDS[toks[ai + 1].value]) continue;
+          if (lhs.t === "index") {
+            if (isCompoundOp)
+              throw CSError("Compound assignment to an element is not a form — write the value out: items[i] as items[i] + v (index assignment sets one element in place)", lineNo,
+                { stage: "check", token: at2.value, col: at2.col, expected: "items[i] as <value>", found: "'" + at2.value + "'",
+                  hint: "items[i] as items[i] + v reads the element, adds, and sets it back." });
+            return { t: "idxassign", target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
+          }
+          if (lhs.t === "member" && isAssignOp) {
+            var rootM = lhs;
+            while (rootM && (rootM.t === "member" || rootM.t === "index")) rootM = rootM.obj;
+            if (rootM && rootM.t === "ident" && (rootM.name === "ask" || rootM.name === "parm" || rootM.name === "in" || rootM.name === "prev")) continue;
+            throw CSError("Assigning to a field is not a form — '" + targetLabel(lhs) + " as …' does not change the field. Class fields change on a copy: copy = obj wth " + lhs.name + " as … (wth is the copying operation). To set one element of a list field write " + targetLabel(lhs) + "[i] as …, and to set a row field by name write r[name] as …", lineNo,
+              { stage: "check", token: lhs.name, expected: "obj wth " + lhs.name + " as … for a field copy, or " + targetLabel(lhs) + "[i] as … for a list element", found: "'" + targetLabel(lhs) + " as …'",
+                hint: "In-place forms are the list ones: app / prp / pop / pul and items[i] as v. A field itself is replaced only on a wth copy." });
+          }
+        }
+        return null;
+      })();
+      if (idxAssignStmt) return idxAssignStmt;
       /* Decision 10: a typed local reads type-first — `dbl tip as
          (bill / 100) * 10` (alpha) / `dbl tip = ...` (desktop) —
          the same `type name` order as ports and class fields. The
@@ -1456,48 +1553,6 @@
       if (w0 === "thr") return { t: "thr", expr: parseExprFrom(toks.slice(1), lineNo), line: lineNo };
       if (w0 === "brk") return { t: "brk", line: lineNo };
       if (w0 === "ctn") return { t: "ctn", line: lineNo };
-      /* Dynamic field assignment (sys-migration v2 §5a.3):
-         `r[name] as val` — set the field named by a string
-         expression on the row r, creating it if it does not
-         exist. Rows only: the target is a bare name, the index
-         is any string expression (a name, a "literal", or a
-         nested index like names[j] — the scan below finds the
-         bracket that closes the first one, counting nesting).
-         Desktop spelling is the same statement with = for as.
-         A numeric-literal index is NOT this form: list index
-         assignment (items[0] as "z") is not a CShort form at
-         all and stays unparseable — it is refused here by name
-         rather than falling through to the expression parser,
-         where `as` would read it as a cast and silently do
-         nothing. A non-literal index on a list target parses
-         and then errors in the interpreter, which knows the
-         target's type and names the append syntax instead. */
-      if (toks.length >= 5 && t0.type === "word" &&
-          ((toks[1].type === "sym" && toks[1].value === "[") || (toks[1].type === "word" && toks[1].value === "u"))) {
-        var dDepth = 0, dClose = -1;
-        for (var di = 1; di < toks.length; di++) {
-          var dtk = toks[di];
-          /* Decision 22: count the brackets splitLines recognised
-             (bracketRole), so an index named n — r u n n as v —
-             does not close the bracket early. */
-          if ("bracketRole" in dtk ? dtk.bracketRole === "open"
-              : (dtk.type === "sym" && (dtk.value === "[" || dtk.value === "(")) || (dtk.type === "word" && (dtk.value === "u" || dtk.value === "q"))) dDepth++;
-          else if ("bracketRole" in dtk ? dtk.bracketRole === "close"
-              : (dtk.type === "sym" && (dtk.value === "]" || dtk.value === ")")) || (dtk.type === "word" && (dtk.value === "n" || dtk.value === "p"))) {
-            dDepth--;
-            if (dDepth === 0) { dClose = di; break; }
-          }
-        }
-        if (dClose > 2) {
-          var dAs = toks[dClose + 1];
-          if (dAs && ((dAs.type === "word" && dAs.value === "as") || (dAs.type === "sym" && dAs.value === "="))) {
-            var dIdxToks = toks.slice(2, dClose);
-            if (dIdxToks.length === 1 && dIdxToks[0].type === "num")
-              throw CSError("'" + t0.value + "[" + dIdxToks[0].value + "] as …' is not a form — index assignment by position does not exist in CShort. To set a row field by name write '" + t0.value + "[name] as …' with a string name; to add to a list write '" + t0.value + " app …' / '" + t0.value + " prp …', or build a row with new d … b", lineNo);
-            return { t: "dynassign", name: t0.value, idx: parseExprFrom(dIdxToks, lineNo), expr: parseExprFrom(toks.slice(dClose + 2), lineNo), line: lineNo };
-          }
-        }
-      }
       if (toks.length >= 2 && t0.type === "word") {
         var t1 = toks[1];
         if ((t1.type === "sym" && t1.value === "=") || (t1.type === "word" && t1.value === "as")) {
@@ -3408,8 +3463,12 @@
             T.bundles[e.obj.name].forEach(function (p) { if (p.name === e.name) bp = p; });
             return bp ? bp.type : "any";
           }
-          if (ot.indexOf(".") > 0 && ot.indexOf(" ") < 0) {
-            var cls = registry[ot];
+          if (ot.indexOf(" ") < 0 && ot !== "any") {
+            /* A bare class type (Player leader) resolves against
+               the declaring file's namespace chain, the same way
+               new Player() does — so leader.name and a member
+               list's element type are known to the checker. */
+            var cls = resolveClassEntry(registry, ot, entry ? entry.ns : null);
             if (cls && cls.kind === "cls") {
               var fld = null, gt = null;
               cls.fields.forEach(function (x) { if (x.name === e.name) fld = x; });
@@ -3429,6 +3488,7 @@
           var it2 = inferCheckType(e.obj, T, entry, registry);
           if (it2 === "str") return "str";
           if (it2.indexOf("lst ") === 0) return it2.slice(4);
+          if (it2.indexOf("dct ") === 0) { var dp2 = it2.split(" "); return dp2.slice(2).join(" ") || "any"; }
           return "any";
         }
         case "cast": return e.target === "lst" ? "lst any" : (e.target || "any");
@@ -3970,6 +4030,68 @@
             checkExpr(st.expr, scopes, inLoop);
             return;
           }
+          if (st.t === "idxassign") {
+            /* Index assignment (Dec 12, 2026): items[i] as v on a
+               list, r[name] as v / r[0] as v on a row. The
+               checker knows the container type where it is
+               declared: a list element assignment checks the
+               index is numeric and the value fits the element
+               type (lst Player takes a Player, not a str; the
+               inner list of lst lst str takes a str); a known
+               non-list, non-row target (a str, a class instance,
+               a scalar) is a check error naming the form that
+               does work; prev. is the frozen snapshot and
+               refuses, exactly as app / prp refuse it. An any /
+               row element stays permissive, as everywhere else.
+               Bounds are a run-time fact (the length is not
+               known here) and error in the interpreter naming
+               the index and the length. */
+            var idxLabel = targetLabel(st.target);
+            if (targetRootName(st.target) === "prev")
+              checkFail("prev. is the frozen previous-run snapshot — '" + idxLabel + " as …' cannot change it. Copy the list into a variable first (items = prev.<artifact> ?? []), set the element there, and return it as this run's artifact.", st.line, "prev",
+                "prev. reads the previous run (Decision 14); index assignment mutates this run's own list in place, like app / prp.");
+            checkExpr(st.target, scopes, inLoop);
+            var contType = inferCheckType(st.target.obj, T, entry, registry);
+            var idxType = inferCheckType(st.target.idx, T, entry, registry);
+            var elemType = null;
+            if (contType === "lst") elemType = "any";
+            else if (contType.indexOf("lst ") === 0) elemType = contType.slice(4);
+            else if (contType.indexOf("dct ") === 0) { var dparts = contType.split(" "); elemType = dparts.slice(2).join(" ") || "any"; }
+            if (elemType !== null && contType.indexOf("dct") !== 0) {
+              if (idxType !== "any" && idxType !== "nul" && !CHECK_INT_TYPES[checkTypeBase(idxType)] && !CHECK_FLT_TYPES[checkTypeBase(idxType)])
+                checkFail("The index in '" + idxLabel + " as …' must be an int — this index is " + idxType + ". A list element is set by position: items[0] as v, items[i] as v. Setting a field by name (r[name] as v) is the row form.", st.line, null,
+                  "Write an int index, or make the target a row (new d … b) to set fields by name.");
+            }
+            if (contType === "row" || contType.indexOf("dct") === 0) {
+              if (idxType !== "any" && idxType !== "nul" && idxType !== "str" && idxType !== "chr" &&
+                  !CHECK_INT_TYPES[checkTypeBase(idxType)] && !CHECK_FLT_TYPES[checkTypeBase(idxType)])
+                checkFail("The field name in '" + idxLabel + " as …' must be a string (or an int position on a positional row) — this index is " + idxType + ".", st.line, null,
+                  "Write r[\"cost\"] as v, r[name] as v with a string name, or r[0] as v for a positional field.");
+            }
+            if (elemType === null && contType !== "row" && contType !== "any" && contType !== "nul" && contType !== "bundle") {
+              if (contType === "str" || contType === "chr")
+                checkFail("'" + idxLabel + " as …' sets a list element — '" + targetLabel(st.target.obj) + "' is a str, and strings do not change in place. Build the new string and assign the whole value, or split it into a lst str, set the element, and join it back.", st.line, null,
+                  "Index assignment needs a list (items[i] as v) or a row (r[name] as v); a str index only reads a character.");
+              var contCls = resolveClassEntry(registry, contType, entry ? entry.ns : null);
+              if (contCls)
+                checkFail("'" + idxLabel + " as …' sets a list element or a row field — '" + targetLabel(st.target.obj) + "' is a " + contCls.id + " instance, not a list or a row. Class fields are fixed by the cls file; change one on a copy with wth, or set an element of a list field: " + targetLabel(st.target.obj) + ".<listField>[i] as …", st.line, null,
+                  "wth is the copying operation for fields; items[i] as v is the in-place operation for list elements.");
+              checkFail("'" + idxLabel + " as …' sets a list element or a row field — '" + targetLabel(st.target.obj) + "' is " + contType + ", not a list or a row. Index assignment needs a list (items[i] as v) or a row (r[name] as v); assign a scalar with a plain name as value.", st.line, null,
+                "Add to a list with app / prp, set an element with items[i] as v, set a row field with r[name] as v.");
+            }
+            annotateAsks(st.target.obj, null);
+            annotateAsks(st.target.idx, elemType !== null && contType.indexOf("dct") !== 0 ? "int" : (contType === "row" || contType.indexOf("dct") === 0 ? "str" : null));
+            annotateAsks(st.expr, elemType);
+            checkExpr(st.expr, scopes, inLoop);
+            if (elemType !== null) {
+              var valType = inferCheckType(st.expr, T, entry, registry);
+              if (!typesFit(elemType, valType))
+                throw CSError("Type mismatch — the element set by '" + idxLabel + " as …' is declared " + elemType + " (the list is " + contType + "), but this value is " + valType + ". Expected: a " + elemType + " value; found: a " + valType + " value.", st.line,
+                  { stage: "check", fileId: entry.id, expected: elemType + " for the element of '" + targetLabel(st.target.obj) + "'", found: valType,
+                    hint: "Change the value to a " + elemType + ", cast it (`value as " + checkTypeBase(elemType) + "`), or change the declared element type of the list." });
+            }
+            return;
+          }
           if (st.t === "dynassign") {
             checkIdent(st.name, st.line, scopes);
             if (st.idx) checkExpr(st.idx, scopes, inLoop);
@@ -4502,23 +4624,67 @@
           if (stmt.op === "app") lst.push(lval); else lst.unshift(lval);
           return;
         }
+        case "idxassign": {
+          /* Index assignment (Dec 12, 2026): items[i] as v sets
+             one list element in place — the list object itself
+             changes, exactly as app / prp / pop / pul mutate it,
+             so an alias sees the new element and a wth copy
+             (which shares the list unless the field is replaced
+             with a fresh list) is the copying operation. The
+             same statement on a row is the older dynamic field
+             form: r[name] as v sets/creates the named field,
+             r[0] as v replaces an existing positional field
+             (matching the r.0 read; a position that does not
+             exist is an error, never a sparse row). Bounds,
+             a non-int list index, and a non-list/non-row target
+             are errors naming the index, the length, and this
+             line. prev. is the frozen snapshot and refuses,
+             matching app / prp. */
+          var iaLabel = targetLabel(stmt.target);
+          if (targetRootName(stmt.target) === "prev")
+            throw CSError("prev. is the frozen previous-run snapshot — '" + iaLabel + " as …' cannot change it. Copy the list into a variable first, set the element there, and return it as this run's artifact", stmt.line);
+          var iaCont = evalExpr(stmt.target.obj, env, ctx);
+          var iaIdx = evalExpr(stmt.target.idx, env, ctx);
+          if (Array.isArray(iaCont)) {
+            if (typeof iaIdx !== "number" || !Number.isInteger(iaIdx))
+              throw CSError("The index in '" + iaLabel + " as …' must be an int — got " + display(iaIdx) + " (a " + typeName(iaIdx) + "). A list element is set by position: items[0] as v, items[i] as v. Setting a field by name (r[name] as v) is the row form", stmt.line);
+            if (iaIdx < 0 || iaIdx >= iaCont.length)
+              throw CSError("Index " + iaIdx + " is outside the list in '" + iaLabel + " as …' — the list has length " + iaCont.length + (iaCont.length ? " (positions 0 to " + (iaCont.length - 1) + ")" : ", so there is no element to set") + ". Index assignment replaces an existing element; to grow the list write app / prp", stmt.line);
+            iaCont[iaIdx] = evalExpr(stmt.expr, env, ctx);
+            return;
+          }
+          if (typeof iaCont === "string")
+            throw CSError("'" + iaLabel + " as …' sets a list element — '" + targetLabel(stmt.target.obj) + "' is a str, and strings do not change in place. Build the new string and assign the whole value, or split it into a lst str, set the element, and join it back", stmt.line);
+          if (isInstance(iaCont))
+            throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + iaCont.__cls + " instance, not a list or a row. Class fields are fixed by the cls file; change one on a copy with wth, or set an element of a list field: " + targetLabel(stmt.target.obj) + ".<listField>[i] as …", stmt.line);
+          if (iaCont && typeof iaCont === "object") {
+            if (typeof iaIdx === "string") { iaCont[iaIdx] = evalExpr(stmt.expr, env, ctx); return; }
+            if (typeof iaIdx === "number" && Number.isInteger(iaIdx)) {
+              if (Object.prototype.hasOwnProperty.call(iaCont, String(iaIdx))) { iaCont[String(iaIdx)] = evalExpr(stmt.expr, env, ctx); return; }
+              var iaNf = Object.keys(iaCont).length;
+              throw CSError("Row position " + iaIdx + " is out of range in '" + iaLabel + " as …' — this row has " + iaNf + (iaNf === 1 ? " field" : " fields") + " and no positional field " + iaIdx + ". A positional assignment replaces an existing position (r[0] as v, like the r.0 read); to add a field write r[name] as v with a string name", stmt.line);
+            }
+            throw CSError("The field name in '" + iaLabel + " as …' must be a string (or an int position on a positional row) — got " + display(iaIdx) + " (a " + typeName(iaIdx) + ")", stmt.line);
+          }
+          throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + typeName(iaCont) + ", not a list or a row. Index assignment needs a list (items[i] as v) or a row (r[name] as v)", stmt.line);
+        }
         case "dynassign": {
           /* Dynamic field assignment (sys-migration v2 §5a.3):
              r[name] as val — set the field named by a string
              expression on a row, in place; the field is created
              if it does not exist and replaced if it does. Rows
              only, and the name must be a string: both failures
-             are errors naming this CShort line. (List index
-             assignment never reaches here with a numeric index —
-             the parser refuses it — and a list target with any
-             other index errors here, naming the append syntax.) */
+             are errors naming this CShort line. (The parser now
+             produces idxassign for every index assignment,
+             list and row alike; this case is kept only so an
+             older AST shape still executes the same way.) */
           if (!Object.prototype.hasOwnProperty.call(env, stmt.name))
             throw CSError("Unknown name '" + stmt.name + "' — it is not a port, a local, or a step", stmt.line);
           var drow = env[stmt.name];
           if (isInstance(drow))
             throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + drow.__cls + " instance, not a row. Class fields are fixed by the cls file; change one on a copy with '" + stmt.name + " wth field as …', or build a row with new d … b", stmt.line);
           if (Array.isArray(drow))
-            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a list, and index assignment to a list is not a form. Add an item with '" + stmt.name + " app …' / '" + stmt.name + " prp …'; to set fields by name, the target must be a row (new d … b)", stmt.line);
+            throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a list, so its index must be an int position: '" + stmt.name + "[i] as …' sets an element. Add an item with '" + stmt.name + " app …' / '" + stmt.name + " prp …'; to set fields by name, the target must be a row (new d … b)", stmt.line);
           if (!drow || typeof drow !== "object")
             throw CSError("'" + stmt.name + "[name] as …' sets a field on a row — '" + stmt.name + "' is a " + typeName(drow) + ", not a row. Build the row first, e.g. '" + stmt.name + " = new d b'", stmt.line);
           var dname = evalExpr(stmt.idx, env, ctx);

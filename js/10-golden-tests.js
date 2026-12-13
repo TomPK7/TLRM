@@ -3487,6 +3487,98 @@ function seedFilledRegistry(reg) {
         else if (!(ed.compareDocumentPosition(ee) & Node.DOCUMENT_POSITION_FOLLOWING)) fails.push("editorError is not below the editor");
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "Setup 3 players + [[]] · cmd→cmt hint · member/index app/prp/pop/pul + [] += in place, wth copy separate · new str[3] hinted · 4-target member append, no sys · editor-error element below editor" };
       }
+    },
+    {
+      name: "Index assignment: list elements in place, every spelling and target (Dec 12, 2026)",
+      expected: "items[i] as v / items[i] = v / items u i n as v / items at i as v (computed index grouped) set one element in place on a bare list, a member list (state.players[0]), a nested list (grid[0][1], state.cardSets[0][0]), lst Player / lst lst Player / lst lst str / lst row / lst any; an alias sees the set, a wth copy with a fresh list does not (a wth copy sharing the list does); r[name] as v still creates a row field and r[0] as v replaces an existing positional field, including rows[0][name]; all four targets emit list[i] = / list.set(i, v) / row put with no sys, and an any container routes through the setIdx helper",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns Games\npub cls Player\n  in str name = \"\"\n",
+         "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        var forms = runProbe(r2, "ns demo\nmapp forms\n  in lst str items, int i\n  out lst str r, lst str alias\n  alias = items\n  items[0] as \"z\"\n  items u 1 n = \"y\"\n  items at 2 as \"x\"\n  items at q i ad 1 p as \"w\"\n  items at (i + 2) = \"v\"\n  r = items\n  ret\n", { items: ["a", "b", "c", "d", "e"], i: 2 }).bundle;
+        if (!eq(forms.r, ["z", "y", "x", "w", "v"]) || !eq(forms.alias, forms.r))
+          fails.push("spellings/alias: " + JSON.stringify(forms));
+        var targets = runProbe(r2, "ns Games\nmapp targets\n  out lst lst str grid, str first, str set0, lst any mixed, lst row rows\n  grid = [[\"a\", \"b\"], [\"c\", \"d\"]]\n  grid[0][1] as \"z\"\n  grid at 1 at 0 as \"y\"\n  GameState state as new GameState()\n  state.players app new Player(name: \"Ada\")\n  state dt players u 0 n as new Player(name: \"Bo\")\n  state.cardSets app [\"x\"]\n  state.cardSets[0][0] as \"q\"\n  lst lst Player piles = [[new Player(name: \"Cy\")]]\n  piles[0][0] as new Player(name: \"Di\")\n  first = state.players[0].name + piles[0][0].name\n  set0 = state.cardSets[0][0]\n  mixed = [1, \"a\"]\n  mixed[0] as \"s\"\n  mixed[1] as 7\n  rows = [new d name as \"Ember\" cost as 3 b, new d \"Moss\" 1 b]\n  rows[0][\"cost\"] as 5\n  rows[1][0] as \"Fern\"\n  ret\n", {}).bundle;
+        if (!eq(targets.grid, [["a", "z"], ["y", "d"]]) || targets.first !== "BoDi" || targets.set0 !== "q" ||
+            !eq(targets.mixed, ["s", 7]) || targets.rows[0].cost !== 5 || targets.rows[1]["0"] !== "Fern")
+          fails.push("targets: " + JSON.stringify(targets));
+        var wthProbe = runProbe(r2, "ns Games\nmapp wth_probe\n  out str seen, str fresh, str shared\n  GameState state as new GameState()\n  state.players app new Player(name: \"Ada\")\n  GameState alias as state\n  GameState freshCopy as state wth players as []\n  GameState sharedCopy as state wth cardSets as []\n  state.players[0] as new Player(name: \"Bo\")\n  seen = alias.players[0].name\n  fresh = freshCopy.players.len as str\n  shared = sharedCopy.players[0].name\n  ret\n", {}).bundle;
+        if (wthProbe.seen !== "Bo" || wthProbe.fresh !== "0" || wthProbe.shared !== "Bo")
+          fails.push("alias/wth: " + JSON.stringify(wthProbe));
+        var rowProbe = runProbe(r2, "ns demo\nmapp row_probe\n  out row r\n  r = new d \"Ember\" 3 b\n  r[0] as \"Moss\"\n  r[\"cost\"] as 5\n  str nm as \"art\"\n  r[nm] as \"fern.png\"\n  ret\n", {}).bundle;
+        if (rowProbe.r["0"] !== "Moss" || rowProbe.r.cost !== 5 || rowProbe.r.art !== "fern.png")
+          fails.push("row forms: " + JSON.stringify(rowProbe.r));
+        var spellSrc = "ns Games\nmapp spell_probe\n  in lst str items, any box, int i\n  out lst str r, any boxOut, row rowOut\n  items[i] as \"z\"\n  box[i] as \"y\"\n  rowOut = new d name as \"Ember\" b\n  rowOut[\"name\"] as \"Moss\"\n  r = items\n  boxOut = box\n  ret\n";
+        var spellEntry = parseFile(spellSrc); r2[spellEntry.id] = spellEntry;
+        var spell = { js: ["items[i] = ", "csSetIdx(box, i,"], py: ["items[i] = ", "cs_set_idx(box, i,"],
+                      java: ["items.set(i,", "Cs.setIdx(box, i,", ".put(\"name\""], cs: ["items[i] = ", "Cs.SetIdx(box, i,"] };
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(spellEntry, lang, r2).code;
+          spell[lang].forEach(function (frag) { if (code.indexOf(frag) < 0) fails.push(lang + " spelling missing " + frag); });
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " spell_probe");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "as / = / u…n / at (grouped computed) · bare/member/nested/class/lst/row/any targets · alias sees it, wth fresh list does not, wth shared list does · r[name] creates, r[0] replaces · list[i] = / set(i, v) / put / setIdx helper, no sys" };
+      }
+    },
+    {
+      name: "Index assignment: bounds, types, prev. refusal, and a Fisher-Yates shuffle in pure CShort",
+      expected: "out-of-range (negative, == length, empty), fractional, and non-int indexes error naming index/length/line; a str / scalar / class-instance target, a member-field assignment, and items[i] += v error naming the form that works; lst Player element assigned a str and lst lst str inner assigned an int are check mismatches naming the types; prev.r[0] as v refuses the frozen snapshot; a test-fixture shuffle (not a shipped sys.shuffle — none is in the shipped seed) swapping with sys.random(seed:, min:, max:) threading shuffles [a..h] with seed 42 to exactly [b, f, e, d, h, a, g, c], next seed 1027135860, leaving the input list untouched",
+      run: function (reg) {
+        var fails = [];
+        function expectErr(src, args, frag, label) {
+          var e = probeError(reg, src, args);
+          if (!e || e.message.indexOf(frag) < 0 || !e.csLine) fails.push(label + ": " + (e ? e.message : "no error"));
+        }
+        var base = function (body, ports) {
+          return "ns demo\nmapp probe\n  " + (ports || "in lst str items\n  out lst str r") + "\n" + body + "\n  ret\n";
+        };
+        expectErr(base("  int i as 0 - 1\n  items[i] as \"z\"\n  r = items"), { items: ["a"] }, "Index -1 is outside the list", "negative");
+        expectErr(base("  items[1] as \"z\"\n  r = items"), { items: ["a"] }, "length 1 (positions 0 to 0)", "== length");
+        expectErr(base("  items[0] as \"z\"\n  r = items"), { items: [] }, "length 0", "empty");
+        expectErr(base("  items[1.5] as \"z\"\n  r = items"), { items: ["a", "b"] }, "must be an int", "fractional");
+        expectErr(base("  str nm as \"a\"\n  items[nm] as \"z\"\n  r = items"), { items: ["a"] }, "must be an int — this index is str", "non-int check");
+        expectErr(base("  items[idx] as \"z\"\n  r = items", "in lst str items, any idx\n  out lst str r"), { items: ["a"], idx: "a" }, "must be an int — got", "non-int run");
+        expectErr(base("  txt[0] as \"z\"\n  r = txt", "in str txt\n  out str r"), { txt: "abc" }, "strings do not change in place", "str target");
+        expectErr(base("  n[0] as 1\n  r = n", "in int n\n  out int r"), { n: 3 }, "not a list or a row", "scalar target");
+        expectErr("ns demo\nmapp probe\n  out row r\n  r = new d \"Ember\" b\n  r[4] as \"x\"\n  ret\n", {}, "Row position 4 is out of range", "row position");
+        expectErr(base("  items[0] += \"z\"\n  r = items"), { items: ["a"] }, "Compound assignment to an element is not a form", "compound");
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns Games\npub cls Player\n  in str name = \"\"\n",
+         "ns Games\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        function expectErr2(src, args, frag, label) {
+          var e = probeError(r2, src, args);
+          if (!e || e.message.indexOf(frag) < 0 || !e.csLine) fails.push(label + ": " + (e ? e.message : "no error"));
+        }
+        expectErr2("ns Games\nmapp probe\n  in lst Player team\n  out lst Player r\n  team[0] as \"Ada\"\n  r = team\n  ret\n", { team: [] }, "declared Player", "lst Player mismatch");
+        expectErr2("ns demo\nmapp probe\n  in lst lst str grid\n  out lst lst str r\n  grid[0][0] as 1\n  r = grid\n  ret\n", { grid: [["a"]] }, "declared str", "lst lst str inner mismatch");
+        expectErr2("ns Games\nmapp probe\n  out str r\n  GameState state as new GameState()\n  state[0] as \"x\"\n  r = \"\"\n  ret\n", {}, "instance, not a list or a row", "instance target");
+        expectErr2("ns Games\nmapp probe\n  out str r\n  Player p as new Player(name: \"Ada\")\n  p.name as \"Bo\"\n  r = p.name\n  ret\n", {}, "Assigning to a field is not a form", "member field");
+        expectErr("ns demo\npipp prev_probe\n  in lst str items\n  out lst str r\n  prev.r[0] as \"z\"\n  r = prev.r ?? items\n  ret\n", { items: ["a"] }, "frozen previous-run snapshot", "prev refusal");
+        if (typeof shippedLibrarySeed !== "undefined" &&
+            shippedLibrarySeed.some(function (x) { return x.id === "sys.shuffle" || x.id === "sys.pick" || x.id === "sys.weighted"; }))
+          fails.push("a sys shuffle/pick/weighted shipped — Tom held those off Dec 12, 2026");
+        var shuffleSrc = "ns fixture\nmapp shuffle\n  in lst str items, int seed\n  out lst str r, int next\n  r = []\n  feh x in items\n    r app x\n  int i as r.len - 1\n  whl i gte 1\n    roll = sys.random(seed: seed, min: 0, max: i + 1)\n    seed = roll.seed\n    int j as roll.value\n    tmp = r[i]\n    r[i] as r[j]\n    r[j] as tmp\n    i dec\n  next = seed\n  ret\n";
+        var shuf = parseFile(shuffleSrc); r2[shuf.id] = shuf;
+        var input = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        var b = invoke(shuf, named({ items: input, seed: 42 }), gtCtx(r2), 1);
+        if (!eq(b.r, ["b", "f", "e", "d", "h", "a", "g", "c"]) || b.next !== 1027135860)
+          fails.push("shuffle seed 42: " + JSON.stringify(b));
+        if (!eq(input, ["a", "b", "c", "d", "e", "f", "g", "h"])) fails.push("shuffle mutated its input list");
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(shuf, lang, r2).code;
+          var frag = lang === "java" ? "r.set(i," : "r[i] = ";
+          if (code.indexOf(frag) < 0) fails.push(lang + " shuffle spelling missing " + frag);
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " fixture.shuffle");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list/compound/member errors name index, length, line · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
+      }
     }
 
   ];
