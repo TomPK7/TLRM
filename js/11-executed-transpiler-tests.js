@@ -275,7 +275,16 @@
     { key: "exec_typed_feh", id: "probeFeh.exec_typed_feh", name: "exec_typed_feh: feh Player player / feh str name / feh lst str row agree", args: { dummy: "x" },
       extra: ["ns probeFeh\npub cls Player\n  in str name = \"\"\n  in dbl skill = 0\n"],
       probe: "ns probeFeh\nmapp exec_typed_feh\n  in str dummy\n  out dbl total, str joined, int cells\n  lst Player players = [new Player(name: \"a\", skill: 1.5), new Player(name: \"b\", skill: 2.5)]\n  total as 0\n  feh Player player in players\n    total = total + player.skill\n  joined as \"\"\n  feh str name in [\"x\", \"y\"]\n    joined = joined + name\n  cells as 0\n  feh lst str row in [[\"ab\"], [\"c\", \"d\"]]\n    feh str cell in row\n      cells = cells + cell.len\n  ret\n",
-      short: function (v) { return "total = " + v.total + ", joined = " + v.joined + ", cells = " + v.cells; } }
+      short: function (v) { return "total = " + v.total + ", joined = " + v.joined + ", cells = " + v.cells; } },
+    /* Bare class port = nul + ?? Setup fallback (Dec 14, 2026),
+       executed: omitted gameStateIn arrives nul in both back
+       ends, Setup(playerCount: 2) deals, feh parens form runs. */
+    { key: "exec_play_fallback", id: "probePlay.PotatoDance.Play", name: "exec_play_fallback: in GameState gameStateIn = nul, ?? Setup fallback agree", args: {},
+      extra: ["ns probePlay\npub cls Player\n  in str name = \"\"\n  in lst lst str cardSets\n  in dbl skill = 0\n",
+              "ns probePlay\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
+              "ns probePlay dt PotatoDance\nmapp Setup\n  in int playerCount\n  out GameState gameState\n  gameState as new GameState()\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n    gameState.players[i].name as sys.str.format(\"player{0}\", i)\n    gameState.players[i].skill as i\n  }\n  ret\n"],
+      probe: "ns probePlay dt PotatoDance\nmapp Play\n  in GameState gameStateIn = nul\n  out int playerTotal, str secondName\n  GameState gameState as gameStateIn ?? probePlay.PotatoDance.Setup(playerCount: 2).gameState\n  playerTotal as 0\n  feh (Player player in gameState.players) d\n    playerTotal = playerTotal + 1\n    secondName = player.name\n  b\n  ret\n",
+      short: function (v) { return "players = " + v.playerTotal + ", second = " + v.secondName; } }
 
   ];
   var TARGET_NOTE = {

@@ -3276,7 +3276,26 @@
         if (!Object.prototype.hasOwnProperty.call(bound, p.name)) {
           if (p.def) bound[p.name] = evalExpr(p.def, {}, ctx);
           else if (p.opt) bound[p.name] = null;
-          else throw CSError("No value for port '" + p.name + "' of " + entry.id, line);
+          else throw CSError("No value for port '" + p.name + "' of " + entry.id, line,
+            { hint: "Pass it: " + entry.name + "(" + p.name + ": <" + p.type + " value>) — or give the port a default in " + entry.id + " (in " + p.type + " " + p.name + " = …).",
+              expected: p.type + " " + p.name, found: "no value" });
+        }
+        /* A class-typed port must receive an instance (or nul
+           when opt / defaulted) — never a silent string that
+           only fails later as ".players on a string" (Dec 14,
+           2026: the Run form generated gameStateIn = "" for a
+           bare class type). Single-overload calls skip
+           selectOverload, so the guard lives here, at binding. */
+        var bv = bound[p.name], pBase = String(p.type || "").split(" ")[0];
+        var isClassPort = pBase && !TYPE_WORDS[pBase] && pBase !== "lst" && pBase !== "dct";
+        if (isClassPort && bv !== null && bv !== undefined &&
+            !(isInstance(bv) && (bv.__cls === p.type || String(bv.__cls).split(".").pop() === pBase))) {
+          var gotKind = Array.isArray(bv) ? "a list" : typeof bv === "string" ? "a string" :
+            typeof bv === "number" ? "a number" : typeof bv === "boolean" ? "a boolean" :
+            isInstance(bv) ? "a " + bv.__cls : "a row";
+          throw CSError("Port '" + p.name + "' of " + entry.id + " is " + p.type + " — got " + gotKind, line,
+            { hint: "Pass a " + p.type + " instance (new " + pBase + "(…)), or leave the port out / pass nul if it is opt or has a = nul default so a ?? fallback can run.",
+              expected: p.type + " " + p.name, found: gotKind });
         }
       }
       return bound;
@@ -3343,7 +3362,10 @@
         if (!Object.prototype.hasOwnProperty.call(named, n)) continue;
         p = e.inPorts.filter(function (x) { return x.name === n; })[0];
         if (!p) return -1;
-        var s0 = portTypeScore(p.type, named[n].value);
+        /* Explicit nul fits an opt / defaulted port (the ??
+           fallback shape); it is not a type mismatch. */
+        var s0 = (named[n].value === null || named[n].value === undefined) && (p.opt || p.def)
+          ? 1 : portTypeScore(p.type, named[n].value);
         if (s0 < 0) return -1;
         covered[p.name] = true; score += s0;
       }
@@ -3351,7 +3373,8 @@
       if (posArgs.length > openPorts.length) return -1;
       for (i = 0; i < posArgs.length; i++) {
         p = openPorts[i];
-        var s1 = portTypeScore(p.type, posArgs[i].value);
+        var s1 = (posArgs[i].value === null || posArgs[i].value === undefined) && (p.opt || p.def)
+          ? 1 : portTypeScore(p.type, posArgs[i].value);
         if (s1 < 0) return -1;
         covered[p.name] = true; score += s1;
       }

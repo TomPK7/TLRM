@@ -1263,8 +1263,16 @@
     function classDefForType(type, reg) {
       if (!type || typeof type !== "string") return null;
       var base = type.split(" ")[0];
-      if (base.indexOf(".") < 0) return null;
-      var c = (reg || registryForForm())[base];
+      if (PRIM_FORM_TYPES[base] || base === "any" || base === "obj" || base === "var" || base === "dyn" || base === "dct") return null;
+      /* A bare class type (in GameState gameStateIn) resolves up
+         the open file's namespace chain, then user — the same
+         rule the language uses (resolveClassEntry). Before this,
+         only dotted types got class fields in the Run form; a
+         bare class port fell back to a plain text field, so a
+         blank field generated gameStateIn = "" and ?? never fell
+         back (Dec 14, 2026 Play bug: .players on a string). */
+      var callerNs = currentFile ? currentFile.ns : null;
+      var c = resolveClassEntry(reg || registryForForm(), base, callerNs);
       return c && c.kind === "cls" ? c : null;
     }
     function defaultText(def) {
@@ -1301,7 +1309,7 @@
       }
       return undefined;
     }
-    function addClassFieldGroup(portName, labelText, cls, prev, sample, isReceiver) {
+    function addClassFieldGroup(portName, labelText, cls, prev, sample, isReceiver, portOptional) {
       var wrap = document.createElement("div");
       wrap.className = "field class-field";
       wrap.dataset.portName = portName;
@@ -1314,7 +1322,9 @@
       var hint = document.createElement("div"); hint.className = "hint";
       hint.textContent = isReceiver
         ? "The " + cls.id + " this method is called on (ths). Fill in its fields — Run builds the instance, so both card." + currentFile.name + "() and " + cls.id + "." + currentFile.name + "(card) work from it."
-        : "Fill in the " + cls.id + " fields — Run builds a " + cls.id + " from them.";
+        : portOptional
+          ? "Optional — leave every field blank to use the default (nul), or fill in the " + cls.id + " fields and Run builds a " + cls.id + " from them."
+          : "Fill in the " + cls.id + " fields — Run builds a " + cls.id + " from them.";
       wrap.appendChild(hint);
       var inner = document.createElement("div"); inner.className = "class-fields";
       cls.fields.forEach(function (f) {
@@ -1474,7 +1484,7 @@
       var reg = registryForForm();
       runPortsUnion().forEach(function (p) {
         var cls = classDefForType(p.type, reg);
-        if (cls && !classAllEmpty(cls, vals, p.name)) vals[p.name] = { __cls: p.type.split(" ")[0] };
+        if (cls && !classAllEmpty(cls, vals, p.name)) vals[p.name] = { __cls: cls.id };
       });
       var idx = overloadHighlightIndex(currentFile, vals);
       box.dataset.selectedIndex = String(idx);
@@ -1554,7 +1564,7 @@
       runPortsUnion().forEach(function (p) {
         var clsForPort = classDefForType(p.type, regForForm);
         if (clsForPort) {
-          addClassFieldGroup(p.name, p.name, clsForPort, prev, samples[p.name], false);
+          addClassFieldGroup(p.name, p.name, clsForPort, prev, samples[p.name], false, !!(p.opt || p.def));
           return;
         }
         var sample = prev[p.name] !== undefined ? prev[p.name] : (samples[p.name] !== undefined ? samples[p.name] : (p.def && p.def.t === "str" ? p.def.value : p.def && p.def.t === "num" ? String(p.def.value) : ""));
@@ -1765,8 +1775,11 @@
         if (p.unionOnly && (vals[p.name] === undefined || String(vals[p.name]).trim() === "")) return;
         /* An opt port left blank is omitted, so it arrives nul —
            count ?? ask.iterationCount then prompts (Decision
-           18b) instead of receiving an empty string. */
-        if (p.opt && !p.def && (vals[p.name] === undefined || String(vals[p.name]).trim() === "")) return;
+           18b) instead of receiving an empty string. A port with
+           a default left blank is omitted too, so the default
+           applies — in GameState gameStateIn = nul must arrive
+           nul for ?? to fall back, never "" (Dec 14, 2026). */
+        if ((p.opt || p.def) && (vals[p.name] === undefined || String(vals[p.name]).trim() === "")) return;
         lines.push("  " + p.name + " = " + literalFor(p, vals[p.name]));
         argParts.push(p.name + ": " + p.name);
       });

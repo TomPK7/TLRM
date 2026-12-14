@@ -3874,6 +3874,77 @@ function seedFilledRegistry(reg) {
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "string-time records render + save · pre-run throw shown in Run card · flush throw keeps tab + shows under editor · last-tab close explains itself" };
       }
+    },
+    {
+      name: "Bare class port in Run form: blank = nul, ?? fallback runs (Dec 14, 2026)",
+      expected: "in GameState gameStateIn = nul (bare class type, nested namespace) gets class fields in the Run form, not a plain text field; left blank, the generated parm omits it so it arrives nul and gameStateIn ?? Setup(playerCount: 2).gameState falls back, feh (Player player in gameState.players) runs over the dealt players; a supplied state is used as-is; a string passed to the class port errors naming the port/type instead of '.players on a string'; Setup() with no playerCount errors naming the missing port and the fix",
+      run: function (reg) {
+        var fails = [];
+        var srcs = [
+          "ns probePlay\npub cls Player\n  in str name = \"\"\n  in lst lst str cardSets\n  in dbl skill = 0\n",
+          "ns probePlay\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
+          "ns probePlay dt PotatoDance\nmapp Setup\n  in int playerCount\n  out GameState gameState\n  gameState as new GameState()\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n    gameState.players[i].name as sys.str.format(\"player{0}\", i)\n    gameState.players[i].skill as i\n  }\n  ret\n",
+          "ns probePlay dt PotatoDance\nmapp Play\n  in GameState gameStateIn = nul\n  out GameState gameState, dbl total\n  total as 0\n  gameState as gameStateIn ?? probePlay.PotatoDance.Setup(playerCount: 2).gameState\n  r = sys.random(seed: 42)\n  feh (Player player in gameState.players) d\n    r = sys.random(r.seed)\n    dbl stumble = r.value + player.skill\n    total = total + stumble\n  b\n  ret\n"
+        ];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        var addedIds = [];
+        srcs.forEach(function (src) { var f = parseFile(src); r2[f.id] = f; addedIds.push(f.id); });
+        /* Supplied state used as-is; omitted/nul falls back. */
+        var supplied = gtInvoke(r2, "probePlay.PotatoDance.Setup", named({ playerCount: 3 })).gameState;
+        var played = gtInvoke(r2, "probePlay.PotatoDance.Play", named({ gameStateIn: supplied }));
+        if (!played.gameState || played.gameState.players.length !== 3) fails.push("supplied state not used: " + JSON.stringify(played));
+        var fresh = gtInvoke(r2, "probePlay.PotatoDance.Play", named({}));
+        if (!fresh.gameState || fresh.gameState.players.length !== 2 ||
+            fresh.gameState.players[1].name !== "player1") fails.push("nul fallback did not run Setup: " + JSON.stringify(fresh));
+        /* String into a class port: named error, no silent string. */
+        var strErr = null;
+        try { gtInvoke(r2, "probePlay.PotatoDance.Play", named({ gameStateIn: "" })); } catch (e) { strErr = e; }
+        if (!strErr || strErr.message.indexOf("Port 'gameStateIn'") < 0 ||
+            strErr.message.indexOf("is GameState — got a string") < 0)
+          fails.push("string port error: " + (strErr ? strErr.message : "no error"));
+        /* Missing required Setup arg names the port + fix. */
+        var missErr = probeError(r2,
+          "ns probePlay dt PotatoDance\nmapp CallSetup\n  out GameState gameState\n  gameState as probePlay.PotatoDance.Setup().gameState\n  ret\n", {});
+        if (!missErr || missErr.message.indexOf("No value for port 'playerCount'") < 0 ||
+            !missErr.hint || missErr.hint.indexOf("playerCount:") < 0)
+          fails.push("missing playerCount error: " + (missErr ? missErr.message + " / " + missErr.hint : "no error"));
+        /* Run form (DOM): bare class port gets class fields; blank
+           generates a parm omitting it, and that parm runs. Probe
+           entries join LIBRARY only for this form build and are
+           removed in finally (suite guard restores regardless). */
+        var savedFile = currentFile, savedId = currentId, pushed = [];
+        try {
+          srcs.forEach(function (src) {
+            var f = parseFile(src);
+            if (!LIBRARY.some(function (x) { return x.id === f.id; })) {
+              var item = { id: f.id, kind: f.kind, group: "Mine", desc: "probe", source: src, originalSource: src, version: 1, modified: null, status: null };
+              LIBRARY.push(item); pushed.push(item);
+            }
+          });
+          currentFile = r2["probePlay.PotatoDance.Play"]; currentId = currentFile.id;
+          buildForm();
+          var plain = formEl.querySelector("input[data-port-name='gameStateIn'], textarea[data-port-name='gameStateIn']");
+          var sub = formEl.querySelector("[data-port-name='gameStateIn__cls__players']");
+          if (plain) fails.push("bare class port rendered as plain text field");
+          if (!sub) fails.push("no class subfield for gameStateIn.players");
+          if (formEl.textContent.indexOf("leave every field blank") < 0) fails.push("no leave-blank hint on optional class port");
+          var parm = generateParm();
+          if (!parm || parm.indexOf("gameStateIn = \"\"") >= 0 || parm.indexOf("Play()") < 0)
+            fails.push("blank class port parm: " + JSON.stringify(parm));
+          var ran = runParmSource(parm, {}, buildRegistry());
+          var outState = ran && ran.results && ran.results[0] && ran.results[0].bundle && ran.results[0].bundle.gameState;
+          if (!outState || !outState.players || outState.players.length !== 2)
+            fails.push("generated parm did not fall back to Setup: " + JSON.stringify(ran && ran.results));
+        } catch (e2) {
+          fails.push("Run form probe threw: " + (e2 && e2.message || e2));
+        } finally {
+          LIBRARY = LIBRARY.filter(function (x) { return pushed.indexOf(x) < 0; });
+          currentFile = savedFile; currentId = savedId;
+          try { buildForm(); } catch (e3) { /* guard restores too */ }
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bare class port = class fields + leave-blank hint · blank parm omits it, ?? Setup fallback runs, feh parens form over players · supplied state used · string port + missing playerCount errors named" };
+      }
     }
   ];
 
