@@ -759,7 +759,7 @@ function emitE(node, ctx) {
           if (lang === "java") {
             var fld = null;
             clsFile.fields.forEach(function (f) { if (f.name === name) fld = f; });
-            var raw = objE + ".get(" + JSON.stringify(name) + ")";
+            var raw = (node.obj.t === "ident" ? objE : "((Map) (" + objE + "))") + ".get(" + JSON.stringify(name) + ")";
             if (fld && fld.type === "str") return "(String) " + raw;
             if (fld && (fld.type === "int" || fld.type === "lng")) return "((Number) " + raw + ").intValue()";
             if (fld && (fld.type === "num" || fld.type === "dbl" || fld.type === "flt")) return "((Number) " + raw + ").doubleValue()";
@@ -1572,7 +1572,12 @@ function emitStmt(stmt, em, ctx, ind) {
           throw CSError("Transpiler: '" + stmt.name + "' is a list — compound assignment does not work on a list. Add with '" + stmt.name + " app …' / '" + stmt.name + " prp …', remove with '" + stmt.name + " pop' / '" + stmt.name + " pul'", stmt.line);
         }
         var sym = { ad: "+=", sb: "-=", mu: "*=", dv: "/=", mod: "%=" }[stmt.op];
-        em.add(safeName(stmt.name, lang) + " " + sym + " " + rhs + term, stmt.line, ind);
+        /* Python str += non-str raises where the interpreter
+           concatenates display forms; route that shape (and an
+           any-typed current) through the compound helper. */
+        if (lang === "py" && stmt.op === "ad" && (!prevKind || prevKind.kind === "scalar" || prevKind.kind === "any"))
+          em.add(safeName(stmt.name, lang) + " = cs_compound(" + safeName(stmt.name, lang) + ", \"ad\", " + rhs + ")", stmt.line, ind);
+        else em.add(safeName(stmt.name, lang) + " " + sym + " " + rhs + term, stmt.line, ind);
         return;
       }
       /* C#: a list literal always emits as List<dynamic>, whatever
@@ -1683,6 +1688,35 @@ function emitStmt(stmt, em, ctx, ind) {
       }
       var iaPureBoth = iaPure(stmt.target.obj) && iaPure(stmt.target.idx);
       var iaIntIdx = !!CHECK_INT_TYPES[checkTypeBase(iaIdxType)];
+      if (stmt.op) {
+        /* Compound element assignment (Dec 14, 2026):
+           gameState.trackers[0] += 1 read-modify-write. A pure
+           target with a known element type expands natively
+           (read op rhs, then the set paths below with their
+           bounds guards); an impure or any-typed target routes
+           through the compound helper, which evaluates the
+           container and index exactly once. String += a
+           non-string uses the value helper (display concat). */
+        var iaSym = { ad: "+", sb: "-", mu: "*", dv: "/", mod: "%" }[stmt.op];
+        var iaRhsType = typeOfExpr(stmt.expr, ctx);
+        var iaStrMix = stmt.op === "ad" && ((iaElem === "str" || iaElem === "chr") !== (iaRhsType === "str" || iaRhsType === "chr"));
+        if (!iaPureBoth || (!iaIsList && !iaIsRow) || !iaElem || iaElem === "any") {
+          var iaRawVal = emitE(stmt.expr, ctx);
+          if (lang === "py") em.add("cs_compound_idx(" + iaContE + ", " + iaIdxE + ", " + JSON.stringify(stmt.op) + ", " + iaRawVal + ")", stmt.line, ind);
+          else if (lang === "cs") em.add("Cs.CompoundIdx(" + iaContE + ", " + iaIdxE + ", " + JSON.stringify(stmt.op) + ", " + iaRawVal + ");", stmt.line, ind);
+          else if (lang === "java") em.add("Cs.compoundIdx(" + iaContE + ", " + iaIdxE + ", " + JSON.stringify(stmt.op) + ", " + iaRawVal + ");", stmt.line, ind);
+          else em.add("csCompoundIdx(" + iaContE + ", " + iaIdxE + ", " + JSON.stringify(stmt.op) + ", " + iaRawVal + ");", stmt.line, ind);
+          return;
+        }
+        var iaReadE = emitE(stmt.target, ctx);
+        var iaRhsE = emitE(stmt.expr, ctx);
+        if (iaStrMix || lang === "java" || (lang === "py" && stmt.op === "ad" && iaElem === "str"))
+          iaValE = (lang === "py" ? "cs_compound(" : lang === "cs" ? "Cs.Compound(" : lang === "java" ? "Cs.compound(" : "csCompound(") +
+            iaReadE + ", " + JSON.stringify(stmt.op) + ", " + iaRhsE + ")";
+        else iaValE = "(" + iaReadE + " " + iaSym + " " + iaRhsE + ")";
+        if ((lang === "java" || lang === "cs") && iaElem && iaElem !== "any")
+          iaValE = retConvert(iaValE, stmt.expr, { type: iaElem }, ctx);
+      }
       var iaMsg = JSON.stringify("Index assignment '" + iaLabel2 + " as …' failed");
       function iaHelper() {
         if (lang === "py") em.add("cs_set_idx(" + iaContE + ", " + iaIdxE + ", " + iaValE + ")", stmt.line, ind);
@@ -1787,6 +1821,37 @@ function emitStmt(stmt, em, ctx, ind) {
       if (faCls3) faCls3.fields.forEach(function (f) { if (f.name === stmt.target.name) faFieldType3 = f.type; });
       var faContE3 = emitE(stmt.target.obj, ctx);
       var faValE3 = emitE(stmt.expr, ctx);
+      if (stmt.op) {
+        /* Compound field assignment (Dec 14, 2026): pure
+           container expands to read op rhs then the set below;
+           an impure container routes through the compound
+           helper keyed by field name, evaluated once. */
+        function faPure(n) {
+          if (!n || typeof n !== "object") return true;
+          if (n.t === "call" || n.t === "listpop" || n.t === "postinc") return false;
+          if (isAskNode(n)) return false;
+          return Object.keys(n).every(function (k) {
+            var v = n[k];
+            if (Array.isArray(v)) return v.every(function (x) { return !x || typeof x !== "object" || faPure(x.value || x); });
+            return !v || typeof v !== "object" || faPure(v);
+          });
+        }
+        if (!faPure(stmt.target.obj)) {
+          if (lang === "py") em.add("cs_compound_idx(" + faContE3 + ", " + JSON.stringify(stmt.target.name) + ", " + JSON.stringify(stmt.op) + ", " + faValE3 + ")", stmt.line, ind);
+          else if (lang === "cs") em.add("Cs.CompoundIdx(" + faContE3 + ", " + JSON.stringify(stmt.target.name) + ", " + JSON.stringify(stmt.op) + ", " + faValE3 + ");", stmt.line, ind);
+          else if (lang === "java") em.add("Cs.compoundIdx(" + faContE3 + ", " + JSON.stringify(stmt.target.name) + ", " + JSON.stringify(stmt.op) + ", " + faValE3 + ");", stmt.line, ind);
+          else em.add("csCompoundIdx(" + faContE3 + ", " + JSON.stringify(stmt.target.name) + ", " + JSON.stringify(stmt.op) + ", " + faValE3 + ");", stmt.line, ind);
+          return;
+        }
+        var faSym = { ad: "+", sb: "-", mu: "*", dv: "/", mod: "%" }[stmt.op];
+        var faReadE = emitE(stmt.target, ctx);
+        var faRhsType = typeOfExpr(stmt.expr, ctx);
+        var faStrMix = stmt.op === "ad" && (((faFieldType3 === "str" || faFieldType3 === "chr")) !== (faRhsType === "str" || faRhsType === "chr"));
+        if (faStrMix || !faFieldType3 || lang === "java" || (lang === "py" && stmt.op === "ad" && faFieldType3 === "str"))
+          faValE3 = (lang === "py" ? "cs_compound(" : lang === "cs" ? "Cs.Compound(" : lang === "java" ? "Cs.compound(" : "csCompound(") +
+            faReadE + ", " + JSON.stringify(stmt.op) + ", " + faValE3 + ")";
+        else faValE3 = "(" + faReadE + " " + faSym + " " + faValE3 + ")";
+      }
       if ((lang === "java" || lang === "cs") && faFieldType3 && faFieldType3 !== "any")
         faValE3 = retConvert(faValE3, stmt.expr, { type: faFieldType3 }, ctx);
       if (lang === "js") em.add(faContE3 + "." + stmt.target.name + " = " + faValE3 + ";", stmt.line, ind);
@@ -2070,6 +2135,8 @@ var HELP = {
     "  public static bool Eq(dynamic a, dynamic b) { if (a == null && b == null) return true; if (a == null || b == null) return false; var da = a as System.Collections.IDictionary; var db = b as System.Collections.IDictionary; if (da != null && db != null) { if (da.Count != db.Count) return false; foreach (System.Collections.DictionaryEntry p in da) { if (!db.Contains(p.Key)) return false; if (!Eq((dynamic)p.Value, (dynamic)db[p.Key])) return false; } return true; } var la = a as System.Collections.IList; var lb = b as System.Collections.IList; if (la != null || lb != null) { if (la == null || lb == null || la.Count != lb.Count) return false; for (int i = 0; i < la.Count; i++) { if (!Eq((dynamic)la[i], (dynamic)lb[i])) return false; } return true; } return (bool)(a == b); }",
     "  public static dynamic Pop(dynamic v) { System.Collections.IList l = v as System.Collections.IList; if (l == null) throw new Exception(\"pop needs a list\"); if (l.Count == 0) throw new Exception(\"pop on an empty list\"); dynamic x = l[l.Count - 1]; l.RemoveAt(l.Count - 1); return x; }",
     "  public static void SetIdx(dynamic o, dynamic i, dynamic v) { if (o is string) throw new Exception(\"Index assignment needs a list or a row \u2014 a str does not change in place\"); if (o is System.Collections.IList l) { if (i is string || i is bool) throw new Exception(\"The index in an index assignment must be an int \u2014 got \" + Disp(i)); double dn = Convert.ToDouble(i); if (dn != Math.Truncate(dn)) throw new Exception(\"The index in an index assignment must be an int \u2014 got \" + Disp(i)); int idx = (int)dn; if (idx < 0 || idx >= l.Count) throw new Exception(\"Index \" + idx + \" is outside the list \u2014 the list has length \" + l.Count); l[idx] = v; return; } if (o is System.Collections.IDictionary d) { string key = Convert.ToString(i); if (!(i is string) && !d.Contains(key)) throw new Exception(\"Row position \" + Disp(i) + \" is out of range \u2014 a positional assignment replaces an existing position; to add a field use a string name\"); d[key] = v; return; } throw new Exception(\"Index assignment needs a list or a row\"); }",
+    "  public static dynamic Compound(dynamic cur, string op, dynamic v) { if (cur is string || v is string) { if (op == \"ad\") return Disp(cur) + Disp(v); throw new Exception(\"That compound assignment needs numbers\"); } if (cur is bool || v is bool || cur == null || v == null) throw new Exception(\"Compound assignment needs numbers\"); double a = Convert.ToDouble(cur), b = Convert.ToDouble(v); double r = op == \"ad\" ? a + b : op == \"sb\" ? a - b : op == \"mu\" ? a * b : op == \"dv\" ? (b == 0 ? throw new Exception(\"Division by zero\") : a / b) : a % b; return r == Math.Truncate(r) && Math.Abs(r) < 2147483648.0 ? (dynamic)(int)r : r; }",
+    "  public static void CompoundIdx(dynamic o, dynamic i, string op, dynamic v) { if (o is string) throw new Exception(\"Compound assignment needs a list or a row \\u2014 a str does not change in place\"); if (o is System.Collections.IList l) { if (i is string || i is bool) throw new Exception(\"The index in a compound assignment must be an int \\u2014 got \" + Disp(i)); double dn = Convert.ToDouble(i); if (dn != Math.Truncate(dn)) throw new Exception(\"The index in a compound assignment must be an int \\u2014 got \" + Disp(i)); int idx = (int)dn; if (idx < 0 || idx >= l.Count) throw new Exception(\"Index \" + idx + \" is outside the list \\u2014 the list has length \" + l.Count); l[idx] = Compound(l[idx], op, v); return; } if (o is System.Collections.IDictionary d) { string key = Convert.ToString(i); if (!d.Contains(key)) throw new Exception(\"Compound assignment reads the current value first \\u2014 there is no field '\" + key + \"' yet; set it with a plain assignment first\"); d[key] = Compound(d[key], op, v); return; } throw new Exception(\"Compound assignment needs a list or a row\"); }",
     "  public static dynamic Pul(dynamic v) { System.Collections.IList l = v as System.Collections.IList; if (l == null) throw new Exception(\"pul needs a list\"); if (l.Count == 0) throw new Exception(\"pul on an empty list\"); dynamic x = l[0]; l.RemoveAt(0); return x; }",
     "  public static string Disp(dynamic v) { if (v == null) return \"nul\"; if (v is string s) return s; if (v is bool b) return b ? \"true\" : \"false\"; if (v is System.Collections.IList li) { var parts = new System.Collections.Generic.List<string>(); foreach (var x in li) parts.Add(Disp(x)); return \"[\" + string.Join(\", \", parts) + \"]\"; } if (v is System.Collections.IDictionary di) { var parts = new System.Collections.Generic.List<string>(); foreach (System.Collections.DictionaryEntry p in di) parts.Add(\"\\\"\" + p.Key + \"\\\": \" + Disp(p.Value)); return \"{\" + string.Join(\", \", parts) + \"}\"; } if (v is double dd && dd == Math.Floor(dd) && Math.Abs(dd) < 1e16) return ((long)dd).ToString(); return Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture); }",
     "  public static string CastVal(dynamic v) { return v is string s ? \"\\\"\" + s + \"\\\"\" : Disp(v); }",
@@ -2128,6 +2195,39 @@ var HELP = {
     "        o[i if isinstance(i, str) else str(i)] = v",
     "        return",
     "    raise Exception('Index assignment needs a list or a row')",
+    "",
+    "def cs_compound(cur, op, v):",
+    "    if isinstance(cur, str) or isinstance(v, str):",
+    "        if op == 'ad':",
+    "            return cs_disp(cur) + cs_disp(v)",
+    "        raise Exception('That compound assignment needs numbers')",
+    "    if isinstance(cur, bool) or isinstance(v, bool) or not isinstance(cur, (int, float)) or not isinstance(v, (int, float)):",
+    "        raise Exception('Compound assignment needs numbers')",
+    "    if op == 'ad': return cur + v",
+    "    if op == 'sb': return cur - v",
+    "    if op == 'mu': return cur * v",
+    "    if op == 'dv':",
+    "        if v == 0: raise Exception('Division by zero')",
+    "        return cur / v",
+    "    return cur % v",
+    "",
+    "def cs_compound_idx(o, i, op, v):",
+    "    if isinstance(o, str):",
+    "        raise Exception('Compound assignment needs a list or a row \\u2014 a str does not change in place')",
+    "    if isinstance(o, list):",
+    "        if isinstance(i, bool) or not (isinstance(i, int) or (isinstance(i, float) and i.is_integer())):",
+    "            raise Exception('The index in a compound assignment must be an int \\u2014 got ' + cs_disp(i))",
+    "        if not (0 <= i < len(o)):",
+    "            raise Exception('Index ' + str(i) + ' is outside the list \\u2014 the list has length ' + str(len(o)))",
+    "        o[int(i)] = cs_compound(o[int(i)], op, v)",
+    "        return",
+    "    if isinstance(o, dict):",
+    "        key = i if isinstance(i, str) else str(i)",
+    "        if key not in o:",
+    "            raise Exception('Compound assignment reads the current value first \\u2014 there is no field ' + repr(key) + ' yet; set it with a plain assignment first')",
+    "        o[key] = cs_compound(o[key], op, v)",
+    "        return",
+    "    raise Exception('Compound assignment needs a list or a row')",
     "",
     "def cs_disp(v):",
     "    if v is None:",
@@ -2220,6 +2320,8 @@ var HELP = {
     "  static Object pop(java.util.List l) { if (l == null) throw new RuntimeException(\"pop needs a list\"); if (l.isEmpty()) throw new RuntimeException(\"pop on an empty list\"); return l.remove(l.size() - 1); }",
     "  static Object pul(java.util.List l) { if (l == null) throw new RuntimeException(\"pul needs a list\"); if (l.isEmpty()) throw new RuntimeException(\"pul on an empty list\"); return l.remove(0); }",
     "  static void setIdx(Object o, Object i, Object v) { if (o instanceof String) throw new RuntimeException(\"Index assignment needs a list or a row \u2014 a str does not change in place\"); if (o instanceof java.util.List l) { if (!(i instanceof Number n) || n.doubleValue() != Math.floor(n.doubleValue())) throw new RuntimeException(\"The index in an index assignment must be an int \u2014 got \" + disp(i)); int idx = n.intValue(); if (idx < 0 || idx >= l.size()) throw new RuntimeException(\"Index \" + idx + \" is outside the list \u2014 the list has length \" + l.size()); l.set(idx, v); return; } if (o instanceof java.util.Map m) { String key = String.valueOf(i); if (!(i instanceof String) && !m.containsKey(key)) throw new RuntimeException(\"Row position \" + disp(i) + \" is out of range \u2014 a positional assignment replaces an existing position; to add a field use a string name\"); m.put(key, v); return; } throw new RuntimeException(\"Index assignment needs a list or a row\"); }",
+    "  static Object compound(Object cur, String op, Object v) { if (cur instanceof String || v instanceof String) { if (op.equals(\"ad\")) return disp(cur) + disp(v); throw new RuntimeException(\"That compound assignment needs numbers\"); } if (!(cur instanceof Number) || !(v instanceof Number)) throw new RuntimeException(\"Compound assignment needs numbers\"); double a = ((Number) cur).doubleValue(), b = ((Number) v).doubleValue(); double r = op.equals(\"ad\") ? a + b : op.equals(\"sb\") ? a - b : op.equals(\"mu\") ? a * b : op.equals(\"dv\") ? (b == 0 ? Double.NaN : a / b) : a % b; if (op.equals(\"dv\") && b == 0) throw new RuntimeException(\"Division by zero\"); return r == Math.floor(r) && Math.abs(r) < 2147483648.0 ? (Object) Integer.valueOf((int) r) : (Object) Double.valueOf(r); }",
+    "  static void compoundIdx(Object o, Object i, String op, Object v) { if (o instanceof String) throw new RuntimeException(\"Compound assignment needs a list or a row \\u2014 a str does not change in place\"); if (o instanceof java.util.List l) { if (!(i instanceof Number n) || n.doubleValue() != Math.floor(n.doubleValue())) throw new RuntimeException(\"The index in a compound assignment must be an int \\u2014 got \" + disp(i)); int idx = n.intValue(); if (idx < 0 || idx >= l.size()) throw new RuntimeException(\"Index \" + idx + \" is outside the list \\u2014 the list has length \" + l.size()); l.set(idx, compound(l.get(idx), op, v)); return; } if (o instanceof java.util.Map m) { String key = String.valueOf(i); if (!m.containsKey(key)) throw new RuntimeException(\"Compound assignment reads the current value first \\u2014 there is no field '\" + key + \"' yet; set it with a plain assignment first\"); m.put(key, compound(m.get(key), op, v)); return; } throw new RuntimeException(\"Compound assignment needs a list or a row\"); }",
     "  static String disp(Object v) { if (v == null) return \"nul\"; if (v instanceof String s) return s; if (v instanceof Boolean b) return b ? \"true\" : \"false\"; if (v instanceof Double || v instanceof Float) { double d = ((Number) v).doubleValue(); if (d == Math.floor(d) && Math.abs(d) < 1e16) return Long.toString((long) d); return v.toString(); } if (v instanceof java.util.List<?> li) { var parts = new java.util.ArrayList<String>(); for (var x : li) parts.add(disp(x)); return \"[\" + String.join(\", \", parts) + \"]\"; } if (v instanceof java.util.Map<?, ?> mp) { var parts = new java.util.ArrayList<String>(); for (var e : mp.entrySet()) parts.add(\"\\\"\" + e.getKey() + \"\\\": \" + disp(e.getValue())); return \"{\" + String.join(\", \", parts) + \"}\"; } return v.toString(); }",
     "  static String castVal(Object v) { return v instanceof String s ? \"\\\"\" + s + \"\\\"\" : disp(v); }",
     "  static double castNum(Object v, String t) { if (v instanceof Boolean b) return b ? 1 : 0; if (v instanceof Number n) return n.doubleValue(); if (v instanceof String s) { if (!s.matches(\"^-?\\\\d+(\\\\.\\\\d+)?$\")) throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); return Double.parseDouble(s); } throw new RuntimeException(castVal(v) + \" cannot be read as \" + t); }",
@@ -2234,6 +2336,8 @@ var HELP = {
     "function csPop(a) { if (!Array.isArray(a)) throw new Error('pop needs a list'); if (!a.length) throw new Error('pop on an empty list'); return a.pop(); }",
     "function csPul(a) { if (!Array.isArray(a)) throw new Error('pul needs a list'); if (!a.length) throw new Error('pul on an empty list'); return a.shift(); }",
     "function csSetIdx(o, i, v) { if (typeof o === 'string') throw new Error('Index assignment needs a list or a row \u2014 a str does not change in place'); if (Array.isArray(o)) { if (!Number.isInteger(i)) throw new Error('The index in an index assignment must be an int \u2014 got ' + csDisp(i)); if (i < 0 || i >= o.length) throw new Error('Index ' + i + ' is outside the list \u2014 the list has length ' + o.length); o[i] = v; return; } if (o && typeof o === 'object') { if (typeof i !== 'string' && !(Number.isInteger(i) && String(i) in o)) throw new Error('Row position ' + csDisp(i) + ' is out of range \u2014 a positional assignment replaces an existing position; to add a field use a string name'); o[i] = v; return; } throw new Error('Index assignment needs a list or a row'); }",
+    "function csCompound(cur, op, v) { if (typeof cur === 'string' || typeof v === 'string') { if (op === 'ad') return csDisp(cur) + csDisp(v); throw new Error('That compound assignment needs numbers'); } if (typeof cur !== 'number' || typeof v !== 'number') throw new Error('Compound assignment needs numbers'); if (op === 'ad') return cur + v; if (op === 'sb') return cur - v; if (op === 'mu') return cur * v; if (op === 'dv') { if (v === 0) throw new Error('Division by zero'); return cur / v; } return cur % v; }",
+    "function csCompoundIdx(o, i, op, v) { if (typeof o === 'string') throw new Error('Compound assignment needs a list or a row \\u2014 a str does not change in place'); if (Array.isArray(o)) { if (!Number.isInteger(i)) throw new Error('The index in a compound assignment must be an int \\u2014 got ' + csDisp(i)); if (i < 0 || i >= o.length) throw new Error('Index ' + i + ' is outside the list \\u2014 the list has length ' + o.length); o[i] = csCompound(o[i], op, v); return; } if (o && typeof o === 'object') { var key = String(i); if (!(key in o)) throw new Error('Compound assignment reads the current value first \\u2014 there is no field ' + key + ' yet; set it with a plain assignment first'); o[key] = csCompound(o[key], op, v); return; } throw new Error('Compound assignment needs a list or a row'); }",
     "function csDisp(v) { if (v === null || v === undefined) return 'nul'; if (typeof v === 'string') return v; if (typeof v === 'number' || typeof v === 'boolean') return String(v); if (Array.isArray(v)) return '[' + v.map(csDisp).join(', ') + ']'; return JSON.stringify(v); }",
     "function csCastVal(v) { return typeof v === 'string' ? '\"' + v + '\"' : csDisp(v); }",
     "function csCastNum(v, t) { if (typeof v === 'number') return v; if (typeof v === 'boolean') return v ? 1 : 0; if (typeof v === 'string') { if (!/^-?\\d+(\\.\\d+)?$/.test(v)) throw new Error(csCastVal(v) + ' cannot be read as ' + t); return v.indexOf('.') >= 0 ? parseFloat(v) : parseInt(v, 10); } throw new Error(csCastVal(v) + ' cannot be read as ' + t); }",

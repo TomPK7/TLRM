@@ -3573,7 +3573,7 @@ function seedFilledRegistry(reg) {
     },
     {
       name: "Index assignment: bounds, types, prev. refusal, and a Fisher-Yates shuffle in pure CShort",
-      expected: "out-of-range (negative, == length, empty), fractional, and non-int indexes error naming index/length/line; a str / scalar / class-instance target and items[i] += v error naming the form that works (member-field assignment is its own form since Dec 13, 2026 — see the field-assignment test); lst Player element assigned a str and lst lst str inner assigned an int are check mismatches naming the types; prev.r[0] as v refuses the frozen snapshot; a test-fixture shuffle (not a shipped sys.shuffle — none is in the shipped seed) swapping with sys.random(seed:, min:, max:) threading shuffles [a..h] with seed 42 to exactly [b, f, e, d, h, a, g, c], next seed 1027135860, leaving the input list untouched",
+      expected: "out-of-range (negative, == length, empty), fractional, and non-int indexes error naming index/length/line; a str / scalar / class-instance target errors naming the form that works, and items[i] += v compounds in place (Dec 14, 2026 — see the compound test); lst Player element assigned a str and lst lst str inner assigned an int are check mismatches naming the types; prev.r[0] as v refuses the frozen snapshot; a test-fixture shuffle (not a shipped sys.shuffle — none is in the shipped seed) swapping with sys.random(seed:, min:, max:) threading shuffles [a..h] with seed 42 to exactly [b, f, e, d, h, a, g, c], next seed 1027135860, leaving the input list untouched",
       run: function (reg) {
         var fails = [];
         function expectErr(src, args, frag, label) {
@@ -3592,7 +3592,8 @@ function seedFilledRegistry(reg) {
         expectErr(base("  txt[0] as \"z\"\n  r = txt", "in str txt\n  out str r"), { txt: "abc" }, "strings do not change in place", "str target");
         expectErr(base("  n[0] as 1\n  r = n", "in int n\n  out int r"), { n: 3 }, "not a list or a row", "scalar target");
         expectErr("ns demo\nmapp probe\n  out row r\n  r = new d \"Ember\" b\n  r[4] as \"x\"\n  ret\n", {}, "Row position 4 is out of range", "row position");
-        expectErr(base("  items[0] += \"z\"\n  r = items"), { items: ["a"] }, "Compound assignment to an element is not a form", "compound");
+        var compB = runProbe(reg, base("  items[0] += \"z\"\n  r = items"), { items: ["a"] }).bundle;
+        if (!eq(compB.r, ["az"])) fails.push("compound element r=" + JSON.stringify(compB.r));
         var r2 = {};
         Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
         ["ns Games\npub cls Player\n  in str name = \"\"\n",
@@ -3625,7 +3626,7 @@ function seedFilledRegistry(reg) {
           var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
           if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " fixture.shuffle");
         });
-        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list/compound errors name index, length, line · member field assignment sets in place · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bounds/fractional/non-int/non-list errors name index, length, line · compound element += in place · member field assignment sets in place · element mismatches checked · prev. frozen refused · no shipped sys.shuffle · fixture shuffle seed 42 = [b, f, e, d, h, a, g, c], next 1027135860, input untouched" };
       }
     },
     {
@@ -3678,7 +3679,8 @@ function seedFilledRegistry(reg) {
         expectErr("ns probeFA\nmapp probe\n  out str r\n  parm.card.name as \"x\"\n  r = \"\"\n  ret\n", {}, "sets a field on an input", "parm root");
         expectErr("ns probeFA\nmapp probe\n  in lst str items\n  out str r\n  items.len as 3\n  r = \"\"\n  ret\n", { items: [] }, "len is the length read", "len read-only");
         expectErr("ns probeFA\nmapp probe\n  in int n\n  out str r\n  n.name as \"x\"\n  r = \"\"\n  ret\n", { n: 3 }, "not a class instance or a row", "scalar container");
-        expectErr("ns probeFA\nmapp probe\n  out str r\n  Player p as new Player()\n  p.name += \"x\"\n  r = \"\"\n  ret\n", {}, "Compound assignment to a field is not a form", "compound field");
+        var compF = runProbe(r2, "ns probeFA\nmapp probe\n  out str r\n  Player p as new Player(name: \"Ada\", cardSets: [])\n  p.name += \"x\"\n  r = p.name\n  ret\n", {}).bundle;
+        if (compF.r !== "Adax") fails.push("compound field r=" + compF.r);
         /* Copy-in isolation, direct: nested instance, nested
            list, row + nested list all mutated by the callee;
            the caller's objects are byte-identical afterwards. */
@@ -3974,6 +3976,67 @@ function seedFilledRegistry(reg) {
           try { buildForm(); } catch (e3) { /* guard restores too */ }
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bare class port = class fields + leave-blank hint · blank parm omits it, ?? Setup fallback runs, feh parens form over players · supplied state used · string port + missing playerCount errors named" };
+      }
+    },
+    {
+      name: "Compound assignment generally: variable, field, element, row — += -= *= /= %= and alpha ada…mda (Dec 14, 2026)",
+      expected: "Tom's gameState.trackers[0] += 1 shape (probe names) compounds in place; bare variable all five ops + string += concat, obj.field, nested players[i].skill, grid[i][j], row field and r[name], alpha ada/mda; items[] += x append unchanged and bare list += still errors naming app; list element/field +=, str -=, get +=, prev. +=, missing row field, and int field += text are check/run errors naming the form; transpiled spellings in all four targets, no sys",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns probeCA\npub cls Player\n  in str name = \"\"\n  in int skill = 0\n  get shout\n    ret name + \"!\"\n",
+         "ns probeCA\npub cls GameState\n  in lst Player players\n  in lst int trackers\n  in lst lst int grid\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        function expectErr(src, args, frag, label) {
+          var e = probeError(r2, src, args);
+          if (!e || e.message.indexOf(frag) < 0 || !e.csLine) fails.push(label + ": " + (e ? e.message : "no error"));
+        }
+        var b = runProbe(r2,
+          "ns probeCA\nmapp probe\n  out int total, str label, int tracker, int skill, int cell, int rowCost, int rowIdx, lst str items\n" +
+          "  int n as 10\n  n += 5\n  n -= 3\n  n *= 2\n  n /= 4\n  n %= 4\n  total = n\n" +
+          "  str s as \"player\"\n  s += 1\n  label = s\n" +
+          "  GameState gameState as new GameState()\n  gameState.trackers app 1\n  gameState.trackers[0] += 1\n  tracker = gameState.trackers[0]\n" +
+          "  gameState.players app new Player(name: \"Ada\", skill: 3)\n  gameState.players[0].skill += 2\n  gameState.players[0].name ada \"!\"\n  skill = gameState.players[0].skill\n" +
+          "  gameState.grid app [2, 3]\n  gameState.grid[0][1] *= 4\n  cell = gameState.grid[0][1]\n" +
+          "  row r as new d cost as 5 b\n  r.cost += 2\n  r[\"cost\"] mda 4\n  rowCost = r.cost\n" +
+          "  row qq as new d 10 b\n  qq[0] += 5\n  rowIdx = qq[0]\n" +
+          "  items = [\"a\"]\n  items[] += \"b\"\n  items app \"c\"\n  ret\n", {}).bundle;
+        if (!eq([b.total, b.label, b.tracker, b.skill, b.cell, b.rowCost, b.rowIdx, b.items],
+                [2, "player1", 2, 5, 12, 3, 15, ["a", "b", "c"]]))
+          fails.push("compound bundle " + JSON.stringify(b));
+        /* Errors: bare list trap, list element/field, str -=,
+           get, prev., missing row field, type mismatch. */
+        expectErr("ns probeCA\nmapp probe\n  in lst str items\n  out lst str r\n  items += \"z\"\n  r = items\n  ret\n", { items: ["a"] }, "does not append", "bare list trap");
+        expectErr("ns probeCA\nmapp probe\n  out int r\n  GameState g as new GameState()\n  g.grid app [1]\n  g.grid[0] += 1\n  r = 0\n  ret\n", {}, "is a list", "list element compound");
+        expectErr("ns probeCA\nmapp probe\n  out int r\n  GameState g as new GameState()\n  g.trackers += 1\n  r = 0\n  ret\n", {}, "does not append", "list field compound");
+        expectErr("ns probeCA\nmapp probe\n  out str r\n  str s as \"a\"\n  s -= \"b\"\n  r = s\n  ret\n", {}, "only += ", "str minus");
+        expectErr("ns probeCA\nmapp probe\n  out str r\n  Player p as new Player(name: \"Ada\")\n  p.shout += \"x\"\n  r = \"\"\n  ret\n", {}, "get field on probeCA.Player", "get compound");
+        expectErr("ns probeCA\npipp probe\n  out int r\n  prev.r += 1\n  r = prev.r ?? 0\n  ret\n", {}, "frozen previous-run snapshot", "prev compound");
+        expectErr("ns probeCA\nmapp probe\n  out int r\n  row qq as new d b\n  qq.cost += 1\n  r = 0\n  ret\n", {}, "reads the current value first", "missing row field");
+        expectErr("ns probeCA\nmapp probe\n  out int r\n  Player p as new Player(skill: 3)\n  p.skill += \"x\"\n  r = p.skill\n  ret\n", {}, "declared int", "int field += text");
+        /* Autostyle syntax form converts compound both ways,
+           append included. */
+        if (typeof convertSyntaxForm === "function") {
+          var alpha = convertSyntaxForm("  gameState.trackers[0] += 1\n  items[] += \"b\"\n", "alpha", "lower");
+          if (alpha.indexOf("ada") < 0 || alpha.indexOf("+=") >= 0) fails.push("autostyle alpha: " + alpha);
+          var sym = convertSyntaxForm("  gameState.trackers[0] ada 1\n", "symbol", "lower");
+          if (sym.indexOf("+=") < 0) fails.push("autostyle symbol: " + sym);
+        }
+        /* Transpiled spellings, no sys. */
+        var spellEntry = parseFile(
+          "ns probeCA\nmapp spell_probe\n  in GameState gameState, any box, int i\n  out int r\n" +
+          "  gameState.trackers[0] += 1\n  gameState.players[i].skill += 2\n  box[i] += 3\n  r = gameState.trackers[0]\n  ret\n");
+        r2[spellEntry.id] = spellEntry;
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(spellEntry, lang, r2).code;
+          if (code.indexOf("compound") < 0 && code.indexOf("Compound") < 0 && code.indexOf("+ 1") < 0)
+            fails.push(lang + " compound spelling missing");
+          if (code.indexOf("box") < 0) fails.push(lang + " box missing");
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " compound spell_probe");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "trackers[0] += 1 · bare all ops + string concat · field/nested/grid/row/alpha · append unchanged, bare list trap kept · list/str/get/prev/missing/type errors named · autostyle both ways · 4-target spellings, no sys" };
       }
     }
   ];

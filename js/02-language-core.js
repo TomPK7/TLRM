@@ -1495,9 +1495,10 @@
          call boundary instead — in ports are deep-copied in
          (see copyInValue) — so mutating an instance in scope
          can never reach the caller's copy. wth stays the
-         explicit copying form. Compound forms (items[i] += v)
-         are not
-         a form either — write items[i] as items[i] + v.
+         explicit copying form. Compound forms (items[i] += v,
+         obj.field += v, alpha ada / sba / mua / dva / mda —
+         Dec 14, 2026) are the same statements with an op:
+         read-modify-write in place, target evaluated once.
          This scan sits with the listop scan, before the
          typed-declaration trap below, which would otherwise
          read state.players as a dotted type and u / [ as the
@@ -1529,13 +1530,9 @@
              (Decision 7), exactly as obj.field as str is. */
           if (at2.type === "word" && at2.value === "as" && toks[ai + 1] && toks[ai + 1].type === "word" && CAST_TYPE_WORDS[toks[ai + 1].value]) continue;
           if (lhs.t === "index") {
-            if (isCompoundOp)
-              throw CSError("Compound assignment to an element is not a form — write the value out: items[i] as items[i] + v (index assignment sets one element in place)", lineNo,
-                { stage: "check", token: at2.value, col: at2.col, expected: "items[i] as <value>", found: "'" + at2.value + "'",
-                  hint: "items[i] as items[i] + v reads the element, adds, and sets it back." });
-            return { t: "idxassign", target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
+            return { t: "idxassign", op: isCompoundOp ? COMPOUND[at2.value] : null, target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
           }
-          if (lhs.t === "member" && isAssignOp) {
+          if (lhs.t === "member" && (isAssignOp || isCompoundOp)) {
             /* Field assignment (Dec 13, 2026): obj.field as v /
                obj.field = v / alpha obj dt field as v, nested
                through indexes (gameState.players[i].name as v).
@@ -1543,12 +1540,7 @@
                read. ask. / parm. / in. / prev. roots still parse
                here so the checker and executor can refuse them
                with a named reason instead of a stray-token error. */
-            return { t: "fieldassign", target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
-          }
-          if (lhs.t === "member" && isCompoundOp) {
-            throw CSError("Compound assignment to a field is not a form — write the value out: obj.field as obj.field + v (field assignment sets one field in place)", lineNo,
-              { stage: "check", token: at2.value, col: at2.col, expected: "obj.field as <value>", found: "'" + at2.value + "'",
-                hint: "obj.field as obj.field + v reads the field, adds, and sets it back." });
+            return { t: "fieldassign", op: isCompoundOp ? COMPOUND[at2.value] : null, target: lhs, expr: parseExprFrom(toks.slice(ai + 1), lineNo), line: lineNo };
           }
         }
         return null;
@@ -4009,6 +4001,36 @@
             return;
         }
       }
+      function compoundResultType(op, curT, valT) {
+        if (op === "ad" && (curT === "str" || curT === "chr" || valT === "str" || valT === "chr")) return "str";
+        return numCombineType(curT, valT);
+      }
+      function checkCompoundTarget(st, label, curT, valT) {
+        if (!st.op || !curT || curT === "any" || curT === "nul" || curT === "bundle") return;
+        var base = checkTypeBase(curT);
+        if (base === "lst" || curT === "lst") {
+          if (st.op === "ad")
+            checkFail("'" + label + "' is a list — '" + label + " += …' does not append to it (it would turn the list into text). To add one item at the end write '" + label + " app …' or '" + label + "[] += …'; to add at the front write '" + label + " prp …'", st.line, null,
+              "Compound assignment reads, modifies, and writes back a number or a string; appending is app / [] +=.");
+          checkFail("'" + label + "' is a list — compound assignment does not work on a list. Add with '" + label + " app …' / '" + label + " prp …', remove with '" + label + " pop' / '" + label + " pul'", st.line, null,
+            "Compound assignment reads, modifies, and writes back a number or a string.");
+        }
+        if (base === "str" || base === "chr") {
+          if (st.op !== "ad")
+            checkFail("'" + label + "' is a str — only += (ada, concatenation) works on a string; the other compound forms need numbers", st.line, null,
+              "Build the new string and assign the whole value, or use += to append text.");
+          return;
+        }
+        if (CHECK_INT_TYPES[base] || CHECK_FLT_TYPES[base]) {
+          var vb = checkTypeBase(valT);
+          if (st.op !== "ad" && (vb === "str" || vb === "chr"))
+            checkFail("Compound assignment to '" + label + "' needs a number on the right — this value is " + valT, st.line, null,
+              "Only += concatenates text; -= *= /= %= are numeric.");
+          return;
+        }
+        checkFail("'" + label + "' is " + curT + " — compound assignment reads, modifies, and writes back a number (or a string with +=). Assign the whole value with '" + label + " as …' instead", st.line, null,
+          "Numbers take += -= *= /= %=(ada sba mua dva mda); strings take += only.");
+      }
       function snapshotT() {
         var snap = { types: {}, bundles: {}, declared: {} };
         ["types", "bundles", "declared"].forEach(function (k) {
@@ -4035,7 +4057,17 @@
             checkExpr(st.expr, scopes, inLoop);
             var rt = inferCheckType(st.expr, T, entry, registry);
             var decl = st.declType || T.declared[st.name] || null;
-            if (decl && !st.op && !typesFit(decl, rt)) fail(st, st.name, decl, rt);
+            if (st.op) {
+              /* Compound assignment (Dec 14, 2026): the result
+                 type is the binop of current and value — checked
+                 against the declaration like a plain assignment,
+                 and a known list / class / row / bln current is
+                 the += trap family, never a silent string. */
+              var curT = decl || T.types[st.name] || "any";
+              checkCompoundTarget(st, st.name, curT, rt);
+              rt = compoundResultType(st.op, curT, rt);
+            }
+            if (decl && !typesFit(decl, rt)) fail(st, st.name, decl, rt);
             if (st.declType) { T.declared[st.name] = st.declType; T.types[st.name] = st.declType; }
             else if (!T.declared[st.name]) T.types[st.name] = rt;
             if (rt === "bundle" && st.expr.t === "call") {
@@ -4210,8 +4242,10 @@
             annotateAsks(st.target.idx, elemType !== null && contType.indexOf("dct") !== 0 ? "int" : (contType === "row" || contType.indexOf("dct") === 0 ? "str" : null));
             annotateAsks(st.expr, elemType);
             checkExpr(st.expr, scopes, inLoop);
+            if (st.op) checkCompoundTarget(st, idxLabel, elemType, inferCheckType(st.expr, T, entry, registry));
             if (elemType !== null) {
               var valType = inferCheckType(st.expr, T, entry, registry);
+              if (st.op) valType = compoundResultType(st.op, elemType, valType);
               if (!typesFit(elemType, valType))
                 throw CSError("Type mismatch — the element set by '" + idxLabel + " as …' is declared " + elemType + " (the list is " + contType + "), but this value is " + valType + ". Expected: a " + elemType + " value; found: a " + valType + " value.", st.line,
                   { stage: "check", fileId: entry.id, expected: elemType + " for the element of '" + targetLabel(st.target.obj) + "'", found: valType,
@@ -4267,8 +4301,10 @@
             annotateAsks(st.target.obj, null);
             annotateAsks(st.expr, faFieldType);
             checkExpr(st.expr, scopes, inLoop);
+            if (st.op) checkCompoundTarget(st, faLabel, faFieldType, inferCheckType(st.expr, T, entry, registry));
             if (faFieldType !== null) {
               var faValType = inferCheckType(st.expr, T, entry, registry);
+              if (st.op) faValType = compoundResultType(st.op, faFieldType, faValType);
               if (!typesFit(faFieldType, faValType))
                 throw CSError("Type mismatch — the field set by '" + faLabel + " as …' is declared " + faFieldType + " (on " + faCls.id + "), but this value is " + faValType + ". Expected: a " + faFieldType + " value; found: a " + faValType + " value.", st.line,
                   { stage: "check", fileId: entry.id, expected: faFieldType + " for '" + faLabel + "'", found: faValType,
@@ -4878,17 +4914,36 @@
               throw CSError("The index in '" + iaLabel + " as …' must be an int — got " + display(iaIdx) + " (a " + typeName(iaIdx) + "). A list element is set by position: items[0] as v, items[i] as v. Setting a field by name (r[name] as v) is the row form", stmt.line);
             if (iaIdx < 0 || iaIdx >= iaCont.length)
               throw CSError("Index " + iaIdx + " is outside the list in '" + iaLabel + " as …' — the list has length " + iaCont.length + (iaCont.length ? " (positions 0 to " + (iaCont.length - 1) + ")" : ", so there is no element to set") + ". Index assignment replaces an existing element; to grow the list write app / prp", stmt.line);
-            iaCont[iaIdx] = evalExpr(stmt.expr, env, ctx);
+            var iaCur = iaCont[iaIdx];
+            var iaVal = evalExpr(stmt.expr, env, ctx);
+            if (stmt.op) {
+              if (Array.isArray(iaCur))
+                throw CSError("'" + iaLabel + "' is a list — compound assignment does not append to it. To add one item write '" + iaLabel + " app …' or '" + iaLabel + "[] += …'", stmt.line);
+              iaVal = compoundApply(stmt.op, iaCur, iaVal, stmt.line);
+            }
+            iaCont[iaIdx] = iaVal;
             return;
           }
           if (typeof iaCont === "string")
             throw CSError("'" + iaLabel + " as …' sets a list element — '" + targetLabel(stmt.target.obj) + "' is a str, and strings do not change in place. Build the new string and assign the whole value, or split it into a lst str, set the element, and join it back", stmt.line);
           if (isInstance(iaCont))
-            throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + iaCont.__cls + " instance, not a list or a row. Class fields are fixed by the cls file; set one with field assignment (" + targetLabel(st.target.obj) + ".<field> as …), or set an element of a list field: " + targetLabel(stmt.target.obj) + ".<listField>[i] as …", stmt.line);
+            throw CSError("'" + iaLabel + " as …' sets a list element or a row field — '" + targetLabel(stmt.target.obj) + "' is a " + iaCont.__cls + " instance, not a list or a row. Class fields are fixed by the cls file; set one with field assignment (" + targetLabel(stmt.target.obj) + ".<field> as …), or set an element of a list field: " + targetLabel(stmt.target.obj) + ".<listField>[i] as …", stmt.line);
           if (iaCont && typeof iaCont === "object") {
-            if (typeof iaIdx === "string") { iaCont[iaIdx] = evalExpr(stmt.expr, env, ctx); return; }
+            if (typeof iaIdx === "string") {
+              var iaRowVal = evalExpr(stmt.expr, env, ctx);
+              if (stmt.op) {
+                if (!Object.prototype.hasOwnProperty.call(iaCont, iaIdx))
+                  throw CSError("'" + iaLabel + "' has no field '" + iaIdx + "' yet — compound assignment reads the current value first. Set it with '" + iaLabel + " as …', then compound-assign", stmt.line);
+                iaRowVal = compoundApply(stmt.op, iaCont[iaIdx], iaRowVal, stmt.line);
+              }
+              iaCont[iaIdx] = iaRowVal; return;
+            }
             if (typeof iaIdx === "number" && Number.isInteger(iaIdx)) {
-              if (Object.prototype.hasOwnProperty.call(iaCont, String(iaIdx))) { iaCont[String(iaIdx)] = evalExpr(stmt.expr, env, ctx); return; }
+              if (Object.prototype.hasOwnProperty.call(iaCont, String(iaIdx))) {
+                var iaPosVal = evalExpr(stmt.expr, env, ctx);
+                if (stmt.op) iaPosVal = compoundApply(stmt.op, iaCont[String(iaIdx)], iaPosVal, stmt.line);
+                iaCont[String(iaIdx)] = iaPosVal; return;
+              }
               var iaNf = Object.keys(iaCont).length;
               throw CSError("Row position " + iaIdx + " is out of range in '" + iaLabel + " as …' — this row has " + iaNf + (iaNf === 1 ? " field" : " fields") + " and no positional field " + iaIdx + ". A positional assignment replaces an existing position (r[0] as v, like the r.0 read); to add a field write r[name] as v with a string name", stmt.line);
             }
@@ -4924,11 +4979,23 @@
               throw CSError("'" + stmt.target.name + "' is a get field on " + faCls2.id + " — computed from the other fields, so it is read-only and '" + faLabel2 + " as …' cannot set it. Change the fields it reads instead", stmt.line);
             if (!faFld2)
               throw CSError("'" + stmt.target.name + "' is not a field of " + faCls2.id + " — '" + faLabel2 + " as …' sets a declared field, and class fields are fixed by the cls file. The fields of " + faCls2.id + " are: " + (faCls2.fields.map(function (f) { return f.name; }).join(", ") || "(none)") + (faCls2.gets.length ? "; its get fields (read-only) are: " + faCls2.gets.map(function (g) { return g.name; }).join(", ") : ""), stmt.line);
-            faCont[stmt.target.name] = evalExpr(stmt.expr, env, ctx);
+            var faVal2 = evalExpr(stmt.expr, env, ctx);
+            if (stmt.op) {
+              if (Array.isArray(faCont[stmt.target.name]))
+                throw CSError("'" + faLabel2 + "' is a list — compound assignment does not append to it. To add one item write '" + faLabel2 + " app …' or '" + faLabel2 + "[] += …'", stmt.line);
+              faVal2 = compoundApply(stmt.op, faCont[stmt.target.name], faVal2, stmt.line);
+            }
+            faCont[stmt.target.name] = faVal2;
             return;
           }
           if (faCont && typeof faCont === "object" && !Array.isArray(faCont)) {
-            faCont[stmt.target.name] = evalExpr(stmt.expr, env, ctx);
+            var faRowVal = evalExpr(stmt.expr, env, ctx);
+            if (stmt.op) {
+              if (!Object.prototype.hasOwnProperty.call(faCont, stmt.target.name))
+                throw CSError("'" + faLabel2 + "' has no field '" + stmt.target.name + "' yet — compound assignment reads the current value first. Set it with '" + faLabel2 + " as …', then compound-assign", stmt.line);
+              faRowVal = compoundApply(stmt.op, faCont[stmt.target.name], faRowVal, stmt.line);
+            }
+            faCont[stmt.target.name] = faRowVal;
             return;
           }
           if (stmt.target.name === "len")

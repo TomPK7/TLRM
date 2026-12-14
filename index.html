@@ -258,7 +258,7 @@
           <div class="qr-row"><span class="term">&lt; lt · &gt; gt · &lt;= lte · &gt;= gte</span><span class="desc">Comparisons — the guide's spellings are lte / gte and neq.</span></div>
           <div class="qr-row"><span class="term">+ ad · − sb · * mu · / dv · % mod</span><span class="desc">Arithmetic, in symbol or letters-only form — mixing is allowed in one statement.</span></div>
           <div class="qr-row"><span class="term">and · or · not</span><span class="desc">Logic. Also &amp;&amp;, ||, and ! in symbol form.</span></div>
-          <div class="qr-row"><span class="term">+= ada · −= sba · *= mua …</span><span class="desc">Compound assignment: the symbol form or the operator plus a.</span></div>
+          <div class="qr-row"><span class="term">+= ada · −= sba · *= mua · /= dva · %= mda</span><span class="desc">Compound assignment, read-modify-write in place: a bare variable (total += 1), a field (obj.score += 1, nested gameState.players[i].skill += 1), a list element (gameState.trackers[0] += 1, grid[i][j] *= 2), a row field (r.cost += 5). Strings take += only (concatenation); a list target is an error naming app / [] +=, so a list never silently turns into text. prev. / get fields refuse, like plain assignment.</span></div>
           <div class="qr-row"><span class="term">inc · dec</span><span class="desc">Postfix ++ / −− written as words (dec is also the decimal type — position decides).</span></div>
           <div class="qr-row"><span class="term">?? nco · ?. </span><span class="desc">Null-coalescing and safe member access.</span></div>
           </div>

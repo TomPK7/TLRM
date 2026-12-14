@@ -436,10 +436,10 @@ function applyAutostyleToSource(src, settings) {
      local) also accepts `as`.
    - `(type) x` cast prefixes and `x as type` casts: a cast is a
      structural rewrite, not a token swap.
-   - `ada`/`sba`/… compound assignment vs `+=`/`-=`/…: the
-     symbol `+=` after `[]` is the append statement
-     (`items[] += x`), not a compound assignment, so swapping
-     `+=` to `ada` there would break a valid line.
+   - `ada`/`sba`/`mua`/`dva`/`mda` compound assignment converts
+     to `+=`/`-=`/`*=`/`/=`/`%=` and back (Dec 14, 2026): the
+     append statement converts too, because `items[] ada x`
+     parses as the same append as `items[] += x`.
    - `app` vs `items[] += x`, `at` vs `[ ]`: structural rewrites
      (brackets added / removed, and `at` has no closing bracket
      to bound its index), not token swaps.
@@ -474,6 +474,7 @@ var SYNTAX_ALPHA_TO_SYMBOL = {
   cm: ",", dt: ".", to: ":",
   eq: "==", neq: "!=", lt: "<", gt: ">", lte: "<=", gte: ">=",
   ad: "+", sb: "-", mu: "*", dv: "/", mod: "%",
+  ada: "+=", sba: "-=", mua: "*=", dva: "/=", mda: "%=",
   and: "&&", or: "||", nco: "??",
   not: "!", inc: "++",
   tru: "true", fal: "false", nul: "null"
@@ -483,6 +484,7 @@ var SYNTAX_SYMBOL_TO_ALPHA = {
   ",": "cm", ".": "dt", ":": "to",
   "==": "eq", "!=": "neq", "<": "lt", ">": "gt", "<=": "lte", ">=": "gte",
   "+": "ad", "-": "sb", "*": "mu", "/": "dv", "%": "mod",
+  "+=": "ada", "-=": "sba", "*=": "mua", "/=": "dva", "%=": "mda",
   "&&": "and", "||": "or", "??": "nco",
   "!": "not", "++": "inc", "--": "dec",
   "=": "as",

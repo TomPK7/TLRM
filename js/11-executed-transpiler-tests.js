@@ -95,6 +95,9 @@
     { key: "exec_substring", id: "demo.exec_substring", name: "exec_substring: sys.str.substring both overloads + shorthand + emoji agree", args: { txt: "hello" },
       probe: "ns demo\nmapp exec_substring\n  in str txt\n  out str tail, str mid, str short, str emoji, str clamped\n  tail = sys.str.substring(txt, 1)\n  mid = sys.str.substring(txt, 1, 3)\n  short = txt.substring(1, 3)\n  emoji = \"a\uD83D\uDE00b\".substring(1, 1)\n  clamped = \"abc\".substring(1, 99)\n  ret\n",
       short: function (v) { return "tail = " + JSON.stringify(v.tail) + ", mid = " + JSON.stringify(v.mid) + ", short = " + JSON.stringify(v.short) + ", emoji = " + v.emoji + ", clamped = " + JSON.stringify(v.clamped); } },
+    { key: "exec_compound", id: "demo.exec_compound", name: "exec_compound: trackers[0] += 1, field/row/string compound agree", args: { dummy: "x" },
+      probe: "ns demo\nmapp exec_compound\n  in str dummy\n  out int tracker, int total, str label, int rowCost, lst str items\n  lst int trackers = [1, 2]\n  trackers[0] += 1\n  tracker = trackers[0]\n  int n as 10\n  n *= 2\n  n -= 5\n  total = n\n  str s as \"player\"\n  s += 1\n  label = s\n  row r as new d cost as 5 b\n  r.cost += 2\n  rowCost = r.cost\n  items = [\"a\"]\n  items[] += \"b\"\n  ret\n",
+      short: function (v) { return "tracker = " + v.tracker + ", total = " + v.total + ", label = " + JSON.stringify(v.label) + ", rowCost = " + v.rowCost + ", items = " + JSON.stringify(v.items); } },
     /* sys.random (Dec 12, 2026), executed: the seeded sequence
        threaded through a probe — deterministic, so the interpreter
        and the generated JavaScript must agree exactly on the value
