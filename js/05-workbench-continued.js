@@ -613,7 +613,10 @@ function viewArtifact(a) {
   ta.readOnly = true;
   ta.value = f.text;
   ta.setAttribute("aria-label", "Artifact file " + a.name);
-  box.appendChild(head); box.appendChild(ta);
+  box.appendChild(head);
+  if (typeof valueViewer === "function" && typeof isNestedValue === "function" && isNestedValue(a.value))
+    box.appendChild(valueViewer(a.value, ta));
+  else box.appendChild(ta);
 }
 function renderManifest() {
   /* A manifest-view failure must never abort a save, a run, or a

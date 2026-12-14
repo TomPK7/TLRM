@@ -2380,7 +2380,7 @@
           return li;
     }
 
-    function renderValue(v) {
+    function renderValueRaw(v) {
       var box = document.createElement("div");
       if (Array.isArray(v)) {
         box.className = "out-val";
@@ -2422,6 +2422,16 @@
       box.className = "out-val scalar";
       box.textContent = display(v);
       return box;
+    }
+
+    /* Formatted viewer (Dec 14, 2026): nested results (class
+       instances, lists, rows) render as the foldable coloured
+       tree from js/18, with the previous view kept as Raw.
+       Scalars render exactly as before. */
+    function renderValue(v) {
+      if (typeof valueViewer === "function" && typeof isNestedValue === "function" && isNestedValue(v))
+        return valueViewer(v, renderValueRaw(v));
+      return renderValueRaw(v);
     }
 
     /* ---------------- wiring ---------------- */

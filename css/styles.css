@@ -203,6 +203,24 @@
       .out-block h3 { font-size: 13px; margin: 0 0 6px; font-family: "IBM Plex Mono", ui-monospace, monospace; }
       .out-block h3 .ptype { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
       .out-val { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font-size: 13.5px; overflow-x: auto; }
+
+      /* Formatted value viewer (Dec 14, 2026): indented foldable
+         tree for class results and artifacts, coloured scalars. */
+      .vv-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+      .vv-bar .btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink, #fff); }
+      .vv-tree { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 13px; line-height: 1.55; }
+      .vv-kids { margin-left: 18px; border-left: 1px dashed var(--line); padding-left: 10px; }
+      .vv-row { display: flex; align-items: baseline; gap: 4px; flex-wrap: wrap; word-break: break-word; }
+      .vv-toggle { flex: none; width: 28px; min-height: 28px; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 13px; padding: 2px 0; margin-left: -4px; }
+      .vv-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px; }
+      .vv-key { font-weight: 600; color: var(--ink); }
+      .vv-cls { font-size: 11px; font-weight: 700; letter-spacing: .03em; background: var(--accent-soft); color: var(--accent); border-radius: 99px; padding: 1px 8px; }
+      .vv-sum { color: var(--muted); font-size: 12px; }
+      .vv-str { color: var(--ok); }
+      .vv-num { color: var(--amber); }
+      .vv-bool { color: var(--accent); font-weight: 600; }
+      .vv-nul { color: var(--muted); font-style: italic; }
+      .vv-more { margin: 4px 0; }
       .out-val.scalar { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 14px; }
       table.rows { border-collapse: collapse; width: 100%; font-size: 12.5px; }
       table.rows th, table.rows td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }

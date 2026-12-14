@@ -4038,6 +4038,72 @@ function seedFilledRegistry(reg) {
         });
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "trackers[0] += 1 · bare all ops + string concat · field/nested/grid/row/alpha · append unchanged, bare list trap kept · list/str/get/prev/missing/type errors named · autostyle both ways · 4-target spellings, no sys" };
       }
+    },
+    {
+      name: "Formatted value viewer: indented foldable coloured tree for class results and artifacts (Dec 14, 2026)",
+      expected: "nested GameState-like value renders indented tree with class badge, coloured key/string/number/boolean/nul, chevron fold toggles aria-expanded and hides children, Expand/Collapse all work, Raw toggle shows the previous view and persists preference, Copy text is indented with class header, large list caps rendered nodes behind Show more, scalar renders unchanged",
+      run: function (reg) {
+        var fails = [];
+        var prevPref = null;
+        try { prevPref = localStorage.getItem("app.valueView.v1"); } catch (e) {}
+        try {
+          var v = { __cls: "probeVV.GameState", __v: 1,
+            players: [{ __cls: "probeVV.Player", __v: 1, name: "Ada", skill: 3, alive: true, note: null, cardSets: [["gold", "red"], []] }],
+            trackers: [2, 0], label: "stanza" };
+          var raw = document.createElement("div"); raw.className = "probe-raw"; raw.textContent = "raw-view";
+          var el = valueViewer(v, raw);
+          document.body.appendChild(el);
+          function q(sel) { return el.querySelectorAll(sel); }
+          if (!q(".vv-tree .vv-cls").length || el.textContent.indexOf("probeVV.GameState") < 0) fails.push("class badge missing");
+          if (!q(".vv-key").length || !q(".vv-str").length || !q(".vv-num").length || !q(".vv-bool").length || !q(".vv-nul").length)
+            fails.push("colour classes missing");
+          if (!q(".vv-kids .vv-kids").length) fails.push("indent nesting missing");
+          if (el.textContent.indexOf("__cls") >= 0) fails.push("__cls leaked");
+          var tog = q(".vv-toggle")[0];
+          if (!tog || tog.getAttribute("aria-expanded") !== "true") fails.push("root toggle not expanded");
+          tog.click();
+          if (tog.getAttribute("aria-expanded") !== "false") fails.push("fold aria");
+          var kids = el.querySelector(".vv-node > .vv-kids");
+          if (!kids || !kids.hidden) fails.push("fold hides children");
+          var btns = Array.prototype.slice.call(q(".vv-bar .btn"));
+          function byText(t) { return btns.filter(function (b) { return b.textContent === t; })[0]; }
+          byText("Expand all").click();
+          if (tog.getAttribute("aria-expanded") !== "true") fails.push("expand all");
+          byText("Collapse all").click();
+          var openCount = Array.prototype.filter.call(q(".vv-toggle"), function (t) { return t.getAttribute("aria-expanded") === "true"; }).length;
+          if (openCount !== 1) fails.push("collapse all leaves root only, got " + openCount);
+          byText("Raw").click();
+          if (!el.querySelector(".vv-raw") || el.querySelector(".vv-raw").hidden) fails.push("raw toggle shows raw");
+          if (!el.querySelector(".vv-tree").hidden) fails.push("raw toggle hides tree");
+          if (valueViewMode() !== "raw") fails.push("preference persists raw");
+          byText("Formatted").click();
+          if (valueViewMode() !== "formatted") fails.push("preference persists formatted");
+          var text = formattedValueText(v);
+          if (text.indexOf("probeVV.GameState {") !== 0 || text.indexOf("\n  players: [") < 0 ||
+              text.indexOf('name: "Ada"') < 0 || text.indexOf("alive: tru") < 0 || text.indexOf("note: nul") < 0)
+            fails.push("copy text shape: " + text.slice(0, 120));
+          /* Large value caps rendered nodes. */
+          var big = { items: [] };
+          for (var i = 0; i < 600; i++) big.items.push({ n: i });
+          var el2 = valueViewer(big, document.createElement("div"));
+          document.body.appendChild(el2);
+          var rendered = el2.querySelectorAll(".vv-node").length;
+          if (rendered > 260) fails.push("large cap rendered " + rendered);
+          if (!el2.querySelector(".vv-more")) fails.push("show more missing");
+          el2.remove();
+          el.remove();
+          if (typeof renderValue === "function") {
+            var scalar = renderValue(42);
+            if (scalar.textContent !== "42" || scalar.querySelector(".vv-tree")) fails.push("scalar unchanged");
+          }
+        } finally {
+          try {
+            if (prevPref === null) localStorage.removeItem("app.valueView.v1");
+            else localStorage.setItem("app.valueView.v1", prevPref);
+          } catch (e) {}
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "tree+badge+colours+indent · fold/expand/collapse · raw toggle+persist · copy text · large cap · scalar unchanged" };
+      }
     }
   ];
 
