@@ -550,7 +550,7 @@ function pyStrKind(node, ctx) {
         var cCls = clsOfEnv(cEnv);
         if (cCls) entry = ctx.registry[cCls + "." + node.callee.name] || null;
         if (!entry) {
-          var hm = { split: "non", parse: "non", len: "non", contains: "non", trim: "str", upper: "str", lower: "str", replace: "str", format: "str", join: "str" }[node.callee.name];
+          var hm = { split: "non", parse: "non", len: "non", contains: "non", trim: "str", upper: "str", lower: "str", replace: "str", format: "str", join: "str", substring: "str" }[node.callee.name];
           return hm || "any";
         }
       }
@@ -730,7 +730,7 @@ function emitE(node, ctx) {
       if (objKind === "str") {
         var bmEntry = primShorthandEmitEntry(ctx, "str", name, node);
         if (bmEntry) throw CSError("Transpiler: '" + name + "' is a method (" + bmEntry.id + ") — a member read does not call it. Call it with (): value." + name + "()", node.line);
-        if (name === "trim" || name === "upper" || name === "lower" || name === "split" || name === "contains" || name === "replace" || name === "format")
+        if (name === "trim" || name === "upper" || name === "lower" || name === "split" || name === "contains" || name === "replace" || name === "format" || name === "substring")
           throw CSError("Transpiler: '" + name + "' is a method (sys.str." + name + ") — a member read does not call it. Call it with (): value." + name + "()", node.line);
       }
       /* Reading the sole out port of a single-out call result is
@@ -1025,7 +1025,7 @@ function orderArgs(entry, args, ctx) {
     else if (p.opt) v = { t: "nul", line: 0 };
     else return;
     var s = emitE(v, ctx);
-    out.push(ctx.lang === "py" ? p.name + "=" + s : s);
+    out.push(ctx.lang === "py" ? safeName(p.name, "py") + "=" + s : s);
   });
   return out;
 }
@@ -1158,6 +1158,15 @@ function emitCall(node, ctx) {
        the emitted name for sys.* primitive methods, so no sys
        identifier is emitted. */
     var recvKind = objEnv2 ? objEnv2.kind : null;
+    if (recvKind !== "str" && recvKind !== "lst" && recvKind !== "row") {
+      /* A non-identifier receiver (a string/list literal, a call,
+         an index) has no env entry: its static type picks the
+         sys.* lookup the same way, so "abc".substring(1) and
+         txt.substring(1) transpile alike (Dec 14, 2026). */
+      var recvType = typeOfExpr(node.callee.obj, ctx);
+      if (recvType === "str" || recvType === "row") recvKind = recvType;
+      else if (recvType && recvType.indexOf("lst") === 0) recvKind = "lst";
+    }
     if (recvKind === "str" || recvKind === "lst" || recvKind === "row") {
       var pEntry2 = primShorthandEmitEntry(ctx, recvKind, node.callee.name, node);
       if (pEntry2) {
@@ -1362,6 +1371,10 @@ function safeName(name, lang) {
      above); a user variable of that name is renamed in Python
      output only, so the walrus binding cannot clobber it. */
   if (lang === "py" && name === "_cs_nco") return "_cs_nco_user";
+  /* A user/port named len (sys.str.substring's len port) would
+     shadow Python's builtin len() that .len emits — rename it
+     in Python output only, params, idents, and named args alike. */
+  if (lang === "py" && name === "len") return "len_";
   return name;
 }
 function declarePrefix(name, ctx) {

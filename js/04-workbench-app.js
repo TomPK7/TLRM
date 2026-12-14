@@ -319,6 +319,47 @@
 "      replaced = replaced + ths[i]\n" +
 "      i = i + 1\n" +
 "  ret\n" },
+      { id: "sys.str.substring", kind: "mapp", group: "Mapp files",
+        desc: "Take part of a string, written as a pure library mapp (an indexing loop, one character at a time). txt.substring(start) is the shorthand and txt.substring(start, len) takes len characters; sys.str.substring(txt, start) and sys.str.substring(txt, start, len) are the plain forms. Positions count characters (codepoints), so an emoji is one character and is never split. Bounds: start below 0 or past the end is an error naming the start and the length; start at the end gives \"\"; a negative len is an error; a len that runs past the end clamps to the end.",
+        source:
+"ns sys str\n" +
+"mapp substring\n" +
+"  in int start\n" +
+"  out str result\n" +
+"  cmt From start to the end. Positions count characters\n" +
+"  cmt (codepoints): ths[i] is a whole character, so an\n" +
+"  cmt emoji counts once and is never split. Bounds: a\n" +
+"  cmt start below 0 or past the end is an error naming\n" +
+"  cmt the start and the length; start at the end (start\n" +
+"  cmt eq ths.len) gives the empty string.\n" +
+"  if start lt 0 or start gt ths.len\n" +
+"    thr sys.str.format(\"substring start {0} is out of range — this string has length {1}, so start runs 0 to {1}\", start, ths.len)\n" +
+"  result = \"\"\n" +
+"  i = start\n" +
+"  whl i lt ths.len\n" +
+"    result = result + ths[i]\n" +
+"    i = i + 1\n" +
+"  ret\n" +
+"mapp substring\n" +
+"  in int start, int len\n" +
+"  out str result\n" +
+"  cmt Len characters from start, counting codepoints as\n" +
+"  cmt above. Bounds: start as above; a negative len is\n" +
+"  cmt an error naming the len; a len that runs past the\n" +
+"  cmt end clamps to the end instead of erroring.\n" +
+"  if start lt 0 or start gt ths.len\n" +
+"    thr sys.str.format(\"substring start {0} is out of range — this string has length {1}, so start runs 0 to {1}\", start, ths.len)\n" +
+"  if len lt 0\n" +
+"    thr sys.str.format(\"substring len {0} is out of range — len counts characters from start, so it cannot be negative (this string has length {1})\", len, ths.len)\n" +
+"  end = start + len\n" +
+"  if end gt ths.len\n" +
+"    end = ths.len\n" +
+"  result = \"\"\n" +
+"  i = start\n" +
+"  whl i lt end\n" +
+"    result = result + ths[i]\n" +
+"    i = i + 1\n" +
+"  ret\n" },
       { id: "sys.lst.join", kind: "mapp", group: "Mapp files",
         desc: "Join a list of strings into one string, written as a pure library mapp. items.join(sep) is the shorthand; sys.lst.join(items, sep) is the plain form. The separator is optional and defaults to \", \".",
         source:
@@ -709,6 +750,7 @@
       "sys.str.contains": { ths: "the quick brown fox", x: "quick" },
       "sys.lst.contains": { ths: ["a", "b", "c"], x: "b" },
       "sys.str.replace": { ths: "a  b", old: "  ", repl: " " },
+      "sys.str.substring": { ths: "the quick brown fox", start: 4, len: 5 },
       "sys.lst.join": { ths: ["a", "b", "c"], sep: ", " },
       "sys.str.format": { ths: "Hello, {0}", v0: "Tom" },
       "sys.str.parse": { ths: "name,cost\nEmber,3" },

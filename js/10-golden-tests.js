@@ -836,6 +836,36 @@ function seedFilledRegistry(reg) {
       }
     },
     {
+      name: "sys.str.substring: both overloads, shorthand and plain, codepoint positions, bounds errors and len clamp, a wrong-type receiver errors naming str, and no sys identifier is emitted in any target (Dec 14, 2026)",
+      expected: "substring(1) on \"hello\" \u2192 \"ello\", substring(1, 3) \u2192 \"ell\", \"\" substring(0) \u2192 \"\", \"abc\" substring(3) (start at end) \u2192 \"\", \"abc\" substring(1, 99) clamps \u2192 \"bc\", \"a\uD83D\uDE00b\" substring(1, 1) \u2192 the whole emoji and substring(2) \u2192 \"b\" (codepoint positions, never split), shorthand txt.substring(1, 3) agrees; start -1, start past the end, and len -1 are run errors naming the start/len and the length; a number receiver errors at the call line naming str; 4 transpilations non-empty with the Decision 2 scan clean",
+      run: function (reg) {
+        var s1 = "ns demo\nmapp probe\n  in str txt, int start\n  out str r\n  r = sys.str.substring(txt, start)\n  ret\n";
+        var s2 = "ns demo\nmapp probe\n  in str txt, int start, int len\n  out str r\n  r = sys.str.substring(txt, start, len)\n  ret\n";
+        var short = "ns demo\nmapp probe\n  in str txt\n  out str r\n  r = txt.substring(1, 3)\n  ret\n";
+        var wrongSrc = "ns demo\nmapp probe\n  in int txt, int start\n  out str r\n  r = sys.str.substring(txt, start)\n  ret\n";
+        var cases = [
+          { src: s1, args: { txt: "hello", start: 1 }, want: "ello" },
+          { src: s2, args: { txt: "hello", start: 1, len: 3 }, want: "ell" },
+          { src: s1, args: { txt: "", start: 0 }, want: "" },
+          { src: s1, args: { txt: "abc", start: 3 }, want: "" },
+          { src: s2, args: { txt: "abc", start: 1, len: 99 }, want: "bc" },
+          { src: s2, args: { txt: "a\uD83D\uDE00b", start: 1, len: 1 }, want: "\uD83D\uDE00" },
+          { src: s1, args: { txt: "a\uD83D\uDE00b", start: 2 }, want: "b" },
+          { src: short, args: { txt: "hello" }, want: "ell" }
+        ];
+        var res = sysCases(reg, "sys.str.substring", cases, { src: wrongSrc, args: { txt: 5, start: 0 }, typeWord: "str" });
+        var fails = res.fails.slice();
+        [["start -1", s1, { txt: "abc", start: -1 }, "substring start -1", "length 3"],
+         ["start past end", s1, { txt: "abc", start: 4 }, "substring start 4", "length 3"],
+         ["len -1", s2, { txt: "abc", start: 1, len: -1 }, "substring len -1", "length 3"]].forEach(function (c) {
+          var e = probeError(reg, c[1], c[2]);
+          if (!e) fails.push(c[0] + ": no error");
+          else if (e.message.indexOf(c[3]) < 0 || e.message.indexOf(c[4]) < 0) fails.push(c[0] + ": " + e.message);
+        });
+        return { pass: fails.length === 0, actual: res.okCount + " / " + cases.length + " cases" + (fails.length ? " (" + fails.join("; ") + ")" : " \u00b7 bounds errors name start/len and length \u00b7 " + res.wrongMsg + " \u00b7 Decision 2 scan clean in C#, Python, Java, JavaScript"), note: "C#, Python, and Java outputs are scanned for the emitter rule here and executed outside the browser during verification, like the other sys.* tests; the executed panel runs both overloads in JavaScript." };
+      }
+    },
+    {
       name: "sys.lst.join: plain form joins per §6.1 (default separator included), a wrong-type receiver errors naming lst, and no sys identifier is emitted in any target",
       expected: "4/4 cases through sys.lst.join(items, sep) — ([a, b, c], \", \") → \"a, b, c\", ([], \", \") → \"\", ([x], \"-\") → \"x\", and ([a, b]) with no separator → \"a, b\" (the default); a string receiver errors at the call line naming lst; 4 transpilations non-empty with the Decision 2 scan clean",
       run: function (reg) {

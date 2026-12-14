@@ -88,6 +88,13 @@
     { key: "exec_parse", id: "demo.exec_parse", name: "exec_parse: sys.str.parse returns 2 rows with numeric costs", args: { csv: "name,cost\nEmber,3\nMoss,1" }, single: "rows",
       probe: "ns demo\nmapp exec_parse\n  in str csv\n  out lst row rows\n  rows = sys.str.parse(csv)\n  ret\n",
       short: function (v) { return "rows = " + v.length + ", first = " + v[0].name + " / " + v[0].cost; } },
+    /* sys.str.substring (Dec 14, 2026), executed: both
+       overloads, shorthand beside plain, emoji codepoint
+       position, and the len clamp — interpreter and generated
+       JavaScript must agree. */
+    { key: "exec_substring", id: "demo.exec_substring", name: "exec_substring: sys.str.substring both overloads + shorthand + emoji agree", args: { txt: "hello" },
+      probe: "ns demo\nmapp exec_substring\n  in str txt\n  out str tail, str mid, str short, str emoji, str clamped\n  tail = sys.str.substring(txt, 1)\n  mid = sys.str.substring(txt, 1, 3)\n  short = txt.substring(1, 3)\n  emoji = \"a\uD83D\uDE00b\".substring(1, 1)\n  clamped = \"abc\".substring(1, 99)\n  ret\n",
+      short: function (v) { return "tail = " + JSON.stringify(v.tail) + ", mid = " + JSON.stringify(v.mid) + ", short = " + JSON.stringify(v.short) + ", emoji = " + v.emoji + ", clamped = " + JSON.stringify(v.clamped); } },
     /* sys.random (Dec 12, 2026), executed: the seeded sequence
        threaded through a probe — deterministic, so the interpreter
        and the generated JavaScript must agree exactly on the value
