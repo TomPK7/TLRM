@@ -1141,6 +1141,47 @@
       return L.indent === indent || prevBracket;
     }
 
+    /* Typed feh loop variable (Dec 13, 2026): Decision 10
+       type-first declarations apply to the loop variable too —
+       feh Player player in gameState.players, feh lst str row in
+       cardSets, feh str name in names — beside the untyped
+       feh player in players, which is unchanged. The header is
+       everything before the first `in`: one word is the untyped
+       name, anything longer is <type> <name> read by parseTypeAt
+       (bare class, dotted class, lst / dct compound), so the
+       type ends exactly where it ends in a port or a typed
+       local. The AST carries varType (null when untyped); the
+       checker fits it against the list's element type. */
+    function parseFehHeader(toks, lineNo, pipp) {
+      var form = pipp ? "turns = feh(move in moves) or turns = feh(Player player in players)"
+                      : "feh item in list or feh Player player in players";
+      function fehErr(found) {
+        return CSError("A loop reads: " + form + " — the loop variable (type-first when typed, Decision 10), in, then the list" + (pipp ? " (Decision 21)" : ""), lineNo,
+          { stage: "parse", token: toks[0] ? toks[0].value : null, col: toks[0] ? toks[0].col : null,
+            expected: form, found: found,
+            hint: "Write feh player in players for an untyped loop variable, or feh Player player in players to declare its type — the type comes first, then the name, then in and the list." });
+      }
+      var inIdx = -1;
+      for (var i = 0; i < toks.length; i++)
+        if (toks[i].type === "word" && toks[i].value === "in") { inIdx = i; break; }
+      if (inIdx < 1 || inIdx === toks.length - 1) throw fehErr(inIdx < 0 ? "no 'in' before the list" : "nothing after 'in'");
+      var head = toks.slice(0, inIdx), nameTok = head[head.length - 1], varType = null;
+      if (head.length >= 2) {
+        var tp = parseTypeAt(head, 0, false, true);
+        if (!tp || tp.next !== head.length - 1) throw fehErr("'" + head.map(function (t) { return t.value; }).join(" ") + "' before 'in'");
+        varType = tp.type;
+      }
+      /* The untyped form keeps accepting the names it always
+         did (feh n in names, feh row in rows). In the typed
+         form the name may not itself be a type word — feh lst
+         str in sets is a missing name, not a variable called
+         str — but row and the alpha bracket letters stay
+         usable: feh lst str row in sets. */
+      if (!nameTok || nameTok.type !== "word" ||
+          (head.length >= 2 && nameTok.value !== "row" && (TYPE_WORDS[nameTok.value] || nameTok.value === "lst" || nameTok.value === "dct")))
+        throw fehErr("'" + (nameTok ? nameTok.value : "") + "' as the loop variable name");
+      return { varName: nameTok.value, varType: varType, list: parseExprFrom(toks.slice(inIdx + 1), lineNo) };
+    }
     function parseStatement(lines, idx, indent) {
       var L = lines[idx], toks = headerToks(L), t0 = toks[0];
       var w0 = t0 && t0.type === "word" ? t0.value : null;
@@ -1208,9 +1249,10 @@
           if (lgroups.length !== 1) throw CSError("A pipp while loop reads: turns = whl(condition) — or turns = whl(condition, max 5000) to set the iteration threshold (Decision 21)", L.lineNo);
           loopStmt = { t: "whl", cond: parseExprFrom(lgroups[0], L.lineNo), line: L.lineNo };
         } else if (loopForm.kind === "feh") {
-          if (lgroups.length !== 1 || !lgroups[0][0] || lgroups[0][0].type !== "word" || !lgroups[0][1] || lgroups[0][1].value !== "in")
-            throw CSError("A pipp for-each loop reads: turns = feh(move in moves) — the loop variable, in, then the list (Decision 21)", L.lineNo);
-          loopStmt = { t: "feh", varName: lgroups[0][0].value, list: parseExprFrom(lgroups[0].slice(2), L.lineNo), line: L.lineNo };
+          if (lgroups.length !== 1)
+            throw CSError("A pipp for-each loop reads: turns = feh(move in moves) or turns = feh(Player player in players) — the loop variable (type-first when typed), in, then the list (Decisions 10, 21)", L.lineNo);
+          var pfh = parseFehHeader(lgroups[0], L.lineNo, true);
+          loopStmt = { t: "feh", varName: pfh.varName, varType: pfh.varType, list: pfh.list, line: L.lineNo };
         } else {
           if (lgroups.length !== 3) throw CSError("A pipp counted loop reads: turns = for(i as 0, i lt n, i inc) — counter, condition, manipulation, with an optional last max argument (Decision 21)", L.lineNo);
           loopStmt = { t: "for", init: parseStatementFromToks(lgroups[0], L.lineNo),
@@ -1247,11 +1289,9 @@
         return { stmt: { t: "if", arms: arms, elseBlock: elseBlock, line: L.lineNo }, next: next };
       }
       if (w0 === "feh") {
-        if (!toks[1] || toks[1].type !== "word" || !toks[2] || toks[2].value !== "in")
-          throw CSError("A loop reads: feh item in list", L.lineNo);
-        var list = parseExprFrom(toks.slice(3), L.lineNo);
+        var fh = parseFehHeader(toks.slice(1), L.lineNo, false);
         var fb = parseBlockAfterHeader(lines, idx, indent);
-        return { stmt: { t: "feh", varName: toks[1].value, list: list, block: fb.stmts, line: L.lineNo }, next: fb.next };
+        return { stmt: { t: "feh", varName: fh.varName, varType: fh.varType, list: fh.list, block: fb.stmts, line: L.lineNo }, next: fb.next };
       }
       if (w0 === "for") {
         var groups = splitTopLevel(toks.slice(1));
@@ -3601,7 +3641,7 @@
             Object.keys(Tx.bundles).forEach(function (k) { bodyT.bundles[k] = Tx.bundles[k]; });
             if (st.t === "feh") {
               var lt = inferCheckType(st.list, Tx, entry, registry);
-              bodyT.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any";
+              bodyT.types[st.varName] = st.varType || (lt.indexOf("lst ") === 0 ? lt.slice(4) : "any");
               info.vars[st.varName] = bodyT.types[st.varName];
             }
             collect(st.block, info, bodyT);
@@ -3995,10 +4035,45 @@
             scopes.forEach(function (fr) { Object.keys(fr).forEach(function (n) { if (outerNames.indexOf(n) < 0) outerNames.push(n); }); });
             var snap = isPipp ? snapshotT() : null;
             var frame = {};
+            var fehSaved = null;
             if (st.t === "feh") {
               checkExpr(st.list, scopes, inLoop);
               var lt = inferCheckType(st.list, T, entry, registry);
-              T.types[st.varName] = lt.indexOf("lst ") === 0 ? lt.slice(4) : "any";
+              var elemType = lt === "lst" ? "any" : lt.indexOf("lst ") === 0 ? lt.slice(4) : null;
+              /* Typed feh (Dec 13, 2026): the declared type is
+                 checked against the list's element type where
+                 that is known — feh Player player over a
+                 lst Player fits, feh str name over it is a
+                 check error naming both types. An any / unknown
+                 element stays permissive, as everywhere else.
+                 The variable is scoped to the body: its type
+                 (and any outer variable it shadows) is restored
+                 after the loop. */
+              if (st.varType) {
+                (function checkFehClass(t) {
+                  if (!t) return;
+                  if (t.indexOf("lst ") === 0) { checkFehClass(t.slice(4)); return; }
+                  if (t.indexOf("dct ") === 0) { checkFehClass(t.split(" ").slice(2).join(" ")); return; }
+                  if (TYPE_WORDS[t] || t === "lst" || t === "dct") return;
+                  if (!resolveClassEntry(registry, t, entry ? entry.ns : null))
+                    checkFail("'" + t + "' is not a class in the library — the typed loop variable 'feh " + st.varType + " " + st.varName + " in …' declares a class type, and a class is declared by a cls file (see the Classes subtab).", st.line, t,
+                      "Write the class name as its cls file declares it (bare Player resolves up the namespace chain, then user), or drop the type: feh " + st.varName + " in ….");
+                })(st.varType);
+                if (elemType === null && lt !== "any" && lt !== "nul" && lt !== "bundle")
+                  throw CSError("Type mismatch — the loop variable '" + st.varName + "' is declared " + st.varType + ", but the list it loops over is " + lt + ", not a list of " + st.varType + ". Expected: a lst " + st.varType + " list; found: a " + lt + " value.", st.line,
+                    { stage: "check", fileId: entry.id, expected: "lst " + st.varType, found: lt,
+                      hint: "Loop over a list (feh " + st.varType + " " + st.varName + " in <lst " + st.varType + ">), or drop the type: feh " + st.varName + " in …." });
+                if (elemType !== null && !typesFit(st.varType, elemType))
+                  throw CSError("Type mismatch — the loop variable '" + st.varName + "' is declared " + st.varType + ", but the list's elements are " + elemType + " (the list is " + lt + "). Expected: a " + st.varType + " element; found: a " + elemType + " element.", st.line,
+                    { stage: "check", fileId: entry.id, expected: st.varType + " for '" + st.varName + "'", found: elemType + " elements in " + lt,
+                      hint: "Declare the loop variable with the element type (feh " + elemType + " " + st.varName + " in …), or loop over a lst " + st.varType + "." });
+              }
+              fehSaved = { hadType: Object.prototype.hasOwnProperty.call(T.types, st.varName), type: T.types[st.varName],
+                           hadDecl: Object.prototype.hasOwnProperty.call(T.declared, st.varName), decl: T.declared[st.varName],
+                           hadBundle: Object.prototype.hasOwnProperty.call(T.bundles, st.varName), bundle: T.bundles[st.varName] };
+              T.types[st.varName] = st.varType || elemType || "any";
+              if (st.varType) T.declared[st.varName] = st.varType;
+              delete T.bundles[st.varName];
               frame[st.varName] = true;
             }
             if (st.t === "for") {
@@ -4020,6 +4095,11 @@
             scopes.push(frame);
             walk(st.block, scopes, true);
             scopes.pop();
+            if (fehSaved) {
+              if (fehSaved.hadType) T.types[st.varName] = fehSaved.type; else delete T.types[st.varName];
+              if (fehSaved.hadDecl) T.declared[st.varName] = fehSaved.decl; else delete T.declared[st.varName];
+              if (fehSaved.hadBundle) T.bundles[st.varName] = fehSaved.bundle; else delete T.bundles[st.varName];
+            }
             if (isPipp) {
               Object.keys(frame).forEach(function (n) {
                 if (!isDeclared(scopes, n)) T.bodyOnly[n] = st.loopName || "the loop";

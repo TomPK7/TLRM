@@ -1936,10 +1936,28 @@ function emitStmt(stmt, em, ctx, ind) {
         var fehType = (ctx.varTypes || {})[stmt.varName];
         ctx.env[stmt.varName] = fehType ? kindFromTypeStr(fehType) : { kind: lk.elemKind || "scalar", elemType: lk.elemType };
         ctx.declared[stmt.varName] = true;
+        /* Typed feh (Dec 13, 2026): Java / C# declare the loop
+           variable with its type (String / string, Map<String,
+           Object> / dynamic for a class, List<String> for a
+           lst str element) when the list's element type is known
+           to match — the checker already fitted them. Over an
+           any / unknown list the declaration stays var, so the
+           generated code still compiles; the body still sees the
+           declared kind. Python has no typed for-target and
+           JavaScript none at all, so those keep the plain form. */
+        var fehDecl = "var";
+        if (stmt.varType && (lang === "java" || lang === "cs")) {
+          var listType = typeOfExpr(stmt.list, ctx);
+          var listElem = listType && listType.indexOf("lst ") === 0 ? listType.slice(4) : null;
+          var wantType = fehType || stmt.varType;
+          var bareEq = function (a, b) { return a === b || String(a).split(".").pop() === String(b).split(".").pop(); };
+          if (listElem && (bareEq(listElem, wantType) || bareEq(listElem, stmt.varType)))
+            fehDecl = tType(wantType, lang);
+        }
         if (lang === "py") em.add("for " + safeName(stmt.varName, lang) + " in " + list + ":", stmt.line, ind);
         else if (lang === "js") em.add("for (const " + safeName(stmt.varName, lang) + " of " + list + ") {", stmt.line, ind);
-        else if (lang === "java") em.add("for (var " + safeName(stmt.varName, lang) + " : " + list + ") {", stmt.line, ind);
-        else em.add("foreach (var " + safeName(stmt.varName, lang) + " in " + list + ") {", stmt.line, ind);
+        else if (lang === "java") em.add("for (" + fehDecl + " " + safeName(stmt.varName, lang) + " : " + list + ") {", stmt.line, ind);
+        else em.add("foreach (" + fehDecl + " " + safeName(stmt.varName, lang) + " in " + list + ") {", stmt.line, ind);
         loopGuard();
         emitBlock(stmt.block, em, ctx, ind + 1);
         loopAppend();
@@ -2314,7 +2332,7 @@ function collectVarTypes(file, ctx) {
       if (s.t === "assign") { var nk = normType(s.declType) || kindOf(s.expr); if (nk === "lst ?" && kinds[s.name] && kinds[s.name] !== "lst ?") nk = kinds[s.name]; if (!s.declType && nk === "any" && kinds[s.name] && kinds[s.name] !== "any") nk = kinds[s.name]; kinds[s.name] = nk; }
       else if (s.t === "idxassign" && s.target && s.target.obj && s.target.obj.t === "ident") { var ak4 = kindOf(s.expr); if (ak4 && ak4 !== "any" && ak4 !== "bundle") elems[s.target.obj.name] = ak4; return; }
       else if (s.t === "listop" && s.name) { var ak3 = kindOf(s.expr); if (ak3 === "lst ?" && s.expr.t === "ident" && elems[s.expr.name]) ak3 = "lst " + elems[s.expr.name]; if (ak3 && ak3 !== "any" && ak3 !== "bundle") { elems[s.name] = ak3; if (s.expr.t === "ident") elemSrc[s.name] = s.expr.name; } return; }
-      else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); if (ek) kinds[s.varName] = ek; if (s.loopName) kinds[s.loopName] = "lst any"; walkStmts(s.block); return; }
+      else if (s.t === "feh") { var ek = elemOfListKind(kindOf(s.list)); var fk = normType(s.varType) || ek; if (fk) kinds[s.varName] = fk; if (fk && fk.indexOf("lst ") === 0) elems[s.varName] = fk.slice(4); if (s.loopName) kinds[s.loopName] = "lst any"; walkStmts(s.block); return; }
       else if (s.t === "expr" && s.expr && s.expr.t === "call" && s.expr.callee && s.expr.callee.t === "member" && s.expr.callee.name === "add" && s.expr.callee.obj && s.expr.callee.obj.t === "ident" && s.expr.args.length) {
         var ak = kindOf(s.expr.args[0].value);
         if (ak && ak !== "any" && ak !== "bundle") elems[s.expr.callee.obj.name] = ak;

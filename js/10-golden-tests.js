@@ -3759,6 +3759,77 @@ function seedFilledRegistry(reg) {
       }
     },
     {
+      name: "Typed feh loop variable: feh Player player in players (Dec 13, 2026)",
+      expected: "Decision 10 type-first applies to the loop variable: feh Player player in gameState.players (bare class, nested namespace, alpha d…b), feh str name, feh lst str row with a nested feh str cell, dotted feh probeFeh.Player player, and pipp turns = feh(Player player in players) all run; untyped feh x in xs unchanged (feh n / feh row names still accepted); element mismatch both ways and an unknown class are check errors naming both types / the class; the variable is scoped to the body; a malformed header names both forms; Java/C# declare the typed variable (String/string, List<String>, Map/dynamic), JS const, Python plain, no sys",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns probeFeh\npub cls Player\n  in str name = \"\"\n  in dbl skill = 0\n",
+         "ns probeFeh\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        function expectErr(src, args, frag, label) {
+          var e = probeError(r2, src, args);
+          if (!e || e.message.indexOf(frag) < 0 || !e.csLine) fails.push(label + ": " + (e ? e.message : "no error"));
+        }
+        /* Tom's shape (probe names): nested namespace, bare class
+           type resolved up the chain, member list, alpha block. */
+        var tom = runProbe(r2,
+          "ns probeFeh dt Play\nmapp Play\n  in GameState gameStateIn\n  out dbl total\n  total as 0\n" +
+          "  feh Player player in gameStateIn.players d\n    total = total + player.skill\n  b\n  ret\n",
+          { gameStateIn: { __cls: "probeFeh.GameState", __v: 1, cardSets: [],
+              players: [{ __cls: "probeFeh.Player", __v: 1, name: "a", skill: 1.5 },
+                        { __cls: "probeFeh.Player", __v: 1, name: "b", skill: 2.5 }] } }).bundle;
+        if (tom.total !== 4) fails.push("tom shape total " + tom.total);
+        var forms = runProbe(r2,
+          "ns probeFeh\nmapp forms\n  in lst str names, lst lst str sets, lst int xs\n  out str joined, int cells, int sum\n" +
+          "  joined as \"\"\n  feh str name in names {\n    joined = joined + name\n  }\n" +
+          "  cells as 0\n  feh lst str row in sets\n    feh str cell in row\n      cells = cells + cell.len\n" +
+          "  sum as 0\n  feh x in xs\n    sum = sum + x\n  ret\n",
+          { names: ["a", "b"], sets: [["ab", "c"], ["d"]], xs: [1, 2, 3] }).bundle;
+        if (!eq([forms.joined, forms.cells, forms.sum], ["ab", 4, 6])) fails.push("forms " + JSON.stringify(forms));
+        var dotted = runProbe(r2,
+          "ns other\nmapp d\n  in lst probeFeh.Player players\n  out str r\n  r as \"\"\n" +
+          "  feh probeFeh.Player player in players\n    r = r + player.name\n  ret\n",
+          { players: [{ __cls: "probeFeh.Player", __v: 1, name: "Ada", skill: 0 }] }).bundle;
+        if (dotted.r !== "Ada") fails.push("dotted " + JSON.stringify(dotted));
+        var pipp = runProbe(r2,
+          "ns probeFeh\npipp pp\n  in lst Player players\n  out dbl total\n  dbl acc as 0\n" +
+          "  turns = feh(Player player in players)\n    acc = acc + player.skill\n  total = acc\n  ret\n",
+          { players: [{ __cls: "probeFeh.Player", __v: 1, name: "a", skill: 3 }] }).bundle;
+        if (pipp.total !== 3) fails.push("pipp feh " + JSON.stringify(pipp));
+        /* Mismatch both ways, unknown class, scope, bad header. */
+        expectErr("ns probeFeh\nmapp mm\n  in lst Player players\n  out str r\n  r as \"\"\n  feh str name in players\n    r = name\n  ret\n",
+          { players: [] }, "declared str, but the list's elements are Player", "str over lst Player");
+        expectErr("ns probeFeh\nmapp mm2\n  in lst str names\n  out int n\n  n as 0\n  feh Player player in names\n    n = n + 1\n  ret\n",
+          { names: [] }, "declared Player, but the list's elements are str", "Player over lst str");
+        expectErr("ns probeFeh\nmapp uc\n  in lst any xs\n  out int n\n  n as 0\n  feh Nope item in xs\n    n = n + 1\n  ret\n",
+          { xs: [] }, "'Nope' is not a class in the library", "unknown class");
+        expectErr("ns probeFeh\nmapp sc\n  in lst str names\n  out str r\n  feh str name in names\n    r = name\n  r = name\n  ret\n",
+          { names: ["a"] }, "Unknown name 'name'", "loop var scoped to body");
+        expectErr("ns probeFeh\nmapp bf\n  in lst str names\n  out int n\n  n as 0\n  feh names\n    n = n + 1\n  ret\n",
+          { names: [] }, "feh item in list or feh Player player in players", "bad header names both forms");
+        /* Transpiled spellings: typed declaration in Java/C#. */
+        var spellEntry = parseFile(
+          "ns probeFeh\nmapp spell\n  in lst str names, lst lst str sets, lst Player players\n  out str r\n  r as \"\"\n" +
+          "  feh str name in names\n    r = r + name\n  feh lst str row in sets\n    r = r + row[0]\n" +
+          "  feh Player player in players\n    r = r + player.name\n  ret\n");
+        var spell = {
+          js: ["for (const name of names)", "for (const row of sets)", "for (const player of players)"],
+          py: ["for name in names:", "for row in sets:", "for player in players:"],
+          java: ["for (String name : names)", "for (List<String> row : sets)", "for (Map<String, Object> player : players)"],
+          cs: ["foreach (string name in names)", "foreach (List<string> row in sets)", "foreach (dynamic player in players)"]
+        };
+        ["js", "py", "java", "cs"].forEach(function (lang) {
+          var code = transpileFile(spellEntry, lang, r2).code;
+          spell[lang].forEach(function (frag) { if (code.indexOf(frag) < 0) fails.push(lang + " spelling missing " + frag); });
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang + " typed feh");
+        });
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "bare/dotted class + str + lst str row + nested + pipp typed feh run · untyped unchanged · mismatch/unknown/scope/header errors named · typed declarations Java/C#, const JS, plain Python, no sys" };
+      }
+    },
+    {
       name: "Silent failures: string-time records, Run/close always surface errors (Dec 13, 2026)",
       expected: "run/artifact records whose time is an ISO string (JSON round trip) render in manifest/artifacts and survive doLibrarySave without throwing; a pre-run throw (generateParm) shows in the Run card instead of aborting the click; a close-time flush throw keeps the tab open and shows under the editor; closing the last tab explains itself visibly",
       run: function (reg) {

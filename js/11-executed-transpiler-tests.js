@@ -268,7 +268,14 @@
               "ns probeFA\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
               "ns probeFA\nmapp exec_mutate\n  in GameState state, lst str items, row r\n  out str changedName, int changedItems, str changedRow\n  state.players[0].name as \"Changed\"\n  state.cardSets app [\"z\"]\n  items app \"z\"\n  r.name as \"Changed\"\n  changedName = state.players[0].name\n  changedItems = items.len\n  changedRow = r.name\n  ret\n"],
       probe: "ns probeFA\nmapp exec_caller\n  in str dummy\n  out str origName, str newName, int origItems, str origRow, int origSets\n  GameState gameState as new GameState()\n  gameState.players app new Player()\n  gameState.players[0].name as sys.str.format(\"player{0}\", 0)\n  lst str items = [\"a\"]\n  row r as new d name as \"Ember\" b\n  m = exec_mutate(state: gameState, items: items, r: r)\n  origName = gameState.players[0].name\n  newName = m.changedName\n  origItems = items.len\n  origRow = r.name\n  origSets = gameState.cardSets.len\n  ret\n",
-      short: function (v) { return "orig = " + v.origName + "/" + v.origItems + "/" + v.origRow + "/" + v.origSets + ", changed = " + v.newName; } }
+      short: function (v) { return "orig = " + v.origName + "/" + v.origItems + "/" + v.origRow + "/" + v.origSets + ", changed = " + v.newName; } },
+    /* Typed feh loop variable (Dec 13, 2026), executed: bare
+       class, str, and lst str element forms in one probe —
+       interpreter and generated JavaScript must agree. */
+    { key: "exec_typed_feh", id: "probeFeh.exec_typed_feh", name: "exec_typed_feh: feh Player player / feh str name / feh lst str row agree", args: { dummy: "x" },
+      extra: ["ns probeFeh\npub cls Player\n  in str name = \"\"\n  in dbl skill = 0\n"],
+      probe: "ns probeFeh\nmapp exec_typed_feh\n  in str dummy\n  out dbl total, str joined, int cells\n  lst Player players = [new Player(name: \"a\", skill: 1.5), new Player(name: \"b\", skill: 2.5)]\n  total as 0\n  feh Player player in players\n    total = total + player.skill\n  joined as \"\"\n  feh str name in [\"x\", \"y\"]\n    joined = joined + name\n  cells as 0\n  feh lst str row in [[\"ab\"], [\"c\", \"d\"]]\n    feh str cell in row\n      cells = cells + cell.len\n  ret\n",
+      short: function (v) { return "total = " + v.total + ", joined = " + v.joined + ", cells = " + v.cells; } }
 
   ];
   var TARGET_NOTE = {

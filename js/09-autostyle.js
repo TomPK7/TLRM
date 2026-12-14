@@ -131,7 +131,17 @@ function applyAutostyleToSource(src, settings) {
   lineToks.forEach(function (T) {
     if (!T || !T.length) return;
     var f = T[0].value;
-    if ((f === "feh" || f === "cth") && T[1] && T[1].type === "word") knownVars[T[1].value] = true;
+    if (f === "cth" && T[1] && T[1].type === "word") knownVars[T[1].value] = true;
+    /* Typed feh (Dec 13, 2026): the loop variable is the word
+       before `in` — feh player in … and feh Player player in …
+       alike, in a mapp header or a pipp feh(…) — never the type. */
+    for (var fi = 0; fi < T.length; fi++) {
+      if (T[fi].type === "word" && T[fi].value === "feh") {
+        for (var fj = fi + 1; fj < T.length; fj++)
+          if (T[fj].type === "word" && T[fj].value === "in" && T[fj - 1] && T[fj - 1].type === "word") { knownVars[T[fj - 1].value] = true; break; }
+        break;
+      }
+    }
     /* Decision 10: a typed local (dbl tip as …) declares the
        name after its type — without this, the name on its own
        declaration line would not be recognised as a variable. */
@@ -171,6 +181,18 @@ function applyAutostyleToSource(src, settings) {
        variable shares the name. The choice keyword itself is
        syntax (CS_SYNTAX_WORDS). */
     if (i === 1 && T[0] && T[0].type === "word" && T[0].value === "choice") return null;
+    /* Typed feh (Dec 13, 2026): a bare class type in the header
+       (feh Player player in …, feh lst Player team in …) takes
+       the class style — it sits between feh and the variable
+       name before `in`, and is not a type word. */
+    if (t.type === "word" && !CS_SYNTAX_WORDS[t.value]) {
+      var fehAt = -1, inAt = -1;
+      for (var qi = 0; qi < T.length; qi++) {
+        if (T[qi].type === "word" && T[qi].value === "feh" && fehAt < 0) fehAt = qi;
+        else if (fehAt >= 0 && T[qi].type === "word" && T[qi].value === "in") { inAt = qi; break; }
+      }
+      if (fehAt >= 0 && inAt > i + 1 && i > fehAt) return "cls";
+    }
     function isDot(x) { return !!x && ((x.type === "sym" && x.value === ".") || (x.type === "word" && x.value === "dt")); }
     var s = i, e = i;
     while (s >= 2 && isDot(T[s - 1]) && T[s - 2].type === "word") s -= 2;
