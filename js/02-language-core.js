@@ -130,8 +130,14 @@
       return i < 0 ? null : id.slice(0, i);
     }
     function shortNameFor(id, parsed) {
+      /* Dec 14, 2026 (Tom): every namespace — single, nested, or
+         the default user — displays the same way: short name in
+         the name, namespace on a badge. A method keeps its class
+         in the short name (Card.label, badge cards; str.split,
+         badge sys). Unparsed ids keep the full name: an id alone
+         cannot say where namespace ends and class begins. */
       if (!id || typeof id !== "string") return id;
-      if (parsed && parsed.ns === DEFAULT_NS && parsed.name)
+      if (parsed && parsed.name)
         return parsed.className ? parsed.className + "." + parsed.name : parsed.name;
       if (!parsed && id.indexOf(DEFAULT_NS + ".") === 0 && id.split(".").length === 2)
         return id.slice(DEFAULT_NS.length + 1);

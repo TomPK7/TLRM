@@ -1740,7 +1740,7 @@ function seedFilledRegistry(reg) {
     },
     {
       name: "Decision 9: a file with no ns line is created in the default namespace 'user' — mapp, pipp, and cls — and explicit namespaces are unchanged",
-      expected: "parseFile gives user.count_words, user.tally, and user.Card with nsImplicit set; an explicit ns demo file keeps demo.* with nsImplicit unset; displayNameFor shows the short name + user badge info for user.* and the full name for anything else",
+      expected: "parseFile gives user.count_words, user.tally, and user.Card with nsImplicit set; an explicit ns demo file keeps demo.* with nsImplicit unset; displayNameFor shows short name + namespace badge info for every namespace (single, nested, default)",
       run: function (reg) {
         var fails = [];
         var m = parseFile("mapp count_words\n  in str txt\n  out str r\n  r = txt\n  ret\n");
@@ -1753,9 +1753,9 @@ function seedFilledRegistry(reg) {
         if (x.id !== "demo.count_words" || x.nsImplicit) fails.push("explicit ns changed: " + x.id + " nsImplicit=" + x.nsImplicit);
         var d1 = displayNameFor("user.count_words");
         if (d1.short !== "count_words" || !d1.isDefault || d1.ns !== "user" || d1.full !== "user.count_words") fails.push("displayNameFor(user.count_words): " + JSON.stringify(d1));
-        var d2 = displayNameFor("demo.count_words");
-        if (d2.short !== "demo.count_words" || d2.isDefault) fails.push("displayNameFor(demo.count_words): " + JSON.stringify(d2));
-        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "no-ns mapp → user.count_words (nsImplicit) · no-ns pipp → user.tally · no-ns cls → user.Card · explicit ns demo unchanged · user.count_words displays as short 'count_words' with the user badge; demo.count_words displays in full" };
+        var d2 = displayNameFor("demo.count_words", x);
+        if (d2.short !== "count_words" || d2.ns !== "demo" || d2.isDefault || d2.full !== "demo.count_words") fails.push("displayNameFor(demo.count_words): " + JSON.stringify(d2));
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "no-ns mapp → user.count_words (nsImplicit) · no-ns pipp → user.tally · no-ns cls → user.Card · explicit ns demo unchanged · user.count_words and demo.count_words both display as short 'count_words' with their namespace badge" };
       }
     },
     {
@@ -4177,6 +4177,87 @@ function seedFilledRegistry(reg) {
           renderArtifacts();
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "six sort orders + persist + newest default · inline expand shared viewer · view-as-file inline · error in card" };
+      }
+    }    ,
+    {
+      name: "Namespace badge consistency: single, nested, and default namespaces all show short name + badge in Library, tabs, Trash, editor header, and Run target (Dec 14, 2026)",
+      expected: "demo/Games single-namespace, Games.PotatoDance nested, and user default files render short name with namespace badge (method keeps Class.name, badge is the namespace); full name in tooltip/aria-label; search by full name finds them; tabs/header/Run target agree; Trash agrees",
+      run: function (reg) {
+        var fails = [];
+        var prevLib = LIBRARY, prevTrash = LIBRARY_TRASH, prevTabs = openTabs, prevId = currentId;
+        var search = document.getElementById("libSearch");
+        var prevSearch = search ? search.value : "";
+        var prevSub = (typeof librarySubtab !== "undefined") ? librarySubtab : "mapp";
+        function entry(id, kind, src) { return { id: id, kind: kind, group: "Mine", desc: "probe", source: src, version: 1 }; }
+        try {
+          LIBRARY = [
+            entry("probeNs.Single", "mapp", "ns probeNs\nmapp Single\n  out int r\n  r = 1\n  ret\n"),
+            entry("probeNs.DeepNs.Deep", "mapp", "ns probeNs dt DeepNs\nmapp Deep\n  out int r\n  r = 2\n  ret\n"),
+            entry("user.probeMine", "mapp", "mapp probeMine\n  out int r\n  r = 3\n  ret\n"),
+            entry("probeNs.Widget.label", "mapp", "ns probeNs Widget\nmapp label\n  out str r\n  r = \"x\"\n  ret\n"),
+            entry("probeNs.Widget", "cls", "ns probeNs\ncls Widget\n  in str name\n  use mapp label\n")
+          ];
+          if (typeof librarySubtab !== "undefined") librarySubtab = "mapp";
+          if (search) search.value = "";
+          renderLibrary();
+          function cardFor(full) {
+            var heads = document.querySelectorAll("#library .lib-head");
+            for (var i = 0; i < heads.length; i++)
+              if ((heads[i].getAttribute("aria-label") || "").indexOf(full) === 0) return heads[i];
+            return null;
+          }
+          [["probeNs.Single", "Single", "probeNs"], ["probeNs.DeepNs.Deep", "Deep", "probeNs.DeepNs"],
+           ["user.probeMine", "probeMine", "user"], ["probeNs.Widget.label", "Widget.label", "probeNs"]].forEach(function (c) {
+            var h = cardFor(c[0]);
+            if (!h) { fails.push("card missing " + c[0]); return; }
+            var badge = h.querySelector(".chip.ns-user");
+            if (!badge || badge.textContent !== c[2]) fails.push(c[0] + " badge " + (badge && badge.textContent));
+            if (h.textContent.indexOf(c[1]) < 0) fails.push(c[0] + " short name missing: " + h.textContent);
+            if (h.textContent.indexOf(c[0]) >= 0) fails.push(c[0] + " full name still in card text: " + h.textContent);
+          });
+          /* Search by full name still finds single + nested. */
+          if (search) {
+            search.value = "probeNs.DeepNs.Deep"; renderLibrary();
+            if (!cardFor("probeNs.DeepNs.Deep")) fails.push("search full nested name failed");
+            search.value = "probeNs.Single"; renderLibrary();
+            if (!cardFor("probeNs.Single")) fails.push("search full single name failed");
+            search.value = "";
+          }
+          /* Classes subtab: short class name + badge. */
+          if (typeof librarySubtab !== "undefined") librarySubtab = "cls";
+          renderLibrary();
+          var clsCard = cardFor("probeNs.Widget");
+          if (!clsCard || !clsCard.querySelector(".chip.ns-user") || clsCard.querySelector(".chip.ns-user").textContent !== "probeNs")
+            fails.push("cls badge missing");
+          if (typeof librarySubtab !== "undefined") librarySubtab = "mapp";
+          /* Tabs + editor header + Run target. */
+          openTabs = ["probeNs.Single", "probeNs.DeepNs.Deep", "user.probeMine"];
+          currentId = "probeNs.Single";
+          renderTabs();
+          var tabText = Array.prototype.map.call(document.querySelectorAll("#tabs .tab"), function (t) { return t.textContent; }).join("|");
+          if (tabText.indexOf("Single · probeNs") < 0 || tabText.indexOf("Deep · probeNs.DeepNs") < 0 || tabText.indexOf("probeMine · user") < 0)
+            fails.push("tabs: " + tabText);
+          openEntry("probeNs.Single");
+          if (document.getElementById("fileName").textContent !== "Single") fails.push("header name " + document.getElementById("fileName").textContent);
+          var fnNs = document.getElementById("fileNs");
+          if (!fnNs || fnNs.hidden || fnNs.textContent !== "probeNs") fails.push("header badge " + (fnNs && fnNs.textContent));
+          if (document.getElementById("runTargetName").textContent !== "Single · probeNs")
+            fails.push("run target " + document.getElementById("runTargetName").textContent);
+          /* Trash agrees. */
+          LIBRARY_TRASH = [{ id: "probeNs.Single", kind: "mapp", source: LIBRARY[0].source, version: 1, deletedAt: new Date().toISOString(), restoreBy: new Date().toISOString() }];
+          renderTrash();
+          var trashEl = document.getElementById("libraryTrash");
+          if (!trashEl || trashEl.textContent.indexOf("Single") < 0 || trashEl.textContent.indexOf("probeNs.Single") >= 0
+              || !trashEl.querySelector(".chip.ns-user"))
+            fails.push("trash display: " + (trashEl && trashEl.textContent));
+        } finally {
+          LIBRARY = prevLib; LIBRARY_TRASH = prevTrash; openTabs = prevTabs; currentId = prevId;
+          if (typeof librarySubtab !== "undefined") librarySubtab = prevSub;
+          if (search) search.value = prevSearch;
+          renderLibrary(); renderTrash(); renderTabs();
+          if (prevId && LIBRARY.filter(function (x) { return x.id === prevId; })[0]) openEntry(prevId);
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "single/nested/user/method/cls short+badge · search full name · tabs/header/Run/Trash agree" };
       }
     }
 

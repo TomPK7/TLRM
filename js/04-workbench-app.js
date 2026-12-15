@@ -1034,35 +1034,24 @@
             : "Parses cleanly, dependencies present";
           var chip = document.createElement("span"); chip.className = "chip " + e.kind; chip.textContent = e.kind;
           var nameSpan = document.createElement("span");
-          /* Decision 9: a default-namespace file shows its short
-             name — the namespace is a small muted badge beside it,
-             so the full name (user.<short>, the stored identity)
-             is still visible at a glance. Other files keep their
-             full ns.name, as before. */
+          /* Every namespace displays the same (Tom, Dec 14 2026):
+             short name in the name, namespace — single, nested,
+             or default user — on a badge beside it. Full name in
+             tooltip, aria-label, and search. Parms have no
+             namespace. Unparsed files keep the full id. */
           var parsedDisp = null;
           try { parsedDisp = parseFile(sessionOverrides[e.id] || e.source); } catch (dispErr) { /* status shown on the card */ }
           var disp9 = (typeof displayNameFor === "function") ? displayNameFor(e.id, parsedDisp) : { full: e.id, short: e.id, ns: null, isDefault: false };
-          /* Nested namespace (a.b.foo, a.b.Card.label): the short
-             name plus an a.b badge, so the card stays one readable
-             line on a phone and the full name is in the tooltip
-             (search still matches the full name). Single-namespace
-             files keep showing their full ns.name, as before. */
-          var isNestedDisp = !!(parsedDisp && parsedDisp.ns && parsedDisp.ns.indexOf(".") >= 0 && e.kind !== "parm");
-          if (disp9.isDefault && e.kind !== "parm") {
-            nameSpan.textContent = disp9.short;
-            nameSpan.title = "Full name: " + disp9.full + " — the '" + DEFAULT_NS + "' namespace is the default, so the short name is shown. The full name is what is stored.";
-          } else if (isNestedDisp) {
-            nameSpan.textContent = parsedDisp.className ? parsedDisp.className + "." + parsedDisp.name : parsedDisp.name;
-            nameSpan.title = "Full name: " + disp9.full + " — nested namespace " + disp9.ns + ". The full name is what is stored and searched.";
-          } else {
-            nameSpan.textContent = e.id;
-          }
+          var hasNsDisp = !!(parsedDisp && disp9.ns && e.kind !== "parm");
+          nameSpan.textContent = hasNsDisp ? disp9.short : e.id;
+          if (hasNsDisp) nameSpan.title = "Full name: " + disp9.full + " — namespace " + disp9.ns + (disp9.isDefault ? " (default)" : "") + ". The full name is what is stored and searched.";
+          nm.setAttribute("aria-label", e.id + " (" + e.kind + ")");
           nm.appendChild(dot); nm.appendChild(nameSpan);
-          if ((disp9.isDefault || isNestedDisp) && e.kind !== "parm") {
+          if (hasNsDisp) {
             var nsBadge = document.createElement("span");
             nsBadge.className = "chip ns-user";
             nsBadge.textContent = disp9.ns;
-            nsBadge.title = "Namespace: " + disp9.ns + (disp9.isDefault ? " (default namespace)" : " (nested namespace)") + " — full name " + disp9.full;
+            nsBadge.title = "Namespace: " + disp9.ns + (disp9.isDefault ? " (default namespace)" : disp9.ns.indexOf(".") >= 0 ? " (nested namespace)" : "") + " — full name " + disp9.full;
             nm.appendChild(nsBadge);
           }
           nm.appendChild(chip);
@@ -1234,8 +1223,16 @@
            is therefore in the default 'user' namespace. */
         var dispF = (typeof displayNameFor === "function" && currentFile.kind !== "parm") ? displayNameFor(currentFile.id, currentFile) : null;
         var fnEl = $("fileName");
-        fnEl.textContent = currentFile.kind === "parm" ? currentFile.name : (dispF && dispF.isDefault ? dispF.short : currentFile.id);
+        fnEl.textContent = currentFile.kind === "parm" ? currentFile.name : (dispF ? dispF.short : currentFile.id);
         fnEl.title = currentFile.kind === "parm" ? "" : ("Full name: " + currentFile.id + (currentFile.nsImplicit ? " — no ns line, so this file is in the default '" + DEFAULT_NS + "' namespace" : ""));
+        fnEl.setAttribute("aria-label", currentFile.kind === "parm" ? currentFile.name : currentFile.id);
+        var fnNs = $("fileNs");
+        if (fnNs) {
+          var showFnNs = !!(dispF && dispF.ns && currentFile.kind !== "parm");
+          fnNs.hidden = !showFnNs;
+          fnNs.textContent = showFnNs ? dispF.ns : "";
+          fnNs.title = showFnNs ? ("Namespace: " + dispF.ns + " — full name " + currentFile.id) : "";
+        }
         var chip = $("fileKind");
         chip.textContent = currentFile.kind;
         chip.className = "chip " + currentFile.kind;
@@ -1250,12 +1247,16 @@
           ? " No ns line — this file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + ". Changing the name or adding an ns line renames it to match."
           : (dispF && dispF.isDefault ? " This file is in the '" + DEFAULT_NS + "' (default) namespace; its full name is " + currentFile.id + "."
             : (currentFile.ns && currentFile.ns.indexOf(".") >= 0 ? " Nested namespace " + currentFile.ns + "; its full name is " + currentFile.id + "." : "")));
-        $("runTargetName").textContent = currentFile.kind === "parm" ? currentFile.name : currentFile.id;
+        var rtEl = $("runTargetName");
+        rtEl.textContent = currentFile.kind === "parm" ? currentFile.name : (dispF && dispF.ns ? dispF.short + " · " + dispF.ns : currentFile.id);
+        rtEl.title = currentFile.kind === "parm" ? "" : ("Full name: " + currentFile.id);
+        rtEl.setAttribute("aria-label", currentFile.kind === "parm" ? currentFile.name : currentFile.id);
         lastEditorError = null;
         renderEditorError(null, null);
       } catch (err) {
         currentFile = null;
         $("fileName").textContent = currentId || "untitled";
+        if ($("fileNs")) $("fileNs").hidden = true;
         $("editorFoot").textContent = "";
         $("runTargetName").textContent = "";
         /* Tom, Dec 12 2026: the parse/check error for the open

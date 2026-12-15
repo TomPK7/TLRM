@@ -81,16 +81,14 @@ function renderTabs() {
     var b = document.createElement("button");
     b.type = "button";
     b.className = "tab" + (id === currentId && !viewingTranspiled ? " active" : "");
-    /* Decision 9: a default-namespace tab shows the short name;
-       a nested-namespace tab shows name · a.b. The full name
-       stays in the tooltip and the close label. */
+    /* Every namespace the same: short name · namespace. Full
+       name in tooltip, aria-label, and close label. */
     var tabParsed = null;
     try { tabParsed = e ? parseFile(sessionOverrides[id] || e.source) : null; } catch (tabErr) { /* status shown in Library */ }
-    var tabDisp = (typeof displayNameFor === "function") ? displayNameFor(id, tabParsed) : { full: id, short: id, isDefault: false };
-    var tabNested = !!(tabParsed && tabParsed.ns && tabParsed.ns.indexOf(".") >= 0 && e && e.kind !== "parm");
-    b.textContent = (tabDisp.isDefault && e && e.kind !== "parm") ? tabDisp.short
-      : tabNested ? (tabParsed.className ? tabParsed.className + "." + tabParsed.name : tabParsed.name) + " · " + tabParsed.ns
-      : id;
+    var tabDisp = (typeof displayNameFor === "function") ? displayNameFor(id, tabParsed) : { full: id, short: id, ns: null, isDefault: false };
+    var tabHasNs = !!(tabParsed && tabDisp.ns && e && e.kind !== "parm");
+    b.textContent = tabHasNs ? tabDisp.short + " · " + tabDisp.ns : id;
+    b.setAttribute("aria-label", id);
     if (typeof isTabDirty === "function" && isTabDirty(id)) {
       var dirtyDot = document.createElement("span");
       dirtyDot.className = "tab-dirty";
@@ -101,9 +99,9 @@ function renderTabs() {
       dirtyTxt.className = "sr-only";
       dirtyTxt.textContent = "Unsaved changes";
       b.appendChild(dirtyTxt);
-      b.title = (e ? e.kind + " file" : "") + " · unsaved changes" + ((tabDisp.isDefault || tabNested) ? " · full name " + id : "");
+      b.title = (e ? e.kind + " file" : "") + " · unsaved changes" + (tabHasNs ? " · full name " + id : "");
     } else {
-      b.title = (e ? e.kind + " file" : "") + (tabDisp.isDefault ? " · full name " + id + " (default namespace)" : tabNested ? " · full name " + id + " (nested namespace " + tabParsed.ns + ")" : "");
+      b.title = (e ? e.kind + " file" : "") + (tabHasNs ? " · full name " + id + " (namespace " + tabDisp.ns + (tabDisp.isDefault ? ", default" : "") + ")" : "");
     }
     b.setAttribute("role", "tab");
     b.addEventListener("click", function () { openEntry(id); });
@@ -1475,20 +1473,19 @@ function renderTrash() {
     item.className = "art-item";
     var nm = document.createElement("div"); nm.className = "nm";
     var nameSpan = document.createElement("span");
-    /* Decision 9 + nested: same short-name + badge display as
-       the Library. */
+    /* Same short-name + namespace badge display as the Library,
+       every namespace. */
     var parsedT = null;
     try { parsedT = parseFile(t.source); } catch (errT) { /* trashed as-is */ }
-    var dispT = (typeof displayNameFor === "function") ? displayNameFor(t.id, parsedT) : { full: t.id, short: t.id, isDefault: false };
-    var nestedT = !!(parsedT && parsedT.ns && parsedT.ns.indexOf(".") >= 0 && t.kind !== "parm");
-    nameSpan.textContent = (dispT.isDefault && t.kind !== "parm") ? dispT.short
-      : nestedT ? (parsedT.className ? parsedT.className + "." + parsedT.name : parsedT.name)
-      : t.id;
-    if ((dispT.isDefault || nestedT) && t.kind !== "parm") nameSpan.title = "Full name: " + dispT.full + (dispT.isDefault ? " (default namespace)" : " (nested namespace " + dispT.ns + ")");
+    var dispT = (typeof displayNameFor === "function") ? displayNameFor(t.id, parsedT) : { full: t.id, short: t.id, ns: null, isDefault: false };
+    var hasNsT = !!(parsedT && dispT.ns && t.kind !== "parm");
+    nameSpan.textContent = hasNsT ? dispT.short : t.id;
+    if (hasNsT) nameSpan.title = "Full name: " + dispT.full + " (namespace " + dispT.ns + (dispT.isDefault ? ", default" : "") + ")";
+    nm.setAttribute("aria-label", t.id);
     var chip = document.createElement("span"); chip.className = "chip " + t.kind; chip.textContent = t.kind;
     chip.style.marginLeft = "7px";
     nm.appendChild(nameSpan);
-    if ((dispT.isDefault || nestedT) && t.kind !== "parm") {
+    if (hasNsT) {
       var nsB2 = document.createElement("span"); nsB2.className = "chip ns-user"; nsB2.textContent = dispT.ns; nsB2.style.marginLeft = "7px";
       nm.appendChild(nsB2);
     }
