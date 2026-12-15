@@ -536,6 +536,60 @@ function recordRun(status, outcome, err, extra) {
   if (typeof renderLastRun === "function") renderLastRun();
   if (typeof scheduleAutosave === "function") scheduleAutosave();
 }
+
+/* Artifact sort (Dec 14, 2026): bench order is insertion order
+   and re-running a step updates its artifact in place, so the
+   latest run was not reliably on top. Default newest; choice
+   persists. Name = last segment, fully qualified = a.name. */
+var ARTIFACT_SORT_KEY = "app.artifactSort.v1";
+var ARTIFACT_SORTS = ["newest", "oldest", "name-asc", "name-desc", "fq-asc", "fq-desc"];
+function artifactSortMode() {
+  try {
+    var v = localStorage.getItem(ARTIFACT_SORT_KEY);
+    return ARTIFACT_SORTS.indexOf(v) >= 0 ? v : "newest";
+  } catch (e) { return "newest"; }
+}
+function setArtifactSortMode(mode) {
+  try { localStorage.setItem(ARTIFACT_SORT_KEY, mode); } catch (e) { /* best-effort */ }
+}
+function artifactShortName(a) {
+  var n = String(a && a.name || "");
+  var i = n.lastIndexOf(".");
+  return i >= 0 ? n.slice(i + 1) : n;
+}
+function artifactTimeMs(a) {
+  var t = a && a.time instanceof Date ? a.time.getTime() : Date.parse(a && a.time);
+  return isNaN(t) ? 0 : t;
+}
+function sortedArtifacts(list, mode) {
+  mode = ARTIFACT_SORTS.indexOf(mode) >= 0 ? mode : artifactSortMode();
+  return list.map(function (a, i) { return { a: a, i: i }; }).sort(function (x, y) {
+    var c = 0;
+    if (mode === "newest") c = artifactTimeMs(y.a) - artifactTimeMs(x.a) || (y.a.runN || 0) - (x.a.runN || 0);
+    else if (mode === "oldest") c = artifactTimeMs(x.a) - artifactTimeMs(y.a) || (x.a.runN || 0) - (y.a.runN || 0);
+    else if (mode === "name-asc" || mode === "name-desc") {
+      c = artifactShortName(x.a).localeCompare(artifactShortName(y.a));
+      if (mode === "name-desc") c = -c;
+    } else {
+      c = String(x.a.name || "").localeCompare(String(y.a.name || ""));
+      if (mode === "fq-desc") c = -c;
+    }
+    if (c) return c;
+    c = String(x.a.name || "").localeCompare(String(y.a.name || "")) ||
+        String(x.a.producer || "").localeCompare(String(y.a.producer || ""));
+    return c || x.i - y.i;
+  }).map(function (x) { return x.a; });
+}
+function artifactErrorBox(item, err) {
+  var old = item.querySelector(".art-error");
+  if (old) old.remove();
+  var box = document.createElement("div");
+  box.className = "art-error";
+  box.setAttribute("role", "alert");
+  box.textContent = "Could not show this artifact: " + (err && err.message ? err.message : String(err));
+  item.appendChild(box);
+  return box;
+}
 function renderArtifacts() {
   try { renderArtifactsInner(); }
   catch (err) {
@@ -547,24 +601,67 @@ function renderArtifactsInner() {
   var wrap = $wb("artifacts");
   wrap.innerHTML = "";
   $wb("artEmpty").style.display = benchArtifacts.length ? "none" : "";
-  benchArtifacts.forEach(function (a) {
+  var sortSel = $wb("artSort");
+  if (sortSel) {
+    sortSel.value = artifactSortMode();
+    if (!sortSel._artSortWired) {
+      sortSel._artSortWired = true;
+      sortSel.addEventListener("change", function () {
+        setArtifactSortMode(sortSel.value);
+        renderArtifacts();
+      });
+    }
+  }
+  sortedArtifacts(benchArtifacts).forEach(function (a) {
     var item = document.createElement("div");
     item.className = "art-item";
+    item.setAttribute("data-artifact-name", a.name);
     var nm = document.createElement("div"); nm.className = "nm"; nm.textContent = a.name;
     var meta = document.createElement("div"); meta.className = "meta";
     meta.textContent = "from " + a.producer + " · run #" + a.runN + " · " + fmtRecordTime(a.time);
     var actions = document.createElement("div"); actions.className = "lib-actions";
+    var expandBtn = document.createElement("button");
+    expandBtn.type = "button"; expandBtn.className = "btn small"; expandBtn.textContent = "Expand";
+    expandBtn.setAttribute("aria-expanded", "false");
+    var panel = document.createElement("div");
+    panel.className = "art-expand";
+    panel.hidden = true;
+    var rendered = false;
+    function setExpanded(open) {
+      try {
+        if (open && !rendered) {
+          rendered = true;
+          panel.appendChild(artifactViewer(a));
+        }
+        panel.hidden = !open;
+        expandBtn.textContent = open ? "Collapse" : "Expand";
+        expandBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      } catch (err) {
+        rendered = false;
+        panel.hidden = false;
+        artifactErrorBox(panel, err);
+      }
+    }
+    expandBtn.addEventListener("click", function () { setExpanded(panel.hidden); });
     var viewBtn = document.createElement("button");
     viewBtn.type = "button"; viewBtn.className = "btn small"; viewBtn.textContent = "View as file";
-    viewBtn.addEventListener("click", function () { viewArtifact(a); });
+    viewBtn.addEventListener("click", function () {
+      /* Inline, in this card (Dec 14, 2026): the old view rendered
+         into #artView below the whole list — off-screen on a
+         phone, so the button read as dead. */
+      setExpanded(true);
+      try { item.scrollIntoView({ block: "nearest" }); } catch (e) { /* best-effort */ }
+    });
     var dlBtn = document.createElement("button");
     dlBtn.type = "button"; dlBtn.className = "btn small"; dlBtn.textContent = "Download";
     dlBtn.addEventListener("click", function () {
-      var f = artifactText(a.value);
-      downloadFile(a.name.replace(/[^A-Za-z0-9_.-]/g, "_") + "." + f.ext, f.text);
+      try {
+        var f = artifactText(a.value);
+        downloadFile(a.name.replace(/[^A-Za-z0-9_.-]/g, "_") + "." + f.ext, f.text);
+      } catch (err) { artifactErrorBox(item, err); }
     });
-    actions.appendChild(viewBtn); actions.appendChild(dlBtn);
-    item.appendChild(nm); item.appendChild(meta); item.appendChild(actions);
+    actions.appendChild(expandBtn); actions.appendChild(viewBtn); actions.appendChild(dlBtn);
+    item.appendChild(nm); item.appendChild(meta); item.appendChild(actions); item.appendChild(panel);
     wrap.appendChild(item);
   });
   /* Pipp instance history (Decisions 16, 19): each instance is
@@ -600,14 +697,15 @@ function renderArtifactsInner() {
     wrap.appendChild(item);
   });
 }
-function viewArtifact(a) {
-  var box = $wb("artView");
-  box.innerHTML = "";
+/* Inline artifact viewer: same valueViewer code as run results
+   (js/18-value-viewer.js), raw = the file text. */
+function artifactViewer(a) {
+  var box = document.createElement("div");
   var f = artifactText(a.value);
   var head = document.createElement("div");
   head.className = "meta";
-  head.style.cssText = "font-size:12px;color:var(--muted);margin-top:10px";
-  head.textContent = a.name + "." + f.ext + " — produced by " + a.producer + " (run #" + a.runN + "). Download above saves this file out of the bench.";
+  head.style.cssText = "font-size:12px;color:var(--muted)";
+  head.textContent = a.name + "." + f.ext + " — produced by " + a.producer + " (run #" + a.runN + "). Download saves this file out of the bench.";
   var ta = document.createElement("textarea");
   ta.className = "art-view";
   ta.readOnly = true;
@@ -617,6 +715,15 @@ function viewArtifact(a) {
   if (typeof valueViewer === "function" && typeof isNestedValue === "function" && isNestedValue(a.value))
     box.appendChild(valueViewer(a.value, ta));
   else box.appendChild(ta);
+  return box;
+}
+function viewArtifact(a) {
+  var box = $wb("artView");
+  if (!box) return artifactViewer(a);
+  box.innerHTML = "";
+  try { box.appendChild(artifactViewer(a)); }
+  catch (err) { artifactErrorBox(box, err); }
+  try { box.scrollIntoView({ block: "nearest" }); } catch (e) { /* best-effort */ }
 }
 function renderManifest() {
   /* A manifest-view failure must never abort a save, a run, or a

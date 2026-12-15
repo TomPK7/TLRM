@@ -4104,7 +4104,82 @@ function seedFilledRegistry(reg) {
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "tree+badge+colours+indent · fold/expand/collapse · raw toggle+persist · copy text · large cap · scalar unchanged" };
       }
+    },
+    {
+      name: "Artifacts sort + inline expand: newest default, six orders, View as file inline (Dec 14, 2026)",
+      expected: "sort control offers newest/oldest/name A-Z/Z-A/fully-qualified A-Z/Z-A and persists choice, default newest puts latest run first, each order correct with stable ties, Expand renders the shared formatted viewer inline in the card, View as file expands inline (not below the list), download/view errors surface in the card",
+      run: function (reg) {
+        var fails = [];
+        var prevSort = null, prevBench = benchArtifacts;
+        try { prevSort = localStorage.getItem("app.artifactSort.v1"); } catch (e) {}
+        try {
+          var t0 = new Date("2026-12-14T10:00:00");
+          benchArtifacts = [
+            { key: "p1|probeArt.Zeta.out", producer: "probeArt.Zeta", name: "probeArt.Zeta.out", runN: 1, time: t0, value: { __cls: "probeArt.State", __v: 1, label: "old" } },
+            { key: "p2|probeArt.Alpha.out", producer: "probeArt.Alpha", name: "probeArt.Alpha.out", runN: 3, time: new Date(t0.getTime() + 2000), value: { __cls: "probeArt.State", __v: 1, label: "new", players: [{ name: "Ada" }] } },
+            { key: "p3|probeArt.Mid.aaa", producer: "probeArt.Mid", name: "probeArt.Mid.aaa", runN: 2, time: new Date(t0.getTime() + 1000), value: 42 }
+          ];
+          try { localStorage.removeItem("app.artifactSort.v1"); } catch (e) {}
+          renderArtifacts();
+          var sel = document.getElementById("artSort");
+          if (!sel) fails.push("sort control missing");
+          else {
+            var vals = Array.prototype.map.call(sel.options, function (o) { return o.value; }).join(",");
+            if (vals !== "newest,oldest,name-asc,name-desc,fq-asc,fq-desc") fails.push("sort options " + vals);
+            if (sel.value !== "newest") fails.push("default not newest: " + sel.value);
+          }
+          function names() {
+            return Array.prototype.map.call(document.querySelectorAll("#artifacts .art-item[data-artifact-name]"),
+              function (el) { return el.getAttribute("data-artifact-name"); }).join(",");
+          }
+          if (names() !== "probeArt.Alpha.out,probeArt.Mid.aaa,probeArt.Zeta.out") fails.push("newest order " + names());
+          var expect = {
+            "oldest": "probeArt.Zeta.out,probeArt.Mid.aaa,probeArt.Alpha.out",
+            "name-asc": "probeArt.Mid.aaa,probeArt.Alpha.out,probeArt.Zeta.out",
+            "name-desc": "probeArt.Alpha.out,probeArt.Zeta.out,probeArt.Mid.aaa",
+            "fq-asc": "probeArt.Alpha.out,probeArt.Mid.aaa,probeArt.Zeta.out",
+            "fq-desc": "probeArt.Zeta.out,probeArt.Mid.aaa,probeArt.Alpha.out"
+          };
+          Object.keys(expect).forEach(function (mode) {
+            sel.value = mode;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            if (names() !== expect[mode]) fails.push(mode + " order " + names());
+            if (artifactSortMode() !== mode) fails.push(mode + " not persisted");
+          });
+          sel.value = "newest";
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+          var first = document.querySelector("#artifacts .art-item[data-artifact-name]");
+          var btns = Array.prototype.slice.call(first.querySelectorAll("button"));
+          function byText(t) { return btns.filter(function (b) { return b.textContent === t; })[0]; }
+          if (!byText("Expand") || !byText("View as file") || !byText("Download")) fails.push("card buttons missing");
+          byText("View as file").click();
+          var panel = first.querySelector(".art-expand");
+          if (!panel || panel.hidden) fails.push("view as file did not expand inline");
+          if (!panel.querySelector(".value-viewer .vv-tree")) fails.push("shared formatted viewer missing inline");
+          if (panel.textContent.indexOf("probeArt.State") < 0) fails.push("class badge missing inline");
+          if (byText("Collapse") && byText("Collapse").getAttribute("aria-expanded") !== "true") fails.push("expand aria");
+          byText("Collapse").click();
+          if (!panel.hidden) fails.push("collapse hides panel");
+          /* Error surface: cyclic value breaks artifactText JSON. */
+          var cyc = {}; cyc.self = cyc;
+          benchArtifacts = [{ key: "p9|probeArt.Cyc.out", producer: "probeArt.Cyc", name: "probeArt.Cyc.out", runN: 9, time: new Date(), value: cyc }];
+          renderArtifacts();
+          var cycItem = document.querySelector("#artifacts .art-item[data-artifact-name]");
+          var cycBtns = Array.prototype.slice.call(cycItem.querySelectorAll("button"));
+          cycBtns.filter(function (b) { return b.textContent === "View as file"; })[0].click();
+          if (!cycItem.querySelector(".art-error")) fails.push("view error not surfaced in card");
+        } finally {
+          benchArtifacts = prevBench;
+          try {
+            if (prevSort === null) localStorage.removeItem("app.artifactSort.v1");
+            else localStorage.setItem("app.artifactSort.v1", prevSort);
+          } catch (e) {}
+          renderArtifacts();
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "six sort orders + persist + newest default · inline expand shared viewer · view-as-file inline · error in card" };
+      }
     }
+
   ];
 
   /* Golden tests auto-run on every load, in the user's real

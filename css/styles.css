@@ -267,6 +267,10 @@
       .art-item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; background: var(--panel-2); }
       .art-item .nm { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 13px; font-weight: 600; word-break: break-all; }
       .art-item .meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+      .art-sort { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
+      .art-sort select { min-height: 36px; max-width: 100%; }
+      .art-expand { margin-top: 8px; }
+      .art-error { color: var(--danger, #b00020); font-size: 13px; margin-top: 8px; }
       .art-view { width: 100%; min-height: 110px; border: 1px solid var(--line); border-radius: 8px; background: var(--code-bg); color: var(--code-ink); padding: 10px 12px; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px; line-height: 1.5; white-space: pre; overflow: auto; resize: vertical; margin-top: 8px; }
       .manifest { font-size: 12.5px; }
       .manifest h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 12px 0 4px; }
