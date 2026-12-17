@@ -979,6 +979,97 @@
     var librarySubtab = "mapp";
     var LIB_SUBTAB_LABELS = { mapp: "micro apps (mapps)", pipp: "pipelines (pipps)", parm: "parameter sets (parms)", cls: "classes (cls)" };
 
+
+    /* New parm for a mapp/pipp (Tom, Dec 16, 2026): expanded
+       library card button creates a parm prefilled to run that
+       file — sample inputs where shipped, defaults omitted,
+       type placeholders otherwise — opens it in the editor. */
+    function parmLiteralForValue(v, type) {
+      if (v === undefined || v === null) return null;
+      if (typeof v === "string") return csString(v);
+      if (typeof v === "number") return String(v);
+      if (typeof v === "boolean") return v ? "tru" : "fal";
+      if (Array.isArray(v)) return "[" + v.map(function (x) { return parmLiteralForValue(x, null) || '""'; }).join(", ") + "]";
+      if (typeof v === "object") {
+        var reg = buildRegistry();
+        var cls = (typeof classDefForType === "function") ? classDefForType(type, reg) : null;
+        if (cls) {
+          var parts = [];
+          Object.keys(v).forEach(function (k) { var lit = parmLiteralForValue(v[k], null); if (lit !== null) parts.push(k + ": " + lit); });
+          return "new " + cls.id + "(" + parts.join(", ") + ")";
+        }
+        return null;
+      }
+      return null;
+    }
+    function parmPlaceholderForType(type) {
+      if (!type) return '""';
+      if (type.indexOf("lst") === 0) return "[]";
+      if (type === "int" || type === "num" || type === "dbl" || type === "lng" || type === "flt") return "0";
+      if (type === "bln") return "fal";
+      if (type === "row") return "new d b";
+      if (type === "str" || type === "any") return '""';
+      var reg = buildRegistry();
+      var cls = (typeof classDefForType === "function") ? classDefForType(type, reg) : null;
+      if (cls) return "new " + cls.id + "()";
+      return '""';
+    }
+    function uniqueParmId(base) {
+      var clean = String(base || "run").replace(/[^A-Za-z0-9_]/g, "_");
+      if (!/^[A-Za-z]/.test(clean)) clean = "run_" + clean;
+      var candidate = clean + "_parm", n = 2;
+      function taken(id) {
+        return LIBRARY.some(function (x) { return x.id === id; }) ||
+          (typeof LIBRARY_TRASH !== "undefined" && LIBRARY_TRASH.some(function (x) { return x.id === id; }));
+      }
+      while (taken(candidate)) { candidate = clean + "_parm" + n; n++; }
+      return candidate;
+    }
+    function createParmForEntry(e) {
+      try {
+        if (typeof libraryStorePaused !== "undefined" && libraryStorePaused)
+          throw new Error("Library saving is paused because the saved library could not be read, so new files cannot be saved yet.");
+        var parsed = parseFile(sessionOverrides[e.id] || e.source);
+        var sample = (typeof SAMPLE_INPUTS !== "undefined" && SAMPLE_INPUTS[e.id]) || {};
+        var parmId = uniqueParmId(parsed.name);
+        var lines = ["parm " + parmId, "  cmt Runs " + e.id + " — edit the values, then Run."];
+        var argParts = [];
+        if (parsed.className && parsed.clsId) {
+          var thsLit = parmLiteralForValue(sample.ths, parsed.clsId);
+          if (thsLit === null) thsLit = parmPlaceholderForType(parsed.clsId);
+          lines.push("  ths = " + thsLit);
+          argParts.push("ths");
+        } else if (typeof primReceiverOf === "function") {
+          var prim = null;
+          try { prim = primReceiverOf(parsed, buildRegistry()); } catch (primErr) { prim = null; }
+          if (prim) {
+            var primLit = parmLiteralForValue(sample.ths, prim);
+            lines.push("  ths = " + (primLit === null ? parmPlaceholderForType(prim) : primLit));
+            argParts.push("ths");
+          }
+        }
+        (parsed.inPorts || []).forEach(function (port) {
+          var lit = parmLiteralForValue(sample[port.name], port.type);
+          if (lit === null && (port.def || port.opt)) return;
+          if (lit === null) lit = parmPlaceholderForType(port.type);
+          lines.push("  " + port.name + " = " + lit);
+          argParts.push(port.name + ": " + port.name);
+        });
+        lines.push("  run " + e.id + "(" + argParts.join(", ") + ")");
+        var source = lines.join("\n") + "\n";
+        LIBRARY.push({ id: parmId, kind: "parm", group: "Mine", desc: "Runs " + e.id + ".", source: source, originalSource: source, version: 1, lastModified: new Date().toISOString(), status: null });
+        if (typeof commitLibraryChange === "function") commitLibraryChange();
+        if (typeof setLibrarySubtab === "function") setLibrarySubtab("parm");
+        else if (typeof librarySubtab !== "undefined") librarySubtab = "parm";
+        openEntry(parmId, "edit");
+        return parmId;
+      } catch (err) {
+        if (typeof setLibraryNotice === "function")
+          setLibraryNotice("Could not create a parm for " + e.id + ": " + (err && err.message ? err.message : String(err)));
+        return null;
+      }
+    }
+
     function renderLibrary() {
       libraryEl.innerHTML = "";
       var q = ($("libSearch") ? $("libSearch").value : "").trim().toLowerCase();
@@ -1128,6 +1219,11 @@
             addBtn.title = "Insert a named-form call to " + e.id + " at the cursor in the editor";
             addBtn.addEventListener("click", function () { addToBench(e.id); });
             actions.appendChild(addBtn);
+            var newParmBtn = document.createElement("button");
+            newParmBtn.type = "button"; newParmBtn.className = "btn small"; newParmBtn.textContent = "New parm";
+            newParmBtn.title = "Create a parm file prefilled to run " + e.id + ", and open it";
+            newParmBtn.addEventListener("click", function () { createParmForEntry(e); });
+            actions.appendChild(newParmBtn);
           }
           headRow.appendChild(nm); headRow.appendChild(openWrap);
           details.appendChild(ds); details.appendChild(meta); details.appendChild(statusEl); details.appendChild(actions);

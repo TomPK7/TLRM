@@ -4261,6 +4261,101 @@ function seedFilledRegistry(reg) {
       }
     }
 
+    ,
+    {
+      name: "Parm creation + New parm button: valid template, visible errors, prefilled parm per mapp/pipp (Dec 16, 2026)",
+      expected: "+ New parm creates a parseable parm, opens it, lands on Parameter sets; bad parm name shows alert error; expanded mapp/pipp card New parm creates collision-safe prefilled parm and opens it",
+      run: function (reg) {
+        var fails = [];
+        var prevLib = LIBRARY, prevTrash = LIBRARY_TRASH, prevTabs = openTabs, prevId = currentId;
+        var prevSub = (typeof librarySubtab !== "undefined") ? librarySubtab : "mapp";
+        var search = document.getElementById("libSearch");
+        var prevSearch = search ? search.value : "";
+        function entry(id, kind, src) { return { id: id, kind: kind, group: "Mine", desc: "probe", source: src, version: 1 }; }
+        try {
+          LIBRARY = [
+            entry("probeParm.greet2", "mapp", "ns probeParm\nmapp greet2\n  in str name\n  in int count = 2\n  out str r\n  r = name\n  ret\n"),
+            entry("probeParm.flow", "pipp", "ns probeParm\npipp flow\n  in str txt\n  out str r\n  r = txt\n  ret\n"),
+            entry("demo.greet", "mapp", "ns demo\nmapp greet\n  in str name\n  out str r\n  r = name\n  ret\n"),
+            entry("greet2_parm", "parm", "parm greet2_parm\n  run probeParm.greet2(name: \"x\")\n")
+          ];
+          LIBRARY_TRASH = [];
+          if (search) search.value = "";
+          if (typeof librarySubtab !== "undefined") librarySubtab = "mapp";
+          renderLibrary();
+          /* + New parm: valid template, opens, subtab switches. */
+          var form = document.getElementById("newForm");
+          form.hidden = false;
+          document.getElementById("newKind").value = "parm";
+          document.getElementById("newName").value = "probe_new_parm";
+          document.getElementById("createBtn").click();
+          var created = LIBRARY.filter(function (x) { return x.id === "probe_new_parm" && x.kind === "parm"; })[0];
+          if (!created) fails.push("parm not created");
+          else {
+            try { parseFile(created.source); } catch (e) { fails.push("parm template does not parse: " + e.message); }
+            if (created.source.indexOf("run demo.greet") < 0) fails.push("template run target missing: " + created.source);
+          }
+          if (currentId !== "probe_new_parm") fails.push("created parm not open: " + currentId);
+          if (typeof librarySubtab !== "undefined" && librarySubtab !== "parm") fails.push("subtab not parm: " + librarySubtab);
+          /* Bad name: visible alert, nothing created. */
+          form.hidden = false;
+          document.getElementById("newKind").value = "parm";
+          document.getElementById("newName").value = "bad.name";
+          document.getElementById("createBtn").click();
+          var msg = document.getElementById("newFormMsg");
+          if (!msg || msg.hidden || msg.getAttribute("role") !== "alert" || msg.textContent.indexOf("plain word") < 0)
+            fails.push("bad-name error not visible alert: " + (msg && msg.textContent) + " hidden=" + (msg && msg.hidden));
+          if (LIBRARY.some(function (x) { return x.id === "bad.name"; })) fails.push("bad parm created");
+          form.hidden = true;
+          /* New parm button on expanded mapp card: collision-safe. */
+          if (typeof librarySubtab !== "undefined") librarySubtab = "mapp";
+          renderLibrary();
+          function cardButton(full, label) {
+            var heads = document.querySelectorAll("#library .lib-head");
+            for (var i = 0; i < heads.length; i++) {
+              if ((heads[i].getAttribute("aria-label") || "").indexOf(full) === 0) {
+                var wrap = heads[i].closest(".lib-item");
+                var btns = wrap.querySelectorAll(".lib-details button");
+                for (var j = 0; j < btns.length; j++) if (btns[j].textContent === label) return btns[j];
+              }
+            }
+            return null;
+          }
+          var btn = cardButton("probeParm.greet2", "New parm");
+          if (!btn) fails.push("New parm button missing on mapp card");
+          else {
+            btn.click();
+            var made = LIBRARY.filter(function (x) { return x.id === "greet2_parm2" && x.kind === "parm"; })[0];
+            if (!made) fails.push("collision-safe parm greet2_parm2 not created: " + LIBRARY.map(function (x) { return x.id; }).join(","));
+            else {
+              if (made.source.indexOf("run probeParm.greet2(name: name)") < 0) fails.push("prefill run line: " + made.source);
+              if (made.source.indexOf("count") >= 0) fails.push("defaulted port should be omitted: " + made.source);
+              try { parseFile(made.source); } catch (e) { fails.push("prefilled parm does not parse: " + e.message); }
+            }
+            if (currentId !== "greet2_parm2") fails.push("prefilled parm not open: " + currentId);
+          }
+          /* Pipp card too. */
+          if (typeof librarySubtab !== "undefined") librarySubtab = "pipp";
+          renderLibrary();
+          var pbtn = cardButton("probeParm.flow", "New parm");
+          if (!pbtn) fails.push("New parm button missing on pipp card");
+          else {
+            pbtn.click();
+            if (!LIBRARY.some(function (x) { return x.id === "flow_parm" && x.kind === "parm"; })) fails.push("pipp parm not created");
+            if (currentId !== "flow_parm") fails.push("pipp parm not open: " + currentId);
+          }
+        } finally {
+          LIBRARY = prevLib; LIBRARY_TRASH = prevTrash; openTabs = prevTabs; currentId = prevId;
+          if (typeof librarySubtab !== "undefined") librarySubtab = prevSub;
+          if (search) search.value = prevSearch;
+          var f2 = document.getElementById("newForm"); if (f2) f2.hidden = true;
+          renderLibrary();
+          if (prevId && LIBRARY.filter(function (x) { return x.id === prevId; })[0]) openEntry(prevId);
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "parm create valid+opens+subtab · bad name alert · New parm mapp collision-safe prefill · pipp too" };
+      }
+    }
+
   ];
 
   /* Golden tests auto-run on every load, in the user's real

@@ -274,11 +274,24 @@ $wb("cancelNewBtn").addEventListener("click", function () { $wb("newForm").hidde
    (Games. PotatoDance. Setup) — names never contain spaces,
    so spaces around dots are dropped before validating. */
 function normalizeDottedName(name) { return String(name || "").trim().replace(/\s*\.\s*/g, "."); }
+/* Create errors must be impossible to miss on a phone (Tom,
+   Dec 16, 2026: tapping Create for a parm seemed to do
+   nothing — the message was small muted text below the
+   button, and the parm template itself did not parse).
+   Errors now render in an alert box and scroll into view. */
+function showNewFormError(text) {
+  var msg = $wb("newFormMsg");
+  if (!msg) return;
+  msg.textContent = text || "";
+  msg.hidden = !text;
+  if (text && msg.scrollIntoView) { try { msg.scrollIntoView({ block: "nearest" }); } catch (e) { msg.scrollIntoView(); } }
+}
 $wb("createBtn").addEventListener("click", function () {
+ try {
   var kind = $wb("newKind").value;
   var name = normalizeDottedName($wb("newName").value);
   var msg = $wb("newFormMsg");
-  if (typeof libraryStorePaused !== "undefined" && libraryStorePaused) { msg.textContent = "Library saving is paused because the saved library could not be read, so new files cannot be saved yet. See the banner at the top of the Library view to choose what happens next."; return; }
+  if (typeof libraryStorePaused !== "undefined" && libraryStorePaused) { showNewFormError("Library saving is paused because the saved library could not be read, so new files cannot be saved yet. See the banner at the top of the Library view to choose what happens next."); return; }
   var source, id;
   /* Nested namespaces (Dec 12, 2026): + New accepts a.b.mapp /
      a.b.c.mapp (plain mapp in namespace a.b / a.b.c — template
@@ -289,7 +302,7 @@ $wb("createBtn").addEventListener("click", function () {
     var cparts = name.split(".");
     if (cparts.length === 1 && csNamePartOk(cparts[0])) cparts = [DEFAULT_NS, cparts[0]];
     if (cparts.length < 2 || !cparts.every(function (pp) { return csNamePartOk(pp); })) {
-      msg.textContent = "Class files are named ns.ClassName, like cards.Card — a.b.Card for a nested namespace, or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."; return;
+      showNewFormError("Class files are named ns.ClassName, like cards.Card — a.b.Card for a nested namespace, or just ClassName for the default 'user' namespace. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed, and names are case-sensitive."); return;
     }
     id = cparts.join(".");
     var accSel = $wb("newAccess");
@@ -298,14 +311,14 @@ $wb("createBtn").addEventListener("click", function () {
     var cNsParts = cparts.slice(0, -1);
     source = (cNsParts.join(".") === DEFAULT_NS ? "" : nsTemplateLine(cNsParts)) + acc + " cls " + cparts[cparts.length - 1] + "\n  in str name\n  use mapp label\n";
   } else if (kind === "parm") {
-    if (!csNamePartOk(name)) { msg.textContent = "A parm name is one plain word, like deck_check — parms have no namespace. For a nested name like Games.PotatoDance.Setup, set Kind to mapp (or pipp) above. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."; return; }
+    if (!csNamePartOk(name)) { showNewFormError("A parm name is one plain word, like deck_check — parms have no namespace. For a nested name like Games.PotatoDance.Setup, set Kind to mapp (or pipp) above. Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed."); return; }
     id = name;
-    source = "parm " + name + "\n  run \n";
+    source = "parm " + name + "\n  cmt Edit the values, then Run. Change the run target to your mapp or pipp.\n  name = \"Tom\"\n  run demo.greet(name: name)\n";
   } else {
     var parts = name.split(".");
     if (parts.length === 1 && csNamePartOk(parts[0])) parts = [DEFAULT_NS, parts[0]];
     if (parts.length < 2 || !parts.every(function (pp) { return csNamePartOk(pp); })) {
-      msg.textContent = "Mapp and pipp files are named ns.name, like demo.my_mapp — a.b.my_mapp for a nested namespace, or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."; return;
+      showNewFormError("Mapp and pipp files are named ns.name, like demo.my_mapp — a.b.my_mapp for a nested namespace, or just a name, like my_mapp, for the default 'user' namespace (its full name is user.my_mapp). Each part starts with a letter and uses only letters, digits, and underscores. Mixed case is allowed (Test.HelloWorld is fine), and names are case-sensitive."); return;
     }
     id = parts.join(".");
     var nsPartsNew = parts.slice(0, -1);
@@ -314,14 +327,22 @@ $wb("createBtn").addEventListener("click", function () {
       ? nsHead + "mapp " + parts[parts.length - 1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n"
       : nsHead + "pipp " + parts[parts.length - 1] + "\n  in str txt\n  out str result\n  result = txt\n  ret\n";
   }
-  if (LIBRARY.some(function (x) { return x.id === id; })) { msg.textContent = id + " is already in the library."; return; }
-  if (typeof LIBRARY_TRASH !== "undefined" && LIBRARY_TRASH.some(function (x) { return x.id === id; })) { msg.textContent = id + " is in the Library Trash — restore it from there, or pick a different name."; return; }
+  if (LIBRARY.some(function (x) { return x.id === id; })) { showNewFormError(id + " is already in the library."); return; }
+  if (typeof LIBRARY_TRASH !== "undefined" && LIBRARY_TRASH.some(function (x) { return x.id === id; })) { showNewFormError(id + " is in the Library Trash — restore it from there, or pick a different name."); return; }
   LIBRARY.push({ id: id, kind: kind, group: "Mine", desc: "Created in the workbench.", source: source, originalSource: source, version: 1, lastModified: new Date().toISOString(), status: null });
   if (typeof commitLibraryChange === "function") commitLibraryChange();
   $wb("newForm").hidden = true;
   $wb("newName").value = "";
-  msg.textContent = "";
-  openEntry(id);
+  showNewFormError("");
+  /* Land on the subtab the new file lives in, so returning to
+     the Library shows it instead of an apparently unchanged
+     list (parm created from the mapps subtab read as a no-op). */
+  if (typeof setLibrarySubtab === "function") setLibrarySubtab(kind);
+  else if (typeof librarySubtab !== "undefined") librarySubtab = kind;
+  openEntry(id, "edit");
+ } catch (err) {
+  showNewFormError("Could not create the file: " + (err && err.message ? err.message : String(err)));
+ }
 });
 
 /* ---------------- bench artifacts & manifest ---------------- */
