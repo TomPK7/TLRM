@@ -4354,6 +4354,60 @@ function seedFilledRegistry(reg) {
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "parm create valid+opens+subtab · bad name alert · New parm mapp collision-safe prefill · pipp too" };
       }
+    },
+    {
+      name: "Multiline typed list literal: new str[ one per line ] with leading commas (Tom's Setup deck, Dec 17, 2026)",
+      expected: "state.cardSets app new str[ ... ] across 72 lines (leading commas, blank line, comment line) runs and the next statement parses; plain/alpha/nested/class typed literals in app/assignment/argument, trailing commas, empty new str[] unchanged; item type mismatch and unclosed bracket error clearly; all four targets emit the typed list, no sys",
+      run: function (reg) {
+        var fails = [];
+        var r2 = {};
+        Object.keys(reg).forEach(function (k) { r2[k] = reg[k]; });
+        ["ns probeDeck\npub cls Widget\n  in str name = \"\"\n",
+         "ns probeDeck\npub cls State\n  in lst lst str cardSets\n  in lst Widget widgets\n",
+         "ns probeDeck\nmapp Count\n  in lst str xs\n  out int n\n  n = xs.len\n  ret\n"
+        ].forEach(function (src) { var f = parseFile(src); r2[f.id] = f; });
+        var items = [];
+        for (var i = 0; i < 72; i++) items.push("\"card-" + i + "\"");
+        var deck = "ns probeDeck dt deep\nmapp Setup\n  out State state, int n, str first, str last\n" +
+          "  state as new State()\n  state.cardSets app new str[\n  " + items[0] + "\n" +
+          items.slice(1, 36).map(function (x) { return "  , " + x; }).join("\n") + "\n\n  cmt second half\n" +
+          items.slice(36).map(function (x) { return "  , " + x; }).join("\n") +
+          "\n  ]\n  n = state.cardSets[0].len\n  first = state.cardSets[0][0]\n  last = state.cardSets[0][71]\n  ret\n";
+        var fDeck = parseFile(deck); r2[fDeck.id] = fDeck;
+        var b = invoke(fDeck, named({}), gtCtx(r2), 1);
+        if (!(b.n === 72 && b.first === "card-0" && b.last === "card-71" && b.state.cardSets.length === 1))
+          fails.push("72 deck: " + JSON.stringify({ n: b.n, first: b.first, last: b.last }));
+        var ctx2 = runProbe(r2, "ns probeDeck\nmapp M\n  out lst str a, lst lst str g, int c, lst Widget ws, str idx, int rowN\n" +
+          "  a as new str[\n    \"x\",\n    \"y\",\n  ]\n" +
+          "  g as new lst lst str[\n    new str[\"p\"],\n    [\"q\", \"r\"],\n  ]\n" +
+          "  c = Count(new str[\n    \"1\",\n    \"2\",\n  ]).n\n" +
+          "  ws as new Widget[\n    new Widget(name: \"Ada\"),\n    new Widget(name: \"Bo\")\n  ]\n" +
+          "  idx = a[1]\n  r as new d name as \"z\" b\n  rowN = r.name.len\n  ret\n", {}).bundle;
+        if (!(JSON.stringify(ctx2.a) === '["x","y"]' && JSON.stringify(ctx2.g) === '[["p"],["q","r"]]' &&
+              ctx2.c === 2 && ctx2.ws.length === 2 && ctx2.ws[1].name === "Bo" && ctx2.idx === "y" && ctx2.rowN === 1))
+          fails.push("contexts: " + JSON.stringify(ctx2));
+        var misc = runProbe(r2, "ns probeDeck\nmapp M2\n  out lst str a, lst str c, lst lst str g, lst int one\n" +
+          "  a as u cm \"x\" cm \"y\" cm n\n" +
+          "  c as [\n    cmt hi\n    , \"p\"\n    , \"q\",\n  ]\n" +
+          "  g as []\n  g app new str[]\n  g app new lst str[]\n  g app []\n" +
+          "  one as new int[3,]\n  ret\n", {}).bundle;
+        if (!(JSON.stringify(misc.a) === '["x","y"]' && JSON.stringify(misc.c) === '["p","q"]' &&
+              JSON.stringify(misc.g) === "[[],[],[]]" && JSON.stringify(misc.one) === "[3]"))
+          fails.push("misc: " + JSON.stringify(misc));
+        var mm = probeError(r2, "ns probeDeck\nmapp Bad\n  out lst str xs\n  xs as new str[1, 2]\n  ret\n", {});
+        if (!mm || mm.message.indexOf("every item must be a str") < 0) fails.push("mismatch: " + (mm && mm.message));
+        var un = probeError(r2, "ns probeDeck\nmapp Bad2\n  out lst str xs\n  xs as new str[\n    \"a\"\n  ret\n", {});
+        if (!un || un.csLine !== 4 || un.message.indexOf("never closed") < 0) fails.push("unclosed: " + (un && un.message + " @" + un.csLine));
+        ["js", "py", "cs", "java"].forEach(function (lang) {
+          var code = transpileFile(fDeck, lang, r2).code;
+          if (code.indexOf("card-71") < 0) fails.push(lang + " deck emit");
+          var body = code.split("\n").filter(function (l) { return l.indexOf("Transpiled from CShort:") < 0; }).join("\n");
+          if (/\bsys\b/.test(body)) fails.push("sys leak in " + lang);
+        });
+        if (transpileFile(fDeck, "cs", r2).code.indexOf('new List<string> { "card-0"') < 0) fails.push("cs typed emit");
+        if (transpileFile(fDeck, "java", r2).code.indexOf('new ArrayList<String>(List.of("card-0"') < 0) fails.push("java typed emit");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "72-line deck app + next stmt · assign/arg/nested/class typed · alpha/plain leading+trailing commas, comments · empty intact · mismatch + unclosed errors · 4-target typed emit, no sys" };
+      }
     }
 
   ];

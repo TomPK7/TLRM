@@ -574,6 +574,11 @@
                  (b as 1, b.len, b + 1), when it is a name. */
               if (atStart && wtop.block) isCloser = true;
               else if (valueBefore(prev)) isCloser = true;
+              /* Trailing comma before an alpha closer: u "x" cm n
+                 (Dec 17, 2026) — the n closes the list, it is
+                 not an item named n after the comma. */
+              else if (prev && ((prev.type === "sym" && prev.value === ",") ||
+                       (prev.type === "word" && prev.value === "cm"))) isCloser = true;
               else if (prev && openerKind(prev) === ck) {
                 if (wtop.subtype === "index" && (isW(next, "ada") || isS(next, "+="))) isCloser = true;
                 else if (wtop.emptyOk && (wtop.alpha || !nameNext(next, true) &&
@@ -683,7 +688,25 @@
     };
     EP.prototype.parseList = function () {
       var items = [this.parseExpr(0)];
-      while (this.isSym(",") || this.isWord("cm")) { this.next(); items.push(this.parseExpr(0)); }
+      while (this.isSym(",") || this.isWord("cm")) {
+        this.next();
+        /* Trailing comma (Dec 17, 2026): a comma before the
+           closer — or the end of a ret list — ends the list,
+           so multiline literals can keep a comma on every
+           line, first (leading) or last (trailing). */
+        if (this.atEnd() || this.isSym("]") || this.isWord("n") ||
+            this.isSym(")") || this.isWord("p")) break;
+        items.push(this.parseExpr(0));
+      }
+      return items;
+    };
+    /* Items of a list literal, brackets already open: empty,
+       leading-comma, and trailing-comma forms all read. */
+    EP.prototype.parseListItems = function () {
+      if (this.isSym("]") || this.isWord("n")) { this.next(); return []; }
+      if (this.isSym(",") || this.isWord("cm")) this.next();
+      var items = this.parseList();
+      this.expectCloser("n", "]");
       return items;
     };
     EP.prototype.parseExpr = function (min) {
@@ -869,14 +892,10 @@
         var e2 = this.parseExpr(0); this.expectCloser("p", ")"); return e2;
       }
       if (tk.type === "sym" && tk.value === "[") {
-        if (this.isSym("]")) { this.next(); return { t: "list", items: [], line: this.line }; }
-        var items = this.parseList(); this.expectCloser("n", "]");
-        return { t: "list", items: items, line: this.line };
+        return { t: "list", items: this.parseListItems(), line: this.line };
       }
       if (tk.type === "word" && tk.value === "u") {
-        if (this.isWord("n")) { this.next(); return { t: "list", items: [], line: this.line }; }
-        var items2 = this.parseList(); this.expectCloser("n", "]");
-        return { t: "list", items: items2, line: this.line };
+        return { t: "list", items: this.parseListItems(), line: this.line };
       }
       if (tk.type === "word" && tk.value === "new") {
         /* Row literal (sys-migration v2 §5a.2): new d … b — an
@@ -889,29 +908,34 @@
            class name. */
         if (this.isWord("d") || this.isSym("{")) return this.parseRowLit();
         if (this.isWord("row") && (this.isWord("d", 1) || this.isSym("{", 1))) { this.next(); return this.parseRowLit(); }
-        /* Empty typed list (Dec 12, 2026): new str[] / new Player[]
-           / new lst str[] — the C# spelling Tom reached for when
-           appending a card set. It is the empty list literal with
-           its element type stated, so the checker types it
-           lst <elem> instead of lst any; the value is [] in every
-           target. A sized form (new str[3]) is not a form: lists
-           grow by app, they are not fixed arrays. */
+        /* Typed list literal (Dec 12 + 17, 2026): new str[] /
+           new Player[] / new lst str[] — the C# spelling Tom
+           reached for appending a card set — and with items,
+           new str["a", "b"], multiline included: paired
+           brackets join lines (Decision 22), so a 72-card deck
+           can sit one card per line with leading commas. It is
+           the list literal with its element type stated, so the
+           checker types it lst <elem> and checks each item
+           against <elem>. A sized form (new str[3]) is not a
+           form: lists grow by app, not fixed arrays. */
         var typedList = parseTypeAt(this.t, this.i, true, true);
         if (typedList) {
           var afterType = this.t[typedList.next], afterType2 = this.t[typedList.next + 1];
-          var emptyBrackets = afterType && afterType2 &&
-            (((afterType.type === "sym" && afterType.value === "[") && (afterType2.type === "sym" && afterType2.value === "]")) ||
-             ((afterType.type === "word" && afterType.value === "u") && (afterType2.type === "word" && afterType2.value === "n")));
-          if (emptyBrackets) {
-            this.i = typedList.next + 2;
-            var elemType = typedList.type.indexOf("lst ") === 0 ? typedList.type.slice(4) : typedList.type;
-            return { t: "list", items: [], elemType: elemType, line: this.line };
-          }
-          if (afterType && ((afterType.type === "sym" && afterType.value === "[") || (afterType.type === "word" && afterType.value === "u")) &&
-              afterType2 && afterType2.type === "num")
-            throw CSError("new " + typedList.type + "[" + afterType2.value + "] is not a form — CShort lists are not fixed-size arrays. Start empty with new " + typedList.type + "[] (or []) and add items with app, or write the items out: [a, b, c]", this.line,
-              { stage: "check", token: afterType.value, col: afterType.col, expected: "new " + typedList.type + "[] for an empty list",
+          var bracketOpen = afterType &&
+            ((afterType.type === "sym" && afterType.value === "[") ||
+             (afterType.type === "word" && afterType.value === "u"));
+          if (bracketOpen && afterType2 && afterType2.type === "num" &&
+              this.t[typedList.next + 2] &&
+              ((this.t[typedList.next + 2].type === "sym" && this.t[typedList.next + 2].value === "]") ||
+               (this.t[typedList.next + 2].type === "word" && this.t[typedList.next + 2].value === "n")))
+            throw CSError("new " + typedList.type + "[" + afterType2.value + "] is not a form — CShort lists are not fixed-size arrays. Start empty with new " + typedList.type + "[] (or []) and add items with app, or write the items out: new " + typedList.type + "[a, b, c]", this.line,
+              { stage: "check", token: afterType.value, col: afterType.col, expected: "new " + typedList.type + "[] for an empty list, or new " + typedList.type + "[...] with the items",
                 found: "a size in the brackets", hint: "Write new " + typedList.type + "[] and app each item, or a list literal with the items in it." });
+          if (bracketOpen) {
+            this.i = typedList.next + 1;
+            var elemType = typedList.type.indexOf("lst ") === 0 ? typedList.type.slice(4) : typedList.type;
+            return { t: "list", items: this.parseListItems(), elemType: elemType, line: this.line };
+          }
         }
         /* Construction: new cards.Card(name: "X", cost: 3). The class
            name is a dotted path; the argument list, when present, uses
@@ -3526,7 +3550,8 @@
         case "bool": return "bln";
         case "nul": return "nul";
         case "list": {
-          if (!e.items.length) return e.elemType ? "lst " + e.elemType : "lst any";
+          if (e.elemType) return "lst " + e.elemType;
+          if (!e.items.length) return "lst any";
           var lt0 = "any";
           for (var li = 0; li < e.items.length; li++) { var it = inferCheckType(e.items[li], T, entry, registry); if (it !== "any") { lt0 = it; break; } }
           return "lst " + lt0;
@@ -3900,7 +3925,18 @@
           }
           case "rowlit": e.fields.forEach(function (f) { checkExpr(f.value, scopes, inLoop); }); return;
           case "wth": checkExpr(e.obj, scopes, inLoop); e.changes.forEach(function (c) { checkExpr(c.value, scopes, inLoop); }); return;
-          case "list": e.items.forEach(function (x) { checkExpr(x, scopes, inLoop); }); return;
+          case "list": {
+            e.items.forEach(function (x) {
+              checkExpr(x, scopes, inLoop);
+              if (e.elemType) {
+                var itemType = inferCheckType(x, T, entry, registry);
+                if (!typesFit(e.elemType, itemType))
+                  checkFail("Type mismatch — this list is declared new " + e.elemType + "[...], so every item must be a " + e.elemType + ", but this item is " + itemType + ". Expected: a " + e.elemType + " item; found: a " + itemType + " item.", x.line || e.line, null,
+                    "Change the item to a " + e.elemType + ", cast it (`value as " + checkTypeBase(e.elemType) + "`), or drop the type and write a plain [ ... ] list.");
+              }
+            });
+            return;
+          }
           case "cast": case "not": case "neg": case "postinc": case "listpop": checkExpr(e.expr || e.e || e.obj, scopes, inLoop); return;
           case "where": checkExpr(e.obj, scopes, inLoop); checkExpr(e.value, scopes, inLoop); return;
           case "bin":

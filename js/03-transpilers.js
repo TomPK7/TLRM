@@ -663,13 +663,17 @@ function emitE(node, ctx) {
     case "nul": return lang === "py" ? "None" : "null";
     case "list": {
       var items = node.items.map(function (e) { return emitE(e, ctx); });
-      /* new str[] (Dec 12, 2026): the empty list with its element
-         type stated emits that type in the typed targets, so it
-         appends into a lst lst str field without a conversion. */
-      if (!items.length && node.elemType) {
-        if (lang === "cs") return "new List<" + tType(node.elemType, "cs") + ">()";
-        if (lang === "java") return "new ArrayList<" + tBoxed(tType(node.elemType, "java")) + ">()";
-        return "[]";
+      /* Typed list literal (Dec 12 + 17, 2026): new str[] and
+         new str["a", "b"] emit the stated element type in the
+         typed targets, so they append into a lst lst str field
+         without a conversion. */
+      if (node.elemType) {
+        if (lang === "cs") return "new List<" + tType(node.elemType, "cs") + ">" +
+          (items.length ? " { " + items.join(", ") + " }" : "()");
+        if (lang === "java") return items.length
+          ? "new ArrayList<" + tBoxed(tType(node.elemType, "java")) + ">(List.of(" + items.join(", ") + "))"
+          : "new ArrayList<" + tBoxed(tType(node.elemType, "java")) + ">()";
+        return "[" + items.join(", ") + "]";
       }
       if (lang === "cs") return items.length ? "new List<dynamic> { " + items.join(", ") + " }" : "new List<dynamic>()";
       if (lang === "java") return items.length ? "new ArrayList<>(List.of(" + items.join(", ") + "))" : "new ArrayList<>()";
@@ -1267,7 +1271,7 @@ function typeOfExpr(e, ctx) {
     case "num": return String(e.value).indexOf(".") >= 0 ? "dbl" : "int";
     case "bool": return "bln";
     case "list": {
-      if (!e.items.length && e.elemType) return "lst " + e.elemType;
+      if (e.elemType) return "lst " + e.elemType;
       var ts = e.items.map(function (x) { return typeOfExpr(x, ctx); });
       if (ts.length && ts.every(function (x) { return x === ts[0] && x !== "any"; })) return "lst " + ts[0];
       return "lst any";

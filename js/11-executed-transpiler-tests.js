@@ -294,7 +294,15 @@
               "ns probePlay\npub cls GameState\n  in lst Player players\n  in lst lst str cardSets\n",
               "ns probePlay dt PotatoDance\nmapp Setup\n  in int playerCount\n  out GameState gameState\n  gameState as new GameState()\n  For(int i = 0, i < playerCount, i inc){\n    gameState.players app new Player()\n    gameState.players[i].name as sys.str.format(\"player{0}\", i)\n    gameState.players[i].skill as i\n  }\n  ret\n"],
       probe: "ns probePlay dt PotatoDance\nmapp Play\n  in GameState gameStateIn = nul\n  out int playerTotal, str secondName\n  GameState gameState as gameStateIn ?? probePlay.PotatoDance.Setup(playerCount: 2).gameState\n  playerTotal as 0\n  feh (Player player in gameState.players) d\n    playerTotal = playerTotal + 1\n    secondName = player.name\n  b\n  ret\n",
-      short: function (v) { return "players = " + v.playerTotal + ", second = " + v.secondName; } }
+      short: function (v) { return "players = " + v.playerTotal + ", second = " + v.secondName; } },
+    /* Multiline typed list literal (Dec 17, 2026), executed:
+       new str[ one per line, leading commas ] appended to a
+       lst lst str field, next statement after the closer —
+       interpreter and generated JavaScript must agree. */
+    { key: "exec_multiline_list", id: "probeDeck.Setup", name: "exec_multiline_list: new str[ leading-comma lines ] app + next stmt agree", args: { dummy: "x" },
+      extra: ["ns probeDeck\npub cls State\n  in lst lst str cardSets\n"],
+      probe: "ns probeDeck dt deep\nmapp Setup\n  in str dummy\n  out int n, str first, str last, lst str second\n  State state as new State()\n  state.cardSets app new str[\n    \"a-1\"\n    , \"b-2\"\n\n    , \"c-3\"\n  ]\n  n = state.cardSets[0].len\n  first = state.cardSets[0][0]\n  last = state.cardSets[0][2]\n  second = new str[\"x\",\n    \"y\",\n  ]\n  ret\n",
+      short: function (v) { return "n = " + v.n + ", first = " + v.first + ", last = " + v.last + ", second = " + JSON.stringify(v.second); } }
 
   ];
   var TARGET_NOTE = {
