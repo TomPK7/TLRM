@@ -517,4 +517,7 @@
       .pause-card .choice-btn[aria-pressed="true"] { font-weight: 700; }
       .pause-card .pause-valid:empty { display: none; }
       .pause-artifacts .eline { white-space: pre-wrap; word-break: break-word; }
+      .err-box.inner-error { background: transparent; border: 0; padding: 0; margin-top: 2px; }
+      .pause-card .pause-open { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+      .pause-card .pause-chain { opacity: .85; }
       .clear-history-confirm { margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

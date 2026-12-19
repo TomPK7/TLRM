@@ -4408,6 +4408,92 @@ function seedFilledRegistry(reg) {
         if (transpileFile(fDeck, "java", r2).code.indexOf('new ArrayList<String>(List.of("card-0"') < 0) fails.push("java typed emit");
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "72-line deck app + next stmt · assign/arg/nested/class typed · alpha/plain leading+trailing commas, comments · empty intact · mismatch + unclosed errors · 4-target typed emit, no sys" };
       }
+    },
+    {
+      name: "Paused step error detail: inner mapp line, jump, Open mapp, nested chain, retry after fix (Dec 18, 2026)",
+      expected: "pipp-in-pipp step calling a mapp that pops an empty list pauses showing Cannot pop, probe.PopEmpty line 6 tap-to-jump, Details code line, step breadcrumb Outer -> Inner -> PopEmpty, Open mapp button; jumping opens PopEmpty at line 6 and the pause card survives; fixing in the editor and Retry re-runs the original pipp to Run finished; a loop-iteration failure pauses with the same line detail",
+      run: function (reg) {
+        var fails = [];
+        var prevLib = LIBRARY, prevTabs = openTabs, prevId = currentId;
+        var prevOverrides = (typeof sessionOverrides !== "undefined") ? sessionOverrides : {};
+        function entry(id, kind, src) { return { id: id, kind: kind, group: "Mine", desc: "probe", source: src, version: 1 }; }
+        var popSrc = "ns probe\nmapp PopEmpty\n  out str r\n  lst str xs as new str[]\n  cmt take one\n  r = xs pop\n  ret\n";
+        try {
+          LIBRARY = [
+            entry("probe.PopEmpty", "mapp", popSrc),
+            entry("probe.Inner", "pipp", "ns probe\npipp Inner\n  out str r\n  stepPlay = probe.PopEmpty()\n  r = stepPlay.r\n  ret\n"),
+            entry("probe.Outer", "pipp", "ns probe\npipp Outer\n  out str r\n  innerStep = probe.Inner()\n  r = innerStep.r\n  ret\n"),
+            entry("probe.LoopFlow", "pipp", "ns probe\npipp LoopFlow\n  out str r\n  r = \"\"\n  feh int i in [1]\n    got = probe.PopEmpty()\n    r = got.r\n  ret\n")
+          ];
+          if (typeof sessionOverrides !== "undefined") sessionOverrides = {};
+          openEntry("probe.Outer", "run");
+          doRun(false);
+          var card = document.querySelector(".step-pause");
+          if (!card) fails.push("no step-pause card");
+          else {
+            var txt = card.textContent || "";
+            if (txt.indexOf("Cannot pop") < 0) fails.push("pop message missing: " + txt);
+            if (txt.indexOf("probe.PopEmpty \u00b7 line 6 \u2014 tap to jump there") < 0)
+              fails.push("where/jump line missing: " + txt);
+            var crumb = card.querySelector(".pause-chain");
+            if (!crumb || crumb.textContent.indexOf("probe.Outer step innerStep (probe.Inner)") < 0 ||
+                crumb.textContent.indexOf("probe.Inner step stepPlay (probe.PopEmpty)") < 0 ||
+                crumb.textContent.indexOf("probe.PopEmpty line 6") < 0)
+              fails.push("breadcrumb: " + (crumb && crumb.textContent));
+            var det = card.querySelector(".inner-error .edetails");
+            if (!det || det.textContent.indexOf("r = xs pop") < 0)
+              fails.push("Details code line missing: " + (det && det.textContent));
+            var openBtn = null, retryBtn = null;
+            card.querySelectorAll("button").forEach(function (b) {
+              if (b.textContent === "Open mapp") openBtn = b;
+              if (b.textContent === "Retry step") retryBtn = b;
+            });
+            if (!openBtn) fails.push("Open mapp button missing");
+            if (!retryBtn) fails.push("Retry step button missing");
+            var where = card.querySelector(".ewhere.ejump");
+            if (!where) fails.push("jump element missing");
+            else {
+              where.click();
+              if (currentId !== "probe.PopEmpty") fails.push("jump did not open PopEmpty: " + currentId);
+              var sel = editorEl.value.slice(editorEl.selectionStart, editorEl.selectionEnd);
+              if (sel.indexOf("xs pop") < 0) fails.push("jump selection not line 6: " + JSON.stringify(sel));
+              if (!document.contains(card)) fails.push("pause card did not survive jump");
+              if (openBtn) { openBtn.click(); if (currentId !== "probe.PopEmpty") fails.push("Open mapp: " + currentId); }
+              /* Fix in the editor, then Retry from the surviving
+                 card — it must re-run Outer, not the open mapp. */
+              editorEl.value = "ns probe\nmapp PopEmpty\n  out str r\n  r = \"ok\"\n  ret\n";
+              editorEl.dispatchEvent(new Event("input", { bubbles: true }));
+              if (retryBtn) retryBtn.click();
+              var outText = document.getElementById("runOutput").textContent || "";
+              if (outText.indexOf("Run finished") < 0 || outText.indexOf("probe.Outer") < 0 || outText.indexOf("ok") < 0)
+                fails.push("retry after fix output: " + outText);
+            }
+          }
+          /* Loop iteration failure: same detail via the loop step. */
+          LIBRARY.filter(function (x) { return x.id === "probe.PopEmpty"; })[0].source = popSrc;
+          if (typeof sessionOverrides !== "undefined") sessionOverrides = {};
+          openEntry("probe.LoopFlow", "run");
+          doRun(false);
+          var loopCard = document.querySelector(".step-pause");
+          if (!loopCard) fails.push("no loop step-pause card");
+          else {
+            var ltxt = loopCard.textContent || "";
+            if (ltxt.indexOf("iteration 0") < 0 || ltxt.indexOf("probe.PopEmpty \u00b7 line 6") < 0)
+              fails.push("loop pause detail: " + ltxt);
+            var stopBtn = null;
+            loopCard.querySelectorAll("button").forEach(function (b) { if (b.textContent === "Stop run") stopBtn = b; });
+            if (stopBtn) stopBtn.click(); else fails.push("loop Stop run missing");
+          }
+        } catch (e) { fails.push("threw: " + (e && e.message || e)); }
+        finally {
+          LIBRARY = prevLib; openTabs = prevTabs;
+          if (typeof sessionOverrides !== "undefined") sessionOverrides = prevOverrides;
+          renderLibrary();
+          if (prevId && LIBRARY.filter(function (x) { return x.id === prevId; })[0]) openEntry(prevId);
+          else currentId = prevId;
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "pop-empty pause: line 6 jump + Details + breadcrumb + Open mapp · jump selects line, pause survives · fix + Retry re-runs Outer finished · loop iteration pause same detail" };
+      }
     }
 
   ];

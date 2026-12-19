@@ -4622,6 +4622,7 @@
           " iteration" + (threshold === 1 ? "" : "s") + " (" + count + " done) — stop here, or continue for another " +
           threshold.toLocaleString("en-US") + ". Raise it in the loop header with max if this simulation legitimately needs more turns (Decision 21).", stmt.line,
           { hint: "Continue runs another threshold's worth of iterations; Stop ends the run with the iterations recorded so far in the step trace." });
+        e.fileId = ctx.entryId || null;
         e.isLoopThreshold = true;
         e.loopAllowanceKey = allowanceKey;
         e.loopLabel = label;
@@ -4776,13 +4777,26 @@
     }
     function maybeStepPause(e, ctx, stmt, name, target) {
       if (!isPausableStep(ctx)) return e;
-      if (!e || e.isAskPause || e.isLoopThreshold || e.isStepPause) return e;
+      if (!e || e.isAskPause || e.isLoopThreshold) return e;
       if (e instanceof RetSignal || e instanceof BrkSignal || e instanceof CtnSignal) return e;
       if (e.stage === "check" || e.stage === "parse") return e;
+      /* Breadcrumb for the paused card (Dec 18, 2026): every pipp
+         step the error unwinds through is recorded outermost
+         first, so a nested pipp-in-pipp pause can show the chain
+         down to the innermost mapp — whose fileId/csLine the error
+         already carries from invoke(). The pause itself (retry /
+         skip / stop) stays bound to the innermost step, exactly
+         as before; outer steps only add their frame. */
+      var frame = { step: name, target: target || null, fileId: ctx.entryId || null, line: stmt.line || null };
+      if (e.isStepPause) {
+        e.stepChain = [frame].concat(e.stepChain || []);
+        return e;
+      }
       e.isStepPause = true;
       e.stepKey = stepPauseKey(ctx, stmt, name);
       e.stepName = name;
       e.stepTarget = target || null;
+      e.stepChain = [frame];
       e.trace = ctx.trace;
       e.askLog = ctx.askLog || [];
       e.exceptionLog = ctx.exceptionLog || [];

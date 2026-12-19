@@ -1946,7 +1946,14 @@
     function rerunOpts(opts, extra) {
       var out = { freshPrev: !!(opts && opts.freshPrev), loopAllowance: (opts && opts.loopAllowance) || {},
                   askAnswers: (opts && opts.askAnswers) || {}, stepSkips: (opts && opts.stepSkips) || {},
-                  dialogLog: ((opts && opts.dialogLog) || []).slice() };
+                  dialogLog: ((opts && opts.dialogLog) || []).slice(),
+                  /* The exact parm text + form overrides that started
+                     this run (Dec 18, 2026): jumping from a pause
+                     card into the failing mapp changes currentFile,
+                     so Retry/Skip/Resume must re-run the captured
+                     run, not whatever file is open now. */
+                  rerunSrc: (opts && opts.rerunSrc) || null,
+                  rerunOverrides: (opts && opts.rerunOverrides) || null };
       Object.keys(extra || {}).forEach(function (k) { out[k] = extra[k]; });
       return out;
     }
@@ -1976,6 +1983,48 @@
       outEl.appendChild(stopped);
       if (typeof recordRun === "function") recordRun("stopped", null, err, { dialog: [dialogEntry] });
       renderLibrary();
+    }
+    /* Paused-card error detail (Dec 18, 2026): a step pause used
+       to show only the message + retry/skip/stop — a wall when
+       debugging from a pipp, since the mapp's own error line was
+       nowhere on it. The inner error already carries fileId +
+       csLine (invoke stamps the innermost file), so reuse the
+       direct-run error box (where line, tap-to-jump, Details with
+       the code line / caret / hint) inside the pause card, add
+       the step breadcrumb for nested pipps, and an Open button
+       for the failing file. Jumping opens the editor tab; the
+       pause card stays in the Run output, so fix-then-Retry
+       works from the same card. Errors with no line/file degrade
+       to whatever detail exists — never a dead button. */
+    function appendPauseErrorDetails(box, err) {
+      var e2 = {};
+      Object.keys(err || {}).forEach(function (k) { e2[k] = err[k]; });
+      function known(id) { return id && LIBRARY.some(function (x) { return x.id === id; }); }
+      if (!known(e2.fileId) && known(e2.stepTarget)) e2.fileId = e2.stepTarget;
+      var chain = (err && err.stepChain) || [];
+      if (chain.length > 1) {
+        var crumb = document.createElement("div");
+        crumb.className = "eline ewhere pause-chain";
+        crumb.textContent = chain.map(function (f) {
+          return (f.fileId ? f.fileId + " " : "") + "step " + f.step +
+            (f.target && f.target !== "loop" ? " (" + f.target + ")" : "");
+        }).join(" \u2192 ") + (e2.fileId ? " \u2192 " + e2.fileId + (e2.csLine ? " line " + e2.csLine : "") : "");
+        box.appendChild(crumb);
+      }
+      var inner = buildErrorBox(e2, null, { omitMessage: true, className: "inner-error" });
+      if (inner.childNodes.length) box.appendChild(inner);
+      if (known(e2.fileId)) {
+        var entry = LIBRARY.filter(function (x) { return x.id === e2.fileId; })[0];
+        var row = document.createElement("div");
+        row.className = "lib-actions pause-open";
+        var openBtn = document.createElement("button");
+        openBtn.type = "button"; openBtn.className = "btn small";
+        openBtn.textContent = "Open " + (entry && entry.kind === "pipp" ? "pipp" : "mapp");
+        openBtn.title = "Open " + e2.fileId + " in the editor — this pause stays here for Retry";
+        openBtn.addEventListener("click", function () { openEntry(e2.fileId, "edit"); });
+        row.appendChild(openBtn);
+        box.appendChild(row);
+      }
     }
     /* Decision 18b paused-step card: prompt, choice buttons with
        labels (or a typed input with the keyboard toggle for a
@@ -2083,9 +2132,10 @@
       m.className = "emsg";
       m.textContent = "Paused — step " + err.stepName + (err.stepTarget && err.stepTarget !== "loop" ? " (" + err.stepTarget + ")" : "") + " failed: " + err.message;
       box.appendChild(m);
+      appendPauseErrorDetails(box, err);
       var sub = document.createElement("div");
       sub.className = "ehint";
-      sub.textContent = "Retry the step (fix the mapp first if it needs it), skip it and continue with nul artifacts — a downstream ?? can cope, and a step that cannot will pause in its turn — or stop the run.";
+      sub.textContent = "Retry the step (fix the mapp first if it needs it — jumping to the line keeps this pause), skip it and continue with nul artifacts — a downstream ?? can cope, and a step that cannot will pause in its turn — or stop the run.";
       box.appendChild(sub);
       var arts = pauseArtifacts(err.trace);
       if (arts) box.appendChild(arts);
@@ -2151,14 +2201,20 @@
         return;
       }
       var registry = buildRegistry();
-      var src, overrides = { asks: {}, imports: {},
+      var src, runOpts = opts, overrides = { asks: {}, imports: {},
         workbenchId: (typeof activeWorkspaceId !== "undefined" && activeWorkspaceId) || (typeof autosaveWorkspaceId !== "undefined" && autosaveWorkspaceId) || "local",
         workbenchName: (typeof workspaceName !== "undefined" && workspaceName) || "Local workspace",
         getPrev: (typeof getPrevSnapshot === "function") ? getPrevSnapshot : null,
         putPrev: (typeof putPrevSnapshot === "function") ? putPrevSnapshot : null,
         freshPrev: !!opts.freshPrev, loopAllowance: opts.loopAllowance || {},
         askAnswers: opts.askAnswers || {}, stepSkips: opts.stepSkips || {} };
-      if (useParmText) {
+      if (opts.rerunSrc) {
+        src = opts.rerunSrc;
+        if (opts.rerunOverrides) {
+          overrides.asks = opts.rerunOverrides.asks || {};
+          overrides.imports = opts.rerunOverrides.imports || {};
+        }
+      } else if (useParmText) {
         src = parmBox.value;
       } else if (currentFile && currentFile.kind === "parm") {
         src = editorEl.value;
@@ -2174,6 +2230,8 @@
         }
         parmBox.value = src;
       }
+      runOpts = rerunOpts(opts, { rerunSrc: src,
+        rerunOverrides: { asks: overrides.asks, imports: overrides.imports } });
       var outcome;
       try {
         outcome = runParmSource(src, overrides, registry);
@@ -2192,6 +2250,7 @@
           pm.textContent = "Paused — loop " + err.loopLabel + " hit its threshold of " +
             err.threshold.toLocaleString("en-US") + " iterations (" + err.iterationsDone + " done).";
           pauseBox.appendChild(pm);
+          appendPauseErrorDetails(pauseBox, err);
           var stopBtn = document.createElement("button");
           stopBtn.type = "button"; stopBtn.className = "btn small"; stopBtn.textContent = "Stop";
           stopBtn.addEventListener("click", function () {
@@ -2208,7 +2267,7 @@
             var allowance = {};
             Object.keys(opts.loopAllowance || {}).forEach(function (k) { allowance[k] = opts.loopAllowance[k]; });
             allowance[err.loopAllowanceKey] = (allowance[err.loopAllowanceKey] || 0) + 1;
-            doRun(useParmText, rerunOpts(opts, { loopAllowance: allowance }));
+            doRun(useParmText, rerunOpts(runOpts, { loopAllowance: allowance }));
           });
           var pauseActions = document.createElement("div");
           pauseActions.className = "lib-actions";
@@ -2226,7 +2285,7 @@
              re-runs with the answer recorded (pure steps + frozen
              prev. reach the same step). A reload restarts the run
              — there is no persisted paused state. */
-          renderAskPause(err, useParmText, opts);
+          renderAskPause(err, useParmText, runOpts);
           if (typeof recordRun === "function") recordRun("paused", null, err);
           renderLibrary();
           return;
@@ -2235,7 +2294,7 @@
           /* Decision 18a: pause-on-exception — retry the step,
              skip it (nul artifacts, downstream ?? can cope), or
              stop. Runner policy; nothing in the pipp declares it. */
-          renderStepPause(err, useParmText, opts);
+          renderStepPause(err, useParmText, runOpts);
           if (typeof recordRun === "function") recordRun("paused", null, err);
           renderLibrary();
           return;
@@ -2269,14 +2328,17 @@
       editorEl.scrollTop = Math.max(0, (err.csLine - 3) * 19);
     }
 
-    function buildErrorBox(err, src) {
+    function buildErrorBox(err, src, opts) {
+      opts = opts || {};
       var box = document.createElement("div");
-      box.className = "err-box";
+      box.className = "err-box" + (opts.className ? " " + opts.className : "");
       var stageLabel = err && err.stage === "parse" ? "Parse error" : err && err.stage === "check" ? "Check error" : err && err.stage === "ui" ? "Note" : "Run error";
       var m = document.createElement("div");
       m.className = "emsg";
       m.textContent = stageLabel + " — " + (err && err.message ? err.message : String(err));
-      box.appendChild(m);
+      /* omitMessage: the paused-step card already headlines the
+         message; it reuses only the where/jump/Details part. */
+      if (!opts.omitMessage) box.appendChild(m);
       var fileId = (err && err.fileId) || currentId || null;
       var srcText = null;
       if (err && err.fileId) {
@@ -2288,11 +2350,16 @@
         var where = document.createElement("div");
         where.className = "eline ewhere ejump";
         where.textContent = (fileId ? fileId + " · " : "") + "line " + err.csLine + " — tap to jump there";
+        where.setAttribute("role", "button");
+        where.tabIndex = 0;
         box.appendChild(where);
         m.classList.add("ejump");
         var jump = function () { jumpToErrorLine(err); };
         m.addEventListener("click", jump);
         where.addEventListener("click", jump);
+        where.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); jump(); }
+        });
       }
       var det = document.createElement("details");
       det.className = "edetails";
