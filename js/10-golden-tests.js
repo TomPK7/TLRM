@@ -4494,6 +4494,77 @@ function seedFilledRegistry(reg) {
         }
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "pop-empty pause: line 6 jump + Details + breadcrumb + Open mapp · jump selects line, pause survives · fix + Retry re-runs Outer finished · loop iteration pause same detail" };
       }
+    },
+    {
+      name: "Mobile overflow + golden isolation: steps fit screen width, probe runs never become Last run (Dec 18, 2026)",
+      expected: "stylesheet wraps step rows, puts loop iterations on their own full-width row, clips page horizontal overflow, scrolls wide tables in-card; snapshot/restore around a probe.LoopFlow run leaves runSeq, run records, bench artifacts, Last-run text, run output, and stored autosave exactly as before; purge removes exact probe records/artifacts/files but keeps user records",
+      run: function (reg) {
+        var fails = [];
+        /* CSS containment rules present in the loaded sheet. */
+        var css = "";
+        try {
+          for (var si = 0; si < document.styleSheets.length; si++) {
+            var rules = document.styleSheets[si].cssRules;
+            for (var ri = 0; ri < rules.length; ri++) css += rules[ri].cssText + "\n";
+          }
+        } catch (e) { fails.push("stylesheet unreadable: " + e.message); }
+        if (css.indexOf("overflow-x: clip") < 0) fails.push("page overflow-x clip missing");
+        if (!/\.step-list li \{[^}]*flex-wrap: wrap/.test(css)) fails.push("step row wrap missing");
+        if (!/\.step-list li > details \{[^}]*flex: 1 1 100%/.test(css)) fails.push("iterations full-width row missing");
+        if (!/table\.rows \{[^}]*overflow-x: auto/.test(css)) fails.push("table in-card scroll missing");
+        if (css.indexOf("overflow-wrap: anywhere") < 0) fails.push("overflow-wrap anywhere missing");
+        if (!/\.step-list li \{[^}]*display: grid/.test(css)) fails.push("mobile step stacking grid missing");
+        if (css.indexOf("grid-column: 1 / -1") < 0) fails.push("details full-row stacking missing");
+        /* Isolation: pollute exactly like the Dec 18 screenshot,
+           then restore and compare everything visible/stored. */
+        var beforeSeq = runSeq;
+        var beforeRecords = runRecords.length;
+        var beforeBench = benchArtifacts.length;
+        var beforeLast = document.getElementById("lastRunSummary").textContent;
+        var beforeOut = document.getElementById("runOutput").textContent;
+        var beforeRaw = null;
+        try { beforeRaw = localStorage.getItem("app.workspace.autosave.v1"); } catch (e) {}
+        var snap = snapshotUserState();
+        try {
+          function entry(id, kind, src) { return { id: id, kind: kind, group: "Mine", desc: "probe", source: src, version: 1 }; }
+          LIBRARY = LIBRARY.concat([
+            entry("probe.PopEmpty", "mapp", "ns probe\nmapp PopEmpty\n  out str r\n  lst str xs as new str[]\n  r = xs pop\n  ret\n"),
+            entry("probe.LoopFlow", "pipp", "ns probe\npipp LoopFlow\n  out str r\n  r = \"\"\n  feh int i in [1]\n    got = probe.PopEmpty()\n    r = got.r\n  ret\n")
+          ]);
+          openEntry("probe.LoopFlow", "run");
+          doRun(false);
+          var stopBtn = null;
+          document.querySelectorAll(".step-pause button").forEach(function (b) { if (b.textContent === "Stop run") stopBtn = b; });
+          if (stopBtn) stopBtn.click();
+          if (runSeq === beforeSeq) fails.push("probe run did not advance runSeq (test is vacuous)");
+          /* Purge: exact probe ids go, user records stay. */
+          runRecords.unshift({ n: 999001, time: new Date(), file: "probe.LoopFlow", status: "failed", note: "x" });
+          runRecords.unshift({ n: 999002, time: new Date(), file: "Games.PotatoDance.Play", status: "done", note: "" });
+          benchArtifacts.push({ key: "probe.LoopFlow|r", producer: "probe.LoopFlow", name: "probe.LoopFlow.r", value: 1, runN: 999001, time: new Date() });
+          if (typeof purgeTestProbeState !== "function") fails.push("purgeTestProbeState missing");
+          else {
+            purgeTestProbeState();
+            if (runRecords.some(function (r) { return r.file === "probe.LoopFlow"; })) fails.push("purge left probe record");
+            if (!runRecords.some(function (r) { return r.file === "Games.PotatoDance.Play"; })) fails.push("purge removed user record");
+            if (benchArtifacts.some(function (a) { return a.producer === "probe.LoopFlow"; })) fails.push("purge left probe artifact");
+            if (LIBRARY.some(function (e) { return e.id === "probe.LoopFlow"; })) fails.push("purge left probe file");
+          }
+        } catch (e) { fails.push("threw: " + (e && e.message || e)); }
+        finally { restoreUserState(snap); }
+        if (runSeq !== beforeSeq) fails.push("runSeq " + beforeSeq + " -> " + runSeq);
+        if (runRecords.length !== beforeRecords) fails.push("records " + beforeRecords + " -> " + runRecords.length);
+        if (benchArtifacts.length !== beforeBench) fails.push("bench " + beforeBench + " -> " + benchArtifacts.length);
+        var afterLast = document.getElementById("lastRunSummary").textContent;
+        if (afterLast !== beforeLast) fails.push("Last run changed: " + JSON.stringify(afterLast));
+        var afterOut = document.getElementById("runOutput").textContent;
+        if (afterOut !== beforeOut) fails.push("run output changed");
+        var afterRaw = null;
+        try { afterRaw = localStorage.getItem("app.workspace.autosave.v1"); } catch (e) {}
+        if (afterRaw !== beforeRaw) fails.push("stored autosave changed by probe run");
+        if (typeof autosaveTimer !== "undefined" && autosaveTimer && !snap.autosavePending)
+          fails.push("probe autosave timer still pending after restore");
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "step wrap + iterations full row + page clip + table scroll · probe run restored: runSeq/records/bench/Last run/output/autosave unchanged, no timer leak · purge exact-id only" };
+      }
     }
 
   ];
@@ -4507,9 +4578,33 @@ function seedFilledRegistry(reg) {
      individual tests do. */
   function snapshotUserState() {
     function clone(v) { try { return JSON.parse(JSON.stringify(v)); } catch (e) { return v; } }
-    function raw(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function detach(id) {
+      var el = document.getElementById(id);
+      if (!el) return null;
+      var frag = document.createDocumentFragment();
+      while (el.firstChild) frag.appendChild(el.firstChild);
+      return frag;
+    }
     var ed = document.getElementById("editor");
     var search = document.getElementById("libSearch");
+    var parm = document.getElementById("parmBox");
+    /* Every localStorage key, not a named few: tests touch
+       workspaces/sync/shares/autostyle/sort/value-view too, and
+       a missed key is a silent write into the user's profile. */
+    var storage = {};
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k !== null) storage[k] = localStorage.getItem(k);
+      }
+    } catch (e) { /* storage unavailable: nothing to snapshot */ }
+    var panels = [];
+    document.querySelectorAll("[id^='view-'], .view-tab, .lib-subtab").forEach(function (el) {
+      panels.push({
+        hidden: !!el.hidden, cls: el.className,
+        sel: el.getAttribute && el.getAttribute("aria-selected")
+      });
+    });
     return {
       library: clone(typeof LIBRARY !== "undefined" ? LIBRARY : []),
       trash: clone(typeof LIBRARY_TRASH !== "undefined" ? LIBRARY_TRASH : []),
@@ -4517,22 +4612,65 @@ function seedFilledRegistry(reg) {
       autoAdded: clone(typeof shippedAutoAdded !== "undefined" ? shippedAutoAdded : []),
       instances: clone(typeof pippInstances !== "undefined" ? pippInstances : {}),
       records: clone(typeof runRecords !== "undefined" ? runRecords : []),
+      /* runSeq was the Dec 18 leak: records restored but the
+         counter kept probe increments, inflating the next real
+         run number; and Last-run/artifacts/run-output DOM was
+         never re-rendered, so probe.LoopFlow stayed on screen
+         as "Last run #248" with its Steps trace. */
+      runSeq: typeof runSeq !== "undefined" ? runSeq : 0,
+      bench: clone(typeof benchArtifacts !== "undefined" ? benchArtifacts : null),
+      workspaces: clone(typeof workspaces !== "undefined" ? workspaces : []),
+      activeWorkspaceId: typeof activeWorkspaceId !== "undefined" ? activeWorkspaceId : null,
+      workspaceName: typeof workspaceName !== "undefined" ? workspaceName : "",
+      exportLang: typeof exportLang !== "undefined" ? exportLang : "cs",
+      lastExport: clone(typeof lastExport !== "undefined" ? lastExport : null),
+      viewingTranspiled: typeof viewingTranspiled !== "undefined" ? viewingTranspiled : false,
+      runNowSample: typeof runNowSample !== "undefined" ? runNowSample : false,
+      autosave: {
+        state: typeof autosaveState !== "undefined" ? autosaveState : "idle",
+        lastTime: typeof autosaveLastTime !== "undefined" ? autosaveLastTime : null,
+        size: typeof autosaveSizeBytes !== "undefined" ? autosaveSizeBytes : 0,
+        error: typeof autosaveErrorMessage !== "undefined" ? autosaveErrorMessage : "",
+        preserved: clone(typeof preservedManifest !== "undefined" ? preservedManifest : null),
+        lastSaved: clone(typeof lastSavedContents !== "undefined" ? lastSavedContents : {}),
+        cursors: clone(typeof tabCursors !== "undefined" ? tabCursors : {}),
+        cleared: typeof clearedFingerprint !== "undefined" ? clearedFingerprint : null,
+        wsId: typeof autosaveWorkspaceId !== "undefined" ? autosaveWorkspaceId : null,
+        wsCreated: typeof autosaveWorkspaceCreated !== "undefined" ? autosaveWorkspaceCreated : null
+      },
+      librarySavePending: typeof librarySavePending !== "undefined" ? librarySavePending : false,
+      pendingLibraryCommit: typeof pendingLibraryCommit !== "undefined" ? pendingLibraryCommit : false,
+      shares: clone(typeof SHARES !== "undefined" ? SHARES : []),
+      autostyle: clone(typeof autostyleSettings !== "undefined" ? autostyleSettings : null),
+      /* Pending debounced saves: a timer scheduled by a probe
+         must not fire after restore and persist probe state;
+         one pending before the suite is rescheduled. */
+      autosavePending: typeof autosaveTimer !== "undefined" && !!autosaveTimer,
+      libraryPending: typeof libraryTimer !== "undefined" && !!libraryTimer,
       currentId: typeof currentId !== "undefined" ? currentId : null,
       currentFile: clone(typeof currentFile !== "undefined" ? currentFile : null),
-      bench: clone(typeof benchArtifacts !== "undefined" ? benchArtifacts : null),
       notice: typeof libraryNoticeMsg !== "undefined" ? libraryNoticeMsg : "",
       openTabs: clone(typeof openTabs !== "undefined" ? openTabs : []),
       overrides: clone(typeof sessionOverrides !== "undefined" ? sessionOverrides : {}),
       editor: ed ? ed.value : null,
+      editorSel: ed ? [ed.selectionStart, ed.selectionEnd, ed.scrollTop] : null,
       search: search ? search.value : null,
-      rawLibrary: raw("app.library.v1"),
-      rawAutosave: raw("app.workspace.autosave.v1"),
-      rawDismissed: raw("app.dismissedExplanations.v1")
+      parm: parm ? parm.value : null,
+      /* Live DOM children detached (not innerHTML) so the user's
+         run output / pause card / form keep their listeners. */
+      domRunOutput: detach("runOutput"),
+      domEditorError: detach("editorError"),
+      domInputForm: detach("inputForm"),
+      panels: panels,
+      storage: storage
     };
   }
   function restoreUserState(snap) {
     if (!snap) return;
     try {
+      /* Cancel probe-scheduled debounced saves first. */
+      if (typeof autosaveTimer !== "undefined" && autosaveTimer) { clearTimeout(autosaveTimer); autosaveTimer = null; }
+      if (typeof libraryTimer !== "undefined" && libraryTimer) { clearTimeout(libraryTimer); libraryTimer = null; }
       if (typeof LIBRARY !== "undefined") LIBRARY = snap.library;
       if (typeof LIBRARY_TRASH !== "undefined") LIBRARY_TRASH = snap.trash;
       if (typeof shippedSeenIds !== "undefined") shippedSeenIds = snap.seen;
@@ -4542,8 +4680,7 @@ function seedFilledRegistry(reg) {
         runRecords = snap.records;
         runRecords.forEach(function (r) { if (r && !(r.time instanceof Date)) r.time = new Date(r.time); });
       }
-      if (typeof currentId !== "undefined") currentId = snap.currentId;
-      if (typeof currentFile !== "undefined") currentFile = snap.currentFile;
+      if (typeof runSeq !== "undefined") runSeq = snap.runSeq;
       if (typeof benchArtifacts !== "undefined" && snap.bench !== null) {
         benchArtifacts = snap.bench;
         /* JSON clone turned Date times into ISO strings; revive
@@ -4553,25 +4690,86 @@ function seedFilledRegistry(reg) {
            history (Dec 13, 2026). */
         benchArtifacts.forEach(function (a) { if (a && !(a.time instanceof Date)) a.time = new Date(a.time); });
       }
+      if (typeof workspaces !== "undefined") workspaces = snap.workspaces;
+      if (typeof activeWorkspaceId !== "undefined") activeWorkspaceId = snap.activeWorkspaceId;
+      if (typeof workspaceName !== "undefined") workspaceName = snap.workspaceName;
+      if (typeof exportLang !== "undefined") exportLang = snap.exportLang;
+      if (typeof lastExport !== "undefined") lastExport = snap.lastExport;
+      if (typeof viewingTranspiled !== "undefined") viewingTranspiled = snap.viewingTranspiled;
+      if (typeof runNowSample !== "undefined") runNowSample = snap.runNowSample;
+      if (snap.autosave) {
+        if (typeof autosaveState !== "undefined") autosaveState = snap.autosave.state;
+        if (typeof autosaveLastTime !== "undefined") autosaveLastTime = snap.autosave.lastTime;
+        if (typeof autosaveSizeBytes !== "undefined") autosaveSizeBytes = snap.autosave.size;
+        if (typeof autosaveErrorMessage !== "undefined") autosaveErrorMessage = snap.autosave.error;
+        if (typeof preservedManifest !== "undefined") preservedManifest = snap.autosave.preserved;
+        if (typeof lastSavedContents !== "undefined") lastSavedContents = snap.autosave.lastSaved;
+        if (typeof tabCursors !== "undefined") tabCursors = snap.autosave.cursors;
+        if (typeof clearedFingerprint !== "undefined") clearedFingerprint = snap.autosave.cleared;
+        if (typeof autosaveWorkspaceId !== "undefined" && snap.autosave.wsId) autosaveWorkspaceId = snap.autosave.wsId;
+        if (typeof autosaveWorkspaceCreated !== "undefined") autosaveWorkspaceCreated = snap.autosave.wsCreated;
+      }
+      if (typeof librarySavePending !== "undefined") librarySavePending = snap.librarySavePending;
+      if (typeof pendingLibraryCommit !== "undefined") pendingLibraryCommit = snap.pendingLibraryCommit;
+      if (typeof SHARES !== "undefined") SHARES = snap.shares;
+      if (typeof autostyleSettings !== "undefined" && snap.autostyle) autostyleSettings = snap.autostyle;
+      if (typeof currentId !== "undefined") currentId = snap.currentId;
+      if (typeof currentFile !== "undefined") currentFile = snap.currentFile;
       if (typeof libraryNoticeMsg !== "undefined") libraryNoticeMsg = snap.notice;
       if (typeof openTabs !== "undefined") openTabs = snap.openTabs;
       if (typeof sessionOverrides !== "undefined") sessionOverrides = snap.overrides;
-      function put(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
-      put("app.library.v1", snap.rawLibrary);
-      put("app.workspace.autosave.v1", snap.rawAutosave);
-      put("app.dismissedExplanations.v1", snap.rawDismissed);
+      /* Restore every storage key exactly; delete keys the
+         suite created. */
+      try {
+        var nowKeys = [];
+        for (var i = 0; i < localStorage.length; i++) nowKeys.push(localStorage.key(i));
+        nowKeys.forEach(function (k) {
+          if (k !== null && !(k in snap.storage)) localStorage.removeItem(k);
+        });
+        Object.keys(snap.storage).forEach(function (k) {
+          if (localStorage.getItem(k) !== snap.storage[k]) localStorage.setItem(k, snap.storage[k]);
+        });
+      } catch (e) { /* storage unavailable */ }
       var ed = document.getElementById("editor");
       if (ed && snap.editor !== null && ed.value !== snap.editor) ed.value = snap.editor;
-      var search = document.getElementById("libSearch");
-      if (search && snap.search !== null && search.value !== snap.search) {
-        search.value = snap.search;
-        search.dispatchEvent(new Event("input", { bubbles: true }));
+      if (ed && snap.editorSel) {
+        try { ed.setSelectionRange(snap.editorSel[0], snap.editorSel[1]); ed.scrollTop = snap.editorSel[2] || 0; } catch (e) {}
       }
+      var search = document.getElementById("libSearch");
+      if (search && snap.search !== null && search.value !== snap.search) search.value = snap.search;
+      var parm = document.getElementById("parmBox");
+      if (parm && snap.parm !== null && parm.value !== snap.parm) parm.value = snap.parm;
+      function reattach(id, frag) {
+        var el = document.getElementById(id);
+        if (!el || !frag) return;
+        el.innerHTML = "";
+        el.appendChild(frag);
+      }
+      reattach("runOutput", snap.domRunOutput);
+      reattach("editorError", snap.domEditorError);
+      reattach("inputForm", snap.domInputForm);
+      document.querySelectorAll("[id^='view-'], .view-tab, .lib-subtab").forEach(function (el, idx) {
+        var rec = snap.panels[idx];
+        if (!rec) return;
+        el.hidden = rec.hidden;
+        el.className = rec.cls;
+        if (rec.sel !== null && el.setAttribute) el.setAttribute("aria-selected", rec.sel);
+      });
       if (typeof renderLibrary === "function") renderLibrary();
       if (typeof renderTrash === "function") renderTrash();
       if (typeof renderTabs === "function") renderTabs();
       if (typeof renderLibraryStoreNote === "function") renderLibraryStoreNote();
       if (typeof renderFileMeta === "function") renderFileMeta();
+      /* The Dec 18 screenshot: these three were never
+         re-rendered, so probe Last run / artifacts / manifest
+         stayed on screen after the in-memory restore. */
+      if (typeof renderArtifacts === "function") renderArtifacts();
+      if (typeof renderManifest === "function") renderManifest();
+      if (typeof renderLastRun === "function") renderLastRun();
+      if (typeof renderWorkspaces === "function") renderWorkspaces();
+      if (typeof renderSaveState === "function") renderSaveState();
+      if (snap.autosavePending && typeof scheduleAutosave === "function") scheduleAutosave();
+      if (snap.libraryPending && typeof scheduleLibrarySave === "function") scheduleLibrarySave();
     } catch (e) { /* restore is best-effort; individual tests are also non-destructive */ }
   }
 

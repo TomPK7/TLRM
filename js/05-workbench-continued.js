@@ -556,6 +556,73 @@ function recordRun(status, outcome, err, extra) {
   if (typeof scheduleAutosave === "function") scheduleAutosave();
 }
 
+/* Golden-test probe cleanup (Dec 18, 2026): before the suite
+   snapshot/restore covered runSeq + the Last-run/artifacts DOM,
+   probe runs could be persisted as the user's Last run (Tom saw
+   #248 probe.LoopFlow) and probe files could linger in tabs.
+   Purge only exact known test-created ids — never a blanket
+   probe.* delete, a user may legitimately use that namespace. */
+var TEST_PROBE_IDS = {
+  "probe.PopEmpty": 1, "probe.Inner": 1, "probe.Outer": 1, "probe.LoopFlow": 1,
+  "probe.zz_a": 1, "probe.zz_b": 1, "probe.zz_silent": 1,
+  "probeArt.Alpha": 1, "probeArt.Cyc": 1, "probeArt.Mid": 1, "probeArt.State": 1, "probeArt.Zeta": 1,
+  "probeFA.GameState": 1, "probeFA.Player": 1, "probeFA.mutate": 1,
+  "probeFeh.GameState": 1, "probeFeh.Player": 1,
+  "probeNs.Single": 1, "probeNs.Widget": 1, "probeNs.Widget.label": 1, "probeNs.DeepNs.Deep": 1,
+  "probeParm.flow": 1, "probePlay.PotatoDance.Play": 1, "probePlay.PotatoDance.Setup": 1,
+  "probeVV.GameState": 1, "probeVV.Player": 1
+};
+function isTestProbeRef(s) {
+  if (typeof s !== "string") return false;
+  if (TEST_PROBE_IDS[s]) return true;
+  /* Artifact producers/names embed the id: "probe.Outer · step x",
+     "probe.Outer.r", instance labels containing the id. */
+  return Object.keys(TEST_PROBE_IDS).some(function (id) {
+    return s.indexOf(id + " ") === 0 || s.indexOf(id + ".") === 0 || s.indexOf(id + " ·") === 0;
+  });
+}
+function purgeTestProbeState() {
+  var changed = false, libChanged = false;
+  var before = runRecords.length;
+  runRecords = runRecords.filter(function (r) { return !isTestProbeRef(r && r.file); });
+  if (runRecords.length !== before) changed = true;
+  before = benchArtifacts.length;
+  benchArtifacts = benchArtifacts.filter(function (a) {
+    return !(isTestProbeRef(a && a.producer) || isTestProbeRef(a && a.name));
+  });
+  if (benchArtifacts.length !== before) changed = true;
+  Object.keys(pippInstances || {}).forEach(function (k) {
+    var rec = pippInstances[k];
+    if (rec && (isTestProbeRef(rec.pippId) || isTestProbeRef(rec.label))) { delete pippInstances[k]; changed = true; }
+  });
+  if (typeof LIBRARY !== "undefined") {
+    before = LIBRARY.length;
+    LIBRARY = LIBRARY.filter(function (e) { return !TEST_PROBE_IDS[e.id]; });
+    if (LIBRARY.length !== before) { changed = true; libChanged = true; }
+  }
+  if (typeof LIBRARY_TRASH !== "undefined") {
+    before = LIBRARY_TRASH.length;
+    LIBRARY_TRASH = LIBRARY_TRASH.filter(function (e) { return !TEST_PROBE_IDS[e.id]; });
+    if (LIBRARY_TRASH.length !== before) { changed = true; libChanged = true; }
+  }
+  if (typeof openTabs !== "undefined") {
+    before = openTabs.length;
+    openTabs = openTabs.filter(function (id) { return !TEST_PROBE_IDS[id]; });
+    if (openTabs.length !== before) changed = true;
+  }
+  if (typeof currentId !== "undefined" && TEST_PROBE_IDS[currentId]) {
+    currentId = openTabs.length ? openTabs[0] : null;
+    if (typeof currentFile !== "undefined") currentFile = null;
+    changed = true;
+  }
+  if (changed) {
+    runSeq = runRecords.reduce(function (mx, r) { return Math.max(mx, r.n || 0); }, 0);
+    if (libChanged && typeof persistLibraryStore === "function") persistLibraryStore();
+    if (typeof scheduleAutosave === "function") scheduleAutosave();
+  }
+  return changed;
+}
+
 /* Artifact sort (Dec 14, 2026): bench order is insertion order
    and re-running a step updates its artifact in place, so the
    latest run was not reliably on top. Default newest; choice
@@ -2125,6 +2192,9 @@ function applyAutosaveManifest(m) {
   lastSavedContents = {};
   LIBRARY.forEach(function (e) { lastSavedContents[e.id] = currentContent(e.id); });
   autosaveState = "saved";
+  /* A stored workspace manifest may still carry pre-fix probe
+     runs/artifacts; purge on every apply (load + switch). */
+  if (typeof purgeTestProbeState === "function") purgeTestProbeState();
 }
 function loadAutosave() {
   var raw = null;
@@ -2793,6 +2863,7 @@ if (wsRenameNameEl) wsRenameNameEl.addEventListener("keydown", function (ev) { i
 loadLibraryStore();
 loadWorkspaces();
 loadAutosave();
+purgeTestProbeState();
 if (pendingLibraryCommit) scheduleLibrarySave();
 refreshExportFor();
 renderTabs();

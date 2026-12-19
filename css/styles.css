@@ -521,3 +521,58 @@
       .pause-card .pause-open { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
       .pause-card .pause-chain { opacity: .85; }
       .clear-history-confirm { margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+      /* Mobile overflow containment (Dec 18, 2026): Tom's phone
+         screenshot showed the expanded loop-iteration card running
+         off the right edge — the iterations <details> was a flex
+         item in the step row, sized by its widest mono content.
+         Everything below keeps run/steps/pause/artifacts/value
+         viewer inside the screen width; wide tables/code scroll
+         within their own card, never the page. */
+      html, body { overflow-x: clip; }
+      .wrap, .grid, .grid > *, .card, .card-body, .view-panel, .right-col { min-width: 0; max-width: 100%; }
+      .step-list, .step-list li, .step-list details, .loop-iterations, .iteration-list { min-width: 0; max-width: 100%; }
+      .step-list li { flex-wrap: wrap; }
+      .step-list .sname, .step-list .starget, .step-list summary { overflow-wrap: anywhere; min-width: 0; }
+      .step-list li > details { flex: 1 1 100%; }
+      .loop-iterations { margin-left: 10px; }
+      .iteration-list > li > details { flex: 1 1 auto; width: 100%; }
+      .err-box, .pause-card, .last-run, .run-target, .out-block, .art-item, .golden-item > div { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+      .err-box .ecode { max-width: 100%; }
+      .out-val { max-width: 100%; }
+      table.rows { display: block; overflow-x: auto; max-width: 100%; }
+      table.rows th, table.rows td { overflow-wrap: anywhere; }
+      .vv-tree, .vv-row, .vv-kids { min-width: 0; max-width: 100%; }
+      .vv-row > span { overflow-wrap: anywhere; min-width: 0; }
+      .vv-cls { overflow-wrap: anywhere; }
+      @media (max-width: 560px) {
+        .vv-kids { margin-left: 8px; padding-left: 6px; }
+        .loop-iterations { margin-left: 4px; }
+        .wrap { padding-left: 10px; padding-right: 10px; }
+      }
+      .art-item .meta, .art-item .nm { overflow-wrap: anywhere; }
+      .art-sort { flex-wrap: wrap; }
+      .art-view, .editor, .parm-box, .bundle-preview, .bundle-paste { max-width: 100%; }
+      .tabs, .tab { max-width: 100%; }
+      .tab { overflow-wrap: anywhere; }
+      .lib-item .nm { flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+      .chip { overflow-wrap: anywhere; }
+      .qr-grid { grid-template-columns: repeat(auto-fill, minmax(min(235px, 100%), 1fr)); }
+      .manifest li { overflow-wrap: anywhere; }
+      .golden-detail, .golden-name { overflow-wrap: anywhere; }
+      /* Narrow screens stack, never squeeze (Dec 18, 2026
+         addendum): step name/target/status pile vertically beside
+         the dot, turn-by-turn/details take the full row below;
+         sort/action rows go full-width. Desktop keeps columns. */
+      @media (max-width: 560px) {
+        .step-list li { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; row-gap: 2px; align-items: start; }
+        .step-list .sdot { grid-column: 1; grid-row: 1; margin-top: 5px; }
+        .step-list .sname, .step-list .starget, .step-list .step-status-text { grid-column: 2; }
+        .step-list li > details { grid-column: 1 / -1; }
+        .art-sort { flex-direction: column; align-items: stretch; }
+        .art-sort select { width: 100%; }
+        .run-actions .btn, .pause-card .pause-actions .btn, .pause-card .pause-choices .btn { flex: 1 1 auto; }
+        .lib-head-row { flex-wrap: wrap; }
+        .golden-item { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; }
+        .overload-box .ov-sig { overflow-wrap: anywhere; }
+      }
