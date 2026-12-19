@@ -23,6 +23,31 @@ function seedFilledRegistry(reg) {
   var runBtn = document.getElementById("goldenRunBtn");
   if (!resultsEl || !runBtn) return;
 
+  /* Prefetch our stylesheet text (async, same-origin) as the
+     fallback if cssRules is ever blocked on our own sheet.
+     Golden tests are synchronous and sync XHR can hang the
+     main thread, so the overflow test asserts on cssRules
+     normally and on this cached text only if blocked. */
+  var ownCssTextCache = "";
+  /* Deferred past the synchronous first suite run: an XHR
+     started mid-load may never complete in some engines. */
+  setTimeout(function () {
+    try {
+      var ownLink = document.querySelector('link[rel="stylesheet"][href$="css/styles.css"]');
+      if (ownLink && typeof fetch === "function") {
+        fetch(ownLink.href).then(function (r) { return r.ok ? r.text() : ""; })
+          .then(function (t) { ownCssTextCache = t || ""; })
+          .catch(function () { /* cssRules path remains primary */ });
+      } else if (ownLink && typeof XMLHttpRequest === "function") {
+        var xhr = new XMLHttpRequest();
+        xhr.open("GET", ownLink.href, true);
+        xhr.onload = function () { if (xhr.status >= 200 && xhr.status < 300) ownCssTextCache = xhr.responseText || ""; };
+        xhr.onerror = function () { /* cssRules path remains primary */ };
+        xhr.send(null);
+      }
+    } catch (e) { /* prefetch is best-effort */ }
+  }, 0);
+
   function gtCtx(reg) {
     return { registry: reg, ask: {}, parm: {}, imports: {}, depth: 0, currentNs: null, trace: [], topLevel: false, lastValue: undefined };
   }
@@ -4500,14 +4525,46 @@ function seedFilledRegistry(reg) {
       expected: "stylesheet wraps step rows, puts loop iterations on their own full-width row, clips page horizontal overflow, scrolls wide tables in-card; snapshot/restore around a probe.LoopFlow run leaves runSeq, run records, bench artifacts, Last-run text, run output, and stored autosave exactly as before; purge removes exact probe records/artifacts/files but keeps user records",
       run: function (reg) {
         var fails = [];
-        /* CSS containment rules present in the loaded sheet. */
+        /* CSS containment rules present in the loaded sheet.
+           Per-sheet guard: cross-origin sheets (Google Fonts)
+           throw on cssRules in real Chrome and must not abort
+           reading our own same-origin sheet — that was the
+           live 121/122 failure; jsdom never loads the font
+           sheet, so the harness could not see it. If our own
+           sheet's cssRules is blocked anyway, fall back to
+           the prefetched stylesheet text and assert on that;
+           if that text is unavailable it is reported
+           distinctly, and computed-style containment below
+           still asserts regardless. */
         var css = "";
-        try {
-          for (var si = 0; si < document.styleSheets.length; si++) {
-            var rules = document.styleSheets[si].cssRules;
+        var ownSheetSeen = false;
+        for (var si = 0; si < document.styleSheets.length; si++) {
+          var sheet = document.styleSheets[si];
+          var href = sheet.href || "";
+          var crossOrigin = false;
+          try { crossOrigin = !!href && new URL(href).origin !== location.origin; }
+          catch (e) { crossOrigin = false; }
+          if (crossOrigin) continue;
+          ownSheetSeen = true;
+          try {
+            var rules = sheet.cssRules;
             for (var ri = 0; ri < rules.length; ri++) css += rules[ri].cssText + "\n";
+          } catch (e) {
+            if (ownCssTextCache) css += ownCssTextCache + "\n";
+            else fails.push("stylesheet cssRules blocked and prefetched text unavailable: " + href);
           }
-        } catch (e) { fails.push("stylesheet unreadable: " + e.message); }
+        }
+        if (!ownSheetSeen) fails.push("no same-origin stylesheet found");
+        /* Computed containment, independent of sheet readability:
+           the page itself must clip horizontal overflow. */
+        try {
+          var rootOverflow = getComputedStyle(document.documentElement).overflowX;
+          var bodyOverflow = getComputedStyle(document.body).overflowX;
+          if (rootOverflow !== "clip" && rootOverflow !== "hidden")
+            fails.push("computed html overflow-x: " + rootOverflow);
+          if (bodyOverflow !== "clip" && bodyOverflow !== "hidden")
+            fails.push("computed body overflow-x: " + bodyOverflow);
+        } catch (e) { fails.push("computed overflow check threw: " + e.message); }
         if (css.indexOf("overflow-x: clip") < 0) fails.push("page overflow-x clip missing");
         if (!/\.step-list li \{[^}]*flex-wrap: wrap/.test(css)) fails.push("step row wrap missing");
         if (!/\.step-list li > details \{[^}]*flex: 1 1 100%/.test(css)) fails.push("iterations full-width row missing");
@@ -4522,6 +4579,11 @@ function seedFilledRegistry(reg) {
         var beforeBench = benchArtifacts.length;
         var beforeLast = document.getElementById("lastRunSummary").textContent;
         var beforeOut = document.getElementById("runOutput").textContent;
+        var beforeCurrent = currentId;
+        var beforeRunTarget = document.getElementById("runTargetName").textContent;
+        var beforeFileName = document.getElementById("fileName").textContent;
+        var beforeEditor = document.getElementById("editor").value;
+        var beforeWorkspace = typeof activeWorkspaceId !== "undefined" ? activeWorkspaceId : null;
         var beforeRaw = null;
         try { beforeRaw = localStorage.getItem("app.workspace.autosave.v1"); } catch (e) {}
         var snap = snapshotUserState();
@@ -4537,15 +4599,28 @@ function seedFilledRegistry(reg) {
           document.querySelectorAll(".step-pause button").forEach(function (b) { if (b.textContent === "Stop run") stopBtn = b; });
           if (stopBtn) stopBtn.click();
           if (runSeq === beforeSeq) fails.push("probe run did not advance runSeq (test is vacuous)");
-          /* Purge: exact probe ids go, user records stay. */
-          runRecords.unshift({ n: 999001, time: new Date(), file: "probe.LoopFlow", status: "failed", note: "x" });
-          runRecords.unshift({ n: 999002, time: new Date(), file: "Games.PotatoDance.Play", status: "done", note: "" });
+          /* Purge: exact probe ids go, user records stay, and
+             Last run surfaces the newest user record even when
+             stored order puts an older one ahead of it (the
+             Dec 18 demo.pick-behind-#109 revert). */
+          runRecords.push({ n: 999002, time: new Date(), file: "demo.pick", status: "done", note: "" });
+          runRecords.unshift({ n: 999001, time: new Date(), file: "cards.check_deck_review", status: "failed", note: "old" });
+          runRecords.unshift({ n: 999003, time: new Date(), file: "probe.LoopFlow", status: "failed", note: "x" });
           benchArtifacts.push({ key: "probe.LoopFlow|r", producer: "probe.LoopFlow", name: "probe.LoopFlow.r", value: 1, runN: 999001, time: new Date() });
           if (typeof purgeTestProbeState !== "function") fails.push("purgeTestProbeState missing");
           else {
             purgeTestProbeState();
             if (runRecords.some(function (r) { return r.file === "probe.LoopFlow"; })) fails.push("purge left probe record");
-            if (!runRecords.some(function (r) { return r.file === "Games.PotatoDance.Play"; })) fails.push("purge removed user record");
+            if (!runRecords.some(function (r) { return r.file === "demo.pick"; })) fails.push("purge removed user record");
+            if (runSeq !== 999002) fails.push("purge runSeq " + runSeq + ", want 999002");
+            var purgeLast = document.getElementById("lastRunSummary").textContent;
+            if (purgeLast.indexOf("#999002") < 0 || purgeLast.indexOf("demo.pick") < 0)
+              fails.push("purge Last run reverted: " + purgeLast);
+            if (currentId === "probe.LoopFlow" ||
+                document.getElementById("runTargetName").textContent.indexOf("probe") >= 0 ||
+                document.getElementById("fileName").textContent.indexOf("LoopFlow") >= 0)
+              fails.push("purge left probe in targets: " + currentId + " / " +
+                document.getElementById("runTargetName").textContent);
             if (benchArtifacts.some(function (a) { return a.producer === "probe.LoopFlow"; })) fails.push("purge left probe artifact");
             if (LIBRARY.some(function (e) { return e.id === "probe.LoopFlow"; })) fails.push("purge left probe file");
           }
@@ -4563,6 +4638,16 @@ function seedFilledRegistry(reg) {
         if (afterRaw !== beforeRaw) fails.push("stored autosave changed by probe run");
         if (typeof autosaveTimer !== "undefined" && autosaveTimer && !snap.autosavePending)
           fails.push("probe autosave timer still pending after restore");
+        if (typeof libraryTimer !== "undefined" && libraryTimer && !snap.libraryPending)
+          fails.push("probe library timer still pending after restore");
+        if (currentId !== beforeCurrent) fails.push("currentId " + beforeCurrent + " -> " + currentId);
+        if (document.getElementById("runTargetName").textContent !== beforeRunTarget)
+          fails.push("Run target changed: " + document.getElementById("runTargetName").textContent);
+        if (document.getElementById("fileName").textContent !== beforeFileName)
+          fails.push("editor target changed: " + document.getElementById("fileName").textContent);
+        if (document.getElementById("editor").value !== beforeEditor) fails.push("editor content changed");
+        if ((typeof activeWorkspaceId !== "undefined" ? activeWorkspaceId : null) !== beforeWorkspace)
+          fails.push("active workspace changed");
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "step wrap + iterations full row + page clip + table scroll · probe run restored: runSeq/records/bench/Last run/output/autosave unchanged, no timer leak · purge exact-id only" };
       }
     }
@@ -4598,6 +4683,18 @@ function seedFilledRegistry(reg) {
         if (k !== null) storage[k] = localStorage.getItem(k);
       }
     } catch (e) { /* storage unavailable: nothing to snapshot */ }
+    /* Header / Run-target DOM: restore used to set currentId,
+       currentFile and editor text directly without re-rendering
+       these, so the last probe test's file (probe.LoopFlow,
+       cards.validate_cards) stayed in both targets (Dec 18). */
+    var headerDom = {};
+    ["fileName", "fileNs", "fileKind", "editorFoot", "runTargetName", "crumbFile", "crumbKind"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) headerDom[id] = {
+        text: el.textContent, title: el.title || "", cls: el.className,
+        hidden: !!el.hidden, aria: el.getAttribute && el.getAttribute("aria-label")
+      };
+    });
     var panels = [];
     document.querySelectorAll("[id^='view-'], .view-tab, .lib-subtab").forEach(function (el) {
       panels.push({
@@ -4653,7 +4750,12 @@ function seedFilledRegistry(reg) {
       openTabs: clone(typeof openTabs !== "undefined" ? openTabs : []),
       overrides: clone(typeof sessionOverrides !== "undefined" ? sessionOverrides : {}),
       editor: ed ? ed.value : null,
+      editorReadOnly: ed ? !!ed.readOnly : false,
       editorSel: ed ? [ed.selectionStart, ed.selectionEnd, ed.scrollTop] : null,
+      headerDom: headerDom,
+      lastEditorError: typeof lastEditorError !== "undefined" ? lastEditorError : null,
+      currentView: typeof currentView !== "undefined" ? currentView : null,
+      librarySubtab: typeof librarySubtab !== "undefined" ? librarySubtab : null,
       search: search ? search.value : null,
       parm: parm ? parm.value : null,
       /* Live DOM children detached (not innerHTML) so the user's
@@ -4706,7 +4808,7 @@ function seedFilledRegistry(reg) {
         if (typeof lastSavedContents !== "undefined") lastSavedContents = snap.autosave.lastSaved;
         if (typeof tabCursors !== "undefined") tabCursors = snap.autosave.cursors;
         if (typeof clearedFingerprint !== "undefined") clearedFingerprint = snap.autosave.cleared;
-        if (typeof autosaveWorkspaceId !== "undefined" && snap.autosave.wsId) autosaveWorkspaceId = snap.autosave.wsId;
+        if (typeof autosaveWorkspaceId !== "undefined") autosaveWorkspaceId = snap.autosave.wsId;
         if (typeof autosaveWorkspaceCreated !== "undefined") autosaveWorkspaceCreated = snap.autosave.wsCreated;
       }
       if (typeof librarySavePending !== "undefined") librarySavePending = snap.librarySavePending;
@@ -4730,8 +4832,19 @@ function seedFilledRegistry(reg) {
           if (localStorage.getItem(k) !== snap.storage[k]) localStorage.setItem(k, snap.storage[k]);
         });
       } catch (e) { /* storage unavailable */ }
+      if (typeof lastEditorError !== "undefined") lastEditorError = snap.lastEditorError;
+      if (typeof librarySubtab !== "undefined" && snap.librarySubtab !== null) librarySubtab = snap.librarySubtab;
       var ed = document.getElementById("editor");
       if (ed && snap.editor !== null && ed.value !== snap.editor) ed.value = snap.editor;
+      if (ed) ed.readOnly = !!snap.editorReadOnly;
+      /* Header / Run-target / crumb DOM exactly as before. */
+      if (snap.headerDom) Object.keys(snap.headerDom).forEach(function (id) {
+        var el = document.getElementById(id), rec = snap.headerDom[id];
+        if (!el || !rec) return;
+        el.textContent = rec.text; el.title = rec.title; el.className = rec.cls; el.hidden = rec.hidden;
+        if (rec.aria !== null && el.setAttribute) el.setAttribute("aria-label", rec.aria);
+        else if (el.removeAttribute) el.removeAttribute("aria-label");
+      });
       if (ed && snap.editorSel) {
         try { ed.setSelectionRange(snap.editorSel[0], snap.editorSel[1]); ed.scrollTop = snap.editorSel[2] || 0; } catch (e) {}
       }
@@ -4768,6 +4881,15 @@ function seedFilledRegistry(reg) {
       if (typeof renderLastRun === "function") renderLastRun();
       if (typeof renderWorkspaces === "function") renderWorkspaces();
       if (typeof renderSaveState === "function") renderSaveState();
+      /* View variable + panels agree (tests switch views). */
+      if (snap.currentView && typeof switchView === "function") switchView(snap.currentView);
+      /* Renders above may have scheduled debounced saves of
+         restored state; only a save pending before the suite
+         may remain pending after it. Async setTimeout(0)
+         callbacks tests queued can only re-schedule saves of
+         this restored state, never probe state. */
+      if (typeof autosaveTimer !== "undefined" && autosaveTimer) { clearTimeout(autosaveTimer); autosaveTimer = null; }
+      if (typeof libraryTimer !== "undefined" && libraryTimer) { clearTimeout(libraryTimer); libraryTimer = null; }
       if (snap.autosavePending && typeof scheduleAutosave === "function") scheduleAutosave();
       if (snap.libraryPending && typeof scheduleLibrarySave === "function") scheduleLibrarySave();
     } catch (e) { /* restore is best-effort; individual tests are also non-destructive */ }

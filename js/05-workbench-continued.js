@@ -582,10 +582,10 @@ function isTestProbeRef(s) {
   });
 }
 function purgeTestProbeState() {
-  var changed = false, libChanged = false;
+  var changed = false, libChanged = false, recordsChanged = false;
   var before = runRecords.length;
   runRecords = runRecords.filter(function (r) { return !isTestProbeRef(r && r.file); });
-  if (runRecords.length !== before) changed = true;
+  if (runRecords.length !== before) { changed = true; recordsChanged = true; }
   before = benchArtifacts.length;
   benchArtifacts = benchArtifacts.filter(function (a) {
     return !(isTestProbeRef(a && a.producer) || isTestProbeRef(a && a.name));
@@ -610,14 +610,35 @@ function purgeTestProbeState() {
     openTabs = openTabs.filter(function (id) { return !TEST_PROBE_IDS[id]; });
     if (openTabs.length !== before) changed = true;
   }
-  if (typeof currentId !== "undefined" && TEST_PROBE_IDS[currentId]) {
-    currentId = openTabs.length ? openTabs[0] : null;
-    if (typeof currentFile !== "undefined") currentFile = null;
-    changed = true;
-  }
+  var probeWasOpen = typeof currentId !== "undefined" && TEST_PROBE_IDS[currentId];
+  if (probeWasOpen) changed = true;
   if (changed) {
-    runSeq = runRecords.reduce(function (mx, r) { return Math.max(mx, r.n || 0); }, 0);
+    /* Only a removed probe record may move the counter, and
+       only down to the newest surviving user record — purge
+       must never revert Last run / runSeq past a real run
+       (Dec 18: demo.pick run vanished behind #109). */
+    if (recordsChanged)
+      runSeq = runRecords.reduce(function (mx, r) { return Math.max(mx, r.n || 0); }, 0);
     if (libChanged && typeof persistLibraryStore === "function") persistLibraryStore();
+    if (probeWasOpen) {
+      /* Open the replacement properly (header, Run target,
+         editor, form all re-render) or clear them — setting
+         currentId alone left probe.LoopFlow in the targets. */
+      var replacement = (typeof openTabs !== "undefined" && openTabs.length) ? openTabs[0] : null;
+      if (replacement && typeof openEntry === "function") openEntry(replacement);
+      else {
+        currentId = null;
+        if (typeof currentFile !== "undefined") currentFile = null;
+        if (typeof editorEl !== "undefined" && editorEl) editorEl.value = "";
+        ["fileName", "runTargetName", "editorFoot"].forEach(function (id) {
+          var el = document.getElementById(id); if (el) el.textContent = id === "fileName" ? "—" : "";
+        });
+        var nsEl = document.getElementById("fileNs"); if (nsEl) { nsEl.hidden = true; nsEl.textContent = ""; }
+        if (typeof renderTabs === "function") renderTabs();
+      }
+    }
+    if (typeof renderLastRun === "function") renderLastRun();
+    if (typeof renderArtifacts === "function") renderArtifacts();
     if (typeof scheduleAutosave === "function") scheduleAutosave();
   }
   return changed;
@@ -2822,7 +2843,16 @@ function renderLastRun() {
     el.textContent = "No runs yet in this workspace.";
     return;
   }
-  var r = runRecords[0];
+  /* Newest by run number, not array head: stored order can
+     carry probe runs ahead of the user's latest real run, and
+     purging them must surface that run, not an older one. */
+  var r = runRecords.reduce(function (best, rec) {
+    if (!best) return rec;
+    if ((rec.n || 0) !== (best.n || 0)) return (rec.n || 0) > (best.n || 0) ? rec : best;
+    var rt = rec.time instanceof Date ? rec.time.getTime() : Date.parse(rec.time);
+    var bt = best.time instanceof Date ? best.time.getTime() : Date.parse(best.time);
+    return (isNaN(rt) ? 0 : rt) > (isNaN(bt) ? 0 : bt) ? rec : best;
+  }, null);
   var t = (r.time instanceof Date ? r.time : new Date(r.time));
   var when = isNaN(t.getTime()) ? "" : t.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
   var strong = document.createElement("strong");
