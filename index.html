@@ -362,6 +362,18 @@
             <p class="hint" data-dismiss-block="syntaxForm" style="font-size:12px;color:var(--muted);margin-top:8px">Syntax form converts syntax tokens only — brackets, separators, and operators with a clean counterpart in the other form (q/p ↔ ( ), cm ↔ ,, dt ↔ ., eq ↔ ==, and so on). Names and string literals are never touched; a token with no clean counterpart stays as typed: <span class="mono">as</span>, the cast prefix <span class="mono">(type) x</span>, <span class="mono">app</span> / <span class="mono">items[] += x</span>, <span class="mono">at</span>, and the alpha-only words (<span class="mono">is</span>, <span class="mono">wth</span>, <span class="mono">where</span>, <span class="mono">prp</span> / <span class="mono">pop</span> / <span class="mono">pul</span>). <span class="mono">and</span>, <span class="mono">or</span>, and <span class="mono">nco</span> do convert, to <span class="mono">&amp;&amp;</span>, <span class="mono">||</span>, and <span class="mono">??</span> and back — both spellings work. Case style applies first, then form conversion. <button class="btn small expl-dismiss" type="button" data-dismiss-expl="syntaxForm" aria-label="Dismiss this explanation">Dismiss</button></p>
           </div>
         </section>
+        <section class="card" aria-label="Storage and history settings">
+          <div class="card-head"><h2>Storage &amp; history</h2></div>
+          <div class="card-body">
+            <p class="view-note" style="margin:0 0 10px">Workspace, library, artifacts, and run history are stored on this device in IndexedDB, the browser's roomy store — the old local-storage cap (about 5 MB, which cannot be raised) no longer applies. Old run history is pruned to the limit below before storage can fill; library files, named snapshots, the latest run, and <span class="mono">prev.</span> are never pruned.</p>
+            <div class="autostyle-bar">
+              <label>Keep run history <select id="historyRetentionSel" aria-label="How many run records to keep"><option value="50">Last 50 runs</option><option value="100">Last 100 runs</option><option value="250">Last 250 runs</option><option value="0">All runs</option></select></label>
+            </div>
+            <p class="hint" id="storageMeter" style="font-size:12.5px;color:var(--muted);margin-top:8px"></p>
+            <p class="hint" id="storageNote" role="status" style="font-size:12.5px;color:var(--muted);margin-top:4px"></p>
+          </div>
+        </section>
+
       </div>
 
       <!-- Library -->
@@ -694,6 +706,7 @@
     <script src="js/01-first-run-guide.js"></script>
     <script src="js/02-language-core.js"></script>
     <script src="js/03-transpilers.js"></script>
+    <script src="js/19-storage.js"></script>
     <script src="js/04-workbench-app.js"></script>
     <script src="js/05-workbench-continued.js"></script>
     <script src="js/06-bundle-export-import.js"></script>

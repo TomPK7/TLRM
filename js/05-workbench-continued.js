@@ -27,6 +27,119 @@ function fmtRecordTime(t) {
 }
 var runSeq = 0;
 
+/* ---------------- storage layer + history retention (Dec 20, 2026) ----------------
+   Large records go through TLRMStore (IndexedDB + sync cache,
+   localStorage fallback); see js/19-storage.js. The browser's
+   localStorage cap (~5 MB) cannot be raised, so history is
+   also bounded: keep the last N run records (Settings, default
+   100), the latest artifact per producer+name (prev. needs
+   it), and only the newest few prev. snapshots per pipp
+   instance. Library files, the current workspace, the latest
+   run, and named snapshots are never pruned. */
+var storageInitDone = false;
+var HISTORY_RETENTION_KEY = "app.historyRetention.v1";
+var historyRetention = 100; /* 0 = keep all */
+try {
+  var _hr = parseInt(localStorage.getItem(HISTORY_RETENTION_KEY), 10);
+  if (_hr === 0 || _hr === 50 || _hr === 100 || _hr === 250) historyRetention = _hr;
+} catch (err) { /* default stands */ }
+var storageNoticeMsg = "";
+function storeGet(key) {
+  if (typeof TLRMStore !== "undefined") return TLRMStore.get(key);
+  try { return localStorage.getItem(key); } catch (err) { return null; }
+}
+function storeSet(key, value) {
+  if (typeof TLRMStore !== "undefined") return TLRMStore.set(key, value);
+  try { localStorage.setItem(key, value); return Promise.resolve(true); }
+  catch (err) { return Promise.resolve(false); }
+}
+function storeRemove(key) {
+  if (typeof TLRMStore !== "undefined") return TLRMStore.remove(key);
+  try { localStorage.removeItem(key); } catch (err) { /* gone either way */ }
+  return Promise.resolve(true);
+}
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(2) + " MB";
+}
+/* Prune run history to the retention limit. level 0 = the
+   configured limit; higher levels are emergency pressure
+   relief when a durable write still fails. Returns counts. */
+function pruneHistory(level) {
+  var limit = historyRetention;
+  var instanceRuns = 10;
+  if (level === 1) { limit = limit ? Math.min(limit, 25) : 25; instanceRuns = 3; }
+  if (level >= 2) { limit = 5; instanceRuns = 1; }
+  var pruned = { runs: 0, artifacts: 0, instanceRuns: 0 };
+  if (limit > 0 && runRecords.length > limit) {
+    var sorted = runRecords.slice().sort(function (a, b) { return (b.n || 0) - (a.n || 0); });
+    var keep = {};
+    sorted.slice(0, limit).forEach(function (r) { keep[r.n] = true; });
+    var before = runRecords.length;
+    runRecords = runRecords.filter(function (r) { return keep[r.n]; });
+    pruned.runs = before - runRecords.length;
+    /* Artifacts: keep the latest per key (prev. + bench), drop
+       only artifacts whose run was pruned AND that a newer
+       artifact with the same key supersedes — putArtifact
+       already keeps one per key, so this is just stale keys
+       from pruned runs at emergency levels. */
+    if (level >= 1) {
+      var newestRun = sorted.length ? sorted[0].n : 0;
+      var bBefore = benchArtifacts.length;
+      benchArtifacts = benchArtifacts.filter(function (a) {
+        return keep[a.runN] || a.runN >= newestRun || String(a.name).indexOf("prev.") === 0;
+      });
+      pruned.artifacts = bBefore - benchArtifacts.length;
+    }
+  }
+  Object.keys(pippInstances || {}).forEach(function (k) {
+    var rec = pippInstances[k];
+    if (rec && Array.isArray(rec.runs) && rec.runs.length > instanceRuns) {
+      pruned.instanceRuns += rec.runs.length - instanceRuns;
+      rec.runs = rec.runs.slice(rec.runs.length - instanceRuns);
+    }
+  });
+  if (pruned.runs || pruned.artifacts || pruned.instanceRuns) {
+    storageNoticeMsg = "History pruned to fit storage: removed " + pruned.runs +
+      " old run record" + (pruned.runs === 1 ? "" : "s") +
+      (pruned.artifacts ? ", " + pruned.artifacts + " stale artifact" + (pruned.artifacts === 1 ? "" : "s") : "") +
+      (pruned.instanceRuns ? ", " + pruned.instanceRuns + " old prev. snapshot" + (pruned.instanceRuns === 1 ? "" : "s") : "") +
+      ". Library files, snapshots, the latest run, and prev. are kept. Change how much history is kept in Settings → Storage & history.";
+    if (typeof renderLastRun === "function") renderLastRun();
+    if (typeof renderArtifacts === "function") renderArtifacts();
+    if (typeof renderStorageSettings === "function") renderStorageSettings();
+  }
+  return pruned;
+}
+function setHistoryRetention(v) {
+  historyRetention = v;
+  try { localStorage.setItem(HISTORY_RETENTION_KEY, String(v)); } catch (err) { /* preference best-effort */ }
+  pruneHistory(0);
+  if (typeof scheduleAutosave === "function") scheduleAutosave();
+  renderStorageSettings();
+}
+function renderStorageSettings() {
+  var sel = $wb("historyRetentionSel");
+  if (sel && sel.value !== String(historyRetention)) sel.value = String(historyRetention);
+  var meter = $wb("storageMeter"), note = $wb("storageNote");
+  if (!meter && !note) return;
+  var u = (typeof TLRMStore !== "undefined") ? TLRMStore.usage() : null;
+  if (meter && u) {
+    var pct = u.estimate && u.estimate.quota ? Math.min(100, Math.round(100 * u.estimate.usage / u.estimate.quota)) : null;
+    meter.textContent = "Stored locally: " + fmtBytes(u.bigBytes) + " of workspace/library data" +
+      (u.backend === "idb" ? " in IndexedDB" : " in local storage") +
+      (pct !== null ? " · browser reports " + fmtBytes(u.estimate.usage) + " of " + fmtBytes(u.estimate.quota) + " used (" + pct + "%)" : "") +
+      " · " + runRecords.length + " run records kept" +
+      (historyRetention ? " (last " + historyRetention + ")" : " (all)");
+  }
+  if (note) note.textContent = storageNoticeMsg ||
+    (u && u.backend === "idb"
+      ? "Large data lives in IndexedDB (the browser's roomy store); the old local-storage cap no longer applies. Old run history is pruned to the limit above before storage can fill."
+      : "IndexedDB is unavailable here, so data lives in local storage, which the browser caps around 5 MB. Old run history is pruned to the limit above, and a failed save prunes harder and retries before alarming you.");
+}
+
 /* ---------------- pipp instance history (Decisions 14, 16, 19) ----------------
    prev. history lives in the workspace manifest
    (manifest.pippInstances), keyed by instance identity —
@@ -47,6 +160,10 @@ function putPrevSnapshot(key, record) {
   var prev = pippInstances[key];
   var runs = prev && Array.isArray(prev.runs) ? prev.runs : [];
   runs.push({ time: nowIso, snapshot: JSON.parse(JSON.stringify(record.snapshot || {})) });
+  /* Bound prev. history: only the latest snapshot is read back;
+     older ones are audit trail. Unbounded, this was the main
+     storage growth driver (a full snapshot per run). */
+  if (runs.length > 10) runs = runs.slice(runs.length - 10);
   pippInstances[key] = {
     key: key, workbenchId: record.workbenchId, workbenchName: record.workbenchName,
     path: record.path, pippId: record.pippId, label: record.label,
@@ -550,6 +667,7 @@ function recordRun(status, outcome, err, extra) {
       r.outPorts.forEach(function (p) { putArtifact(fileLabel, r.target + "." + p.name, r.bundle[p.name], runSeq); });
     });
   }
+  pruneHistory(0);
   renderArtifacts();
   renderManifest();
   if (typeof renderLastRun === "function") renderLastRun();
@@ -1097,6 +1215,7 @@ function deserializeLibraryItem(rec) {
   };
 }
 function persistLibraryStore() {
+  if (!storageInitDone) return false; /* never overwrite IndexedDB with starter state pre-init */
   if (libraryStorePaused) {
     /* Never overwrite an unreadable library copy: all library
        writes stay paused until the user chooses in the banner. */
@@ -1109,8 +1228,14 @@ function persistLibraryStore() {
       trash: LIBRARY_TRASH.map(serializeTrashItem),
       shippedSeen: shippedSeenIds.slice()
     };
-    localStorage.setItem(LIBRARY_KEY, JSON.stringify(payload, null, 2));
+    var json = JSON.stringify(payload);
     libraryStoreError = "";
+    storeSet(LIBRARY_KEY, json).then(function (ok) {
+      if (!ok) {
+        libraryStoreError = "The saved library could not be written just now (storage refused the save) — your files are still here in memory and the save will retry on the next change.";
+        renderLibraryStoreNote();
+      }
+    });
     return true;
   } catch (err) {
     /* The in-memory library is untouched — say so plainly in the
@@ -1714,7 +1839,7 @@ function seedLibraryInMemory() {
 }
 function loadLibraryStore() {
   var raw = null;
-  try { raw = localStorage.getItem(LIBRARY_KEY); } catch (err) { raw = null; }
+  raw = storeGet(LIBRARY_KEY);
   if (raw) {
     var data = null;
     try { data = JSON.parse(raw); } catch (err) { data = null; }
@@ -1768,7 +1893,7 @@ function discardUnreadableLibrary() {
   libraryStorePaused = false;
   libraryUnreadableRaw = "";
   libraryStoreError = "";
-  try { localStorage.removeItem(LIBRARY_KEY); } catch (err) { /* the persist below rewrites it either way */ }
+  storeRemove(LIBRARY_KEY); /* the persist below rewrites it either way */
   setLibraryNotice("The unreadable library copy was discarded" + (libraryBackupKey ? " — its backup stays saved in this browser under " + libraryBackupKey : "") + ". The library shown is now your saved library, and saving has resumed.");
   persistLibraryStore();
   renderLibraryStoreNote();
@@ -1866,7 +1991,7 @@ function byteLength(str) {
 }
 function autosaveStatusText() {
   if (autosaveState === "saving") return "Saving…";
-  if (autosaveState === "saved" && autosaveLastTime) return "Saved locally · " + autosaveLastTime + " · " + autosaveSizeBytes + " bytes in the local cache";
+  if (autosaveState === "saved" && autosaveLastTime) return "Saved locally · " + autosaveLastTime + " · " + fmtBytes(autosaveSizeBytes) + " in the local cache";
   if (autosaveState === "failed") return "Autosave failed — " + autosaveErrorMessage;
   if (autosaveState === "paused") return "Autosave paused — the previous autosave could not be read. Clear it below or in the banner above to start fresh.";
   if (autosaveState === "cleared") return "Local autosave cleared — the next reload starts from the starter defaults.";
@@ -1893,7 +2018,7 @@ function renderSaveState() {
     badgeText.textContent = shortText;
     badge.className = "ws-cache-badge" + (autosaveState === "saving" ? " saving" : autosaveState === "saved" ? " saved" : autosaveState === "failed" ? " failed" : "");
   }
-  if (sz) sz.textContent = autosaveSizeBytes ? autosaveSizeBytes + " bytes in the local cache" : "";
+  if (sz) sz.textContent = (autosaveSizeBytes ? fmtBytes(autosaveSizeBytes) + " in the local cache" : "") + (storageNoticeMsg ? " " + storageNoticeMsg : "");
   var banner = $wb("saveErrorBanner"), txt = $wb("saveErrorText"), retry = $wb("retrySaveBtn");
   if (banner && txt) {
     if (autosaveState === "failed") {
@@ -1993,11 +2118,11 @@ function buildAutosaveManifest() {
   if (!Array.isArray(manifest.snapshots)) manifest.snapshots = [];
   manifest.storage = { layer: "local", sizeBytes: 0 };
   /* Two passes so storage.sizeBytes matches the stored string as closely as it can. */
-  var json = JSON.stringify(manifest, null, 2);
+  var json = JSON.stringify(manifest);
   manifest.storage.sizeBytes = byteLength(json);
-  json = JSON.stringify(manifest, null, 2);
+  json = JSON.stringify(manifest);
   manifest.storage.sizeBytes = byteLength(json);
-  json = JSON.stringify(manifest, null, 2);
+  json = JSON.stringify(manifest);
   return { manifest: manifest, json: json, sizeBytes: byteLength(json) };
 }
 function stateFingerprint() {
@@ -2006,6 +2131,8 @@ function stateFingerprint() {
 function doAutosave() {
   autosaveTimer = null;
   if (autosaveState === "paused") { renderSaveState(); return; }
+  if (!storageInitDone) { autosaveState = "saving"; renderSaveState(); return; }
+  pruneHistory(0);
   var built;
   try {
     built = buildAutosaveManifest();
@@ -2015,33 +2142,48 @@ function doAutosave() {
     renderSaveState();
     return;
   }
-  try {
-    localStorage.setItem(AUTOSAVE_KEY, built.json);
-  } catch (err) {
-    /* Quota, private mode, or storage unavailable: in-memory work is
-       untouched — say so plainly and offer the recovery copy. */
-    autosaveState = "failed";
-    autosaveErrorMessage = err && err.name === "QuotaExceededError"
-      ? "the browser refused the save because local storage is full"
-      : "the browser refused the save (" + (err && err.message ? err.message : "local storage is unavailable") + ")";
+  autosaveState = "saving";
+  renderSaveState();
+  var attempt = function (builtNow, level) {
+    return storeSet(AUTOSAVE_KEY, builtNow.json).then(function (ok) {
+      if (ok) return { ok: true, built: builtNow };
+      /* Durable write refused (quota): prune harder and retry
+         before alarming the user — history goes before work. */
+      if (level < 2) {
+        pruneHistory(level + 1);
+        var rebuilt;
+        try { rebuilt = buildAutosaveManifest(); } catch (err) { return { ok: false, built: builtNow }; }
+        return attempt(rebuilt, level + 1);
+      }
+      return { ok: false, built: builtNow };
+    });
+  };
+  attempt(built, 0).then(function (res) {
+    if (!res.ok) {
+      autosaveState = "failed";
+      autosaveErrorMessage = "the browser refused the save because storage is full, even after pruning old history";
+      renderSaveState();
+      renderTabs();
+      if ($wb("manifest")) renderManifest();
+      renderStorageSettings();
+      return;
+    }
+    var builtOk = res.built;
+    preservedManifest = builtOk.manifest;
+    if (typeof syncActiveWorkspaceRecord === "function") syncActiveWorkspaceRecord(builtOk.manifest);
+    autosaveState = "saved";
+    autosaveErrorMessage = "";
+    autosaveSizeBytes = builtOk.sizeBytes;
+    autosaveLastTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    lastSavedContents = {};
+    LIBRARY.forEach(function (e) { lastSavedContents[e.id] = currentContent(e.id); });
+    clearedFingerprint = null;
     renderSaveState();
     renderTabs();
     if ($wb("manifest")) renderManifest();
-    return;
-  }
-  preservedManifest = built.manifest;
-  if (typeof syncActiveWorkspaceRecord === "function") syncActiveWorkspaceRecord(built.manifest);
-  autosaveState = "saved";
-  autosaveErrorMessage = "";
-  autosaveSizeBytes = built.sizeBytes;
-  autosaveLastTime = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-  lastSavedContents = {};
-  LIBRARY.forEach(function (e) { lastSavedContents[e.id] = currentContent(e.id); });
-  clearedFingerprint = null;
-  renderSaveState();
-  renderTabs();
-  if ($wb("manifest")) renderManifest();
-  if (typeof refreshWorkspaceCounts === "function") refreshWorkspaceCounts();
+    if (typeof refreshWorkspaceCounts === "function") refreshWorkspaceCounts();
+    renderStorageSettings();
+  });
 }
 function scheduleAutosave() {
   if (autosaveState === "paused") { renderSaveState(); return; }
@@ -2069,7 +2211,7 @@ function downloadRecoveryCopy() {
   downloadFile("workspace-recovery.json", built.json);
 }
 function clearLocalAutosave(afterClearNoteEl) {
-  try { localStorage.removeItem(AUTOSAVE_KEY); } catch (err) { /* already unavailable — the cache is gone either way */ }
+  storeRemove(AUTOSAVE_KEY);
   /* The active workspace's saved record is a copy of this same
      cache state — clearing must discard it too, or switching
      away and back would resurrect what was just cleared. */
@@ -2205,7 +2347,7 @@ function applyAutosaveManifest(m) {
     lastExport = { fileId: gtRestore.name, lang: gtRestore.lang || "cs", code: gtRestore.code, map: {} };
     if (gtRestore.active && currentId === gtRestore.name && typeof showTranspiledTab === "function") showTranspiledTab();
   }
-  try { autosaveSizeBytes = byteLength(localStorage.getItem(AUTOSAVE_KEY) || ""); } catch (err) { autosaveSizeBytes = 0; }
+  try { autosaveSizeBytes = byteLength(storeGet(AUTOSAVE_KEY) || ""); } catch (err) { autosaveSizeBytes = 0; }
   if (m.workspace && m.workspace.modified) {
     var d = new Date(m.workspace.modified);
     if (!isNaN(d.getTime())) autosaveLastTime = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
@@ -2218,14 +2360,7 @@ function applyAutosaveManifest(m) {
   if (typeof purgeTestProbeState === "function") purgeTestProbeState();
 }
 function loadAutosave() {
-  var raw = null;
-  try { raw = localStorage.getItem(AUTOSAVE_KEY); }
-  catch (err) {
-    autosaveState = "failed";
-    autosaveErrorMessage = "local storage could not be read (" + (err && err.message ? err.message : "unavailable") + ")";
-    renderSaveState();
-    return;
-  }
+  var raw = storeGet(AUTOSAVE_KEY);
   if (!raw) {
     /* No autosave yet: starter defaults are already in memory.
        Baseline them as saved and write the first cache copy. */
@@ -2314,7 +2449,7 @@ setInterval(function () {
   /* Compare against the last saved manifest without its timestamps:
      a changed open-tab set, artifact, or run also counts as a change. */
   var probe = null;
-  try { probe = localStorage.getItem(AUTOSAVE_KEY); } catch (err) { probe = null; }
+  probe = storeGet(AUTOSAVE_KEY);
   if (!probe) { scheduleAutosave(); return; }
   var a = JSON.parse(fp), b = null;
   try { b = JSON.parse(probe); } catch (err) { return; }
@@ -2378,6 +2513,7 @@ function setWorkspaceNotice(msg) {
   if (el) el.textContent = workspaceNoticeMsg;
 }
 function persistWorkspaces() {
+  if (!storageInitDone) return false;
   try {
     var payload = {
       format: "workspaces", formatVersion: 1, activeId: activeWorkspaceId,
@@ -2386,8 +2522,13 @@ function persistWorkspaces() {
         return { id: r.id, name: r.name, created: r.created, modified: r.modified, lastOpened: r.lastOpened, manifest: r.manifest || null };
       })
     };
-    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(payload, null, 2));
     workspaceStoreError = "";
+    storeSet(WORKSPACES_KEY, JSON.stringify(payload)).then(function (ok) {
+      if (!ok) {
+        workspaceStoreError = "The workspace list could not be written just now (storage refused the save) — your workspaces are still here in memory and the save will retry on the next change.";
+        if (typeof renderWorkspaces === "function") renderWorkspaces();
+      }
+    });
     return true;
   } catch (err) {
     /* In-memory workspaces are untouched — the failure is shown
@@ -2439,7 +2580,7 @@ function clearActiveWorkspaceRecord() {
 function loadWorkspaces() {
   var nowIso = new Date().toISOString();
   var raw = null;
-  try { raw = localStorage.getItem(WORKSPACES_KEY); } catch (err) { raw = null; }
+  raw = storeGet(WORKSPACES_KEY);
   if (raw) {
     var data = null;
     try { data = JSON.parse(raw); } catch (err) { data = null; }
@@ -2475,7 +2616,7 @@ function loadWorkspaces() {
        workspace, keeping its tabs, artifacts, runs, and drafts. */
     var m = null;
     try {
-      var araw = localStorage.getItem(AUTOSAVE_KEY);
+      var araw = storeGet(AUTOSAVE_KEY);
       if (araw) {
         var parsed = JSON.parse(araw);
         if (parsed && !validateAutosaveManifest(parsed)) m = parsed;
@@ -2560,7 +2701,7 @@ function switchWorkspace(id, opts) {
   if (target.manifest) {
     /* The target manifest becomes the autosave working cache,
        so a reload from here resumes this same workspace. */
-    try { localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(target.manifest, null, 2)); } catch (err) { /* apply below still restores from memory */ }
+    storeSet(AUTOSAVE_KEY, JSON.stringify(target.manifest)); /* apply below still restores from memory */
     try { applyAutosaveManifest(JSON.parse(JSON.stringify(target.manifest))); }
     catch (err) {
       autosaveState = "failed";
@@ -2889,20 +3030,45 @@ if (wsRenameCancelBtn) wsRenameCancelBtn.addEventListener("click", function () {
 var wsRenameNameEl = $wb("wsRenameName");
 if (wsRenameNameEl) wsRenameNameEl.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); applyWorkspaceRename(); } });
 
-/* ---------------- init ---------------- */
-loadLibraryStore();
-loadWorkspaces();
-loadAutosave();
-purgeTestProbeState();
-if (pendingLibraryCommit) scheduleLibrarySave();
-refreshExportFor();
-renderTabs();
-renderArtifacts();
-renderManifest();
-renderSaveState();
-renderLibrary();
-renderTrash();
-renderLibraryStoreNote();
-renderFileMeta();
-renderWorkspaces();
-renderLastRun();
+/* ---------------- init ----------------
+   When a previous session migrated large records to
+   IndexedDB, init waits for that load (usually milliseconds)
+   instead of starting from starter defaults and overwriting
+   saved work. Saves are held until init completes. */
+function initFromStorage() {
+  if (storageInitDone) return;
+  storageInitDone = true;
+  loadLibraryStore();
+  loadWorkspaces();
+  loadAutosave();
+  purgeTestProbeState();
+  pruneHistory(0);
+  if (pendingLibraryCommit) scheduleLibrarySave();
+  refreshExportFor();
+  renderTabs();
+  renderArtifacts();
+  renderManifest();
+  renderSaveState();
+  renderLibrary();
+  renderTrash();
+  renderLibraryStoreNote();
+  renderFileMeta();
+  renderWorkspaces();
+  renderLastRun();
+  renderStorageSettings();
+  try { document.dispatchEvent(new CustomEvent("tlrm-init-done")); } catch (err) { /* older engines */ }
+}
+var retentionSel = $wb("historyRetentionSel");
+if (retentionSel) {
+  retentionSel.value = String(historyRetention);
+  retentionSel.addEventListener("change", function () { setHistoryRetention(parseInt(retentionSel.value, 10) || 0); });
+}
+if (typeof TLRMStore !== "undefined" && TLRMStore.needsAsyncLoad) {
+  autosaveState = "saving";
+  renderSaveState();
+  TLRMStore.ready.then(initFromStorage);
+  setTimeout(initFromStorage, 3500); /* never hang on storage */
+} else {
+  initFromStorage();
+  if (typeof TLRMStore !== "undefined") TLRMStore.ready.then(function () { renderStorageSettings(); renderSaveState(); });
+}

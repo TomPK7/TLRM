@@ -4585,7 +4585,7 @@ function seedFilledRegistry(reg) {
         var beforeEditor = document.getElementById("editor").value;
         var beforeWorkspace = typeof activeWorkspaceId !== "undefined" ? activeWorkspaceId : null;
         var beforeRaw = null;
-        try { beforeRaw = localStorage.getItem("app.workspace.autosave.v1"); } catch (e) {}
+        beforeRaw = (typeof storeGet === "function") ? storeGet("app.workspace.autosave.v1") : null;
         var snap = snapshotUserState();
         try {
           function entry(id, kind, src) { return { id: id, kind: kind, group: "Mine", desc: "probe", source: src, version: 1 }; }
@@ -4634,7 +4634,7 @@ function seedFilledRegistry(reg) {
         var afterOut = document.getElementById("runOutput").textContent;
         if (afterOut !== beforeOut) fails.push("run output changed");
         var afterRaw = null;
-        try { afterRaw = localStorage.getItem("app.workspace.autosave.v1"); } catch (e) {}
+        afterRaw = (typeof storeGet === "function") ? storeGet("app.workspace.autosave.v1") : null;
         if (afterRaw !== beforeRaw) fails.push("stored autosave changed by probe run");
         if (typeof autosaveTimer !== "undefined" && autosaveTimer && !snap.autosavePending)
           fails.push("probe autosave timer still pending after restore");
@@ -4649,6 +4649,58 @@ function seedFilledRegistry(reg) {
         if ((typeof activeWorkspaceId !== "undefined" ? activeWorkspaceId : null) !== beforeWorkspace)
           fails.push("active workspace changed");
         return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "step wrap + iterations full row + page clip + table scroll · probe run restored: runSeq/records/bench/Last run/output/autosave unchanged, no timer leak · purge exact-id only" };
+      }
+    },
+    {
+      name: "Storage: IndexedDB migration plan, history retention pruning, compact autosave (Dec 20, 2026)",
+      expected: "migration plan: local wins pre-migration and is copied to IndexedDB, IndexedDB wins after migration and local copy is dropped, newer emergency local copy wins; retention keeps last 100 runs + latest + prev. artifact, instance prev. snapshots capped at 10, emergency levels prune to 25 then 5; stored autosave JSON is compact (no pretty-print)",
+      run: function (reg) {
+        var fails = [];
+        if (typeof TLRMStore === "undefined") return { pass: false, actual: "TLRMStore missing" };
+        var A = "app.workspace.autosave.v1";
+        var plan1 = TLRMStore.planMigration({ "app.workspace.autosave.v1": "local" }, {}, null);
+        if (plan1.use[A] !== "local" || plan1.writeIdb.indexOf(A) < 0) fails.push("pre-migration plan wrong");
+        var plan2 = TLRMStore.planMigration({ "app.workspace.autosave.v1": "stale-local" },
+          { "app.workspace.autosave.v1": { savedAt: "2026-12-20T00:00:00Z", value: "idb" } }, { backend: "idb" });
+        if (plan2.use[A] !== "idb" || plan2.removeLocal.indexOf(A) < 0) fails.push("post-migration plan wrong");
+        var plan3 = TLRMStore.planMigration({ "app.workspace.autosave.v1": "emergency" },
+          { "app.workspace.autosave.v1": { savedAt: "2026-12-20T00:00:00Z", value: "idb" } },
+          { backend: "idb", emergencyAt: "2026-12-20T01:00:00Z" });
+        if (plan3.use[A] !== "emergency" || plan3.writeIdb.indexOf(A) < 0) fails.push("emergency plan wrong");
+        var savedRecords = runRecords, savedBench = benchArtifacts,
+            savedInstances = pippInstances, savedRetention = historyRetention,
+            savedNotice = storageNoticeMsg;
+        try {
+          historyRetention = 100;
+          runRecords = [];
+          for (var i = 1; i <= 150; i++)
+            runRecords.unshift({ n: i, time: new Date(), file: "probe.zz_storage", status: "done", note: "" });
+          benchArtifacts = [{ key: "k|prev.x", producer: "k", name: "prev.x", value: 1, runN: 1, time: new Date() }];
+          pippInstances = { "wb|probe.zz_storage": { key: "wb|probe.zz_storage", label: "probe.zz_storage",
+            snapshot: { x: 1 }, runs: Array.from({ length: 15 }, function (_, j) { return { time: "t" + j, snapshot: { x: j } }; }) } };
+          var pruned = pruneHistory(0);
+          if (runRecords.length !== 100 || pruned.runs !== 50) fails.push("retention kept " + runRecords.length);
+          if (!runRecords.some(function (r) { return r.n === 150; })) fails.push("latest run pruned");
+          if (runRecords.some(function (r) { return r.n === 50; })) fails.push("old run kept");
+          if (benchArtifacts.length !== 1) fails.push("prev. artifact pruned");
+          if (pippInstances["wb|probe.zz_storage"].runs.length !== 10) fails.push("instance runs " + pippInstances["wb|probe.zz_storage"].runs.length);
+          if (!storageNoticeMsg) fails.push("no prune warning");
+          pruneHistory(1);
+          if (runRecords.length !== 25) fails.push("emergency L1 kept " + runRecords.length);
+          pruneHistory(2);
+          if (runRecords.length !== 5) fails.push("emergency L2 kept " + runRecords.length);
+          if (pippInstances["wb|probe.zz_storage"].runs.length !== 1) fails.push("emergency instance runs");
+          if (!pippInstances["wb|probe.zz_storage"].snapshot) fails.push("prev. snapshot pruned");
+          var built = buildAutosaveManifest();
+          if (built.json.indexOf("\n  \"") >= 0) fails.push("autosave JSON pretty-printed");
+          JSON.parse(built.json);
+        } catch (e) { fails.push("threw: " + (e && e.message || e)); }
+        finally {
+          runRecords = savedRecords; benchArtifacts = savedBench;
+          pippInstances = savedInstances; historyRetention = savedRetention;
+          storageNoticeMsg = savedNotice;
+        }
+        return { pass: fails.length === 0, actual: fails.length ? fails.join("; ") : "migration plan local->idb, idb wins, emergency wins · retention 150->100, emergency 25/5, prev. kept, instance snapshots capped · compact JSON" };
       }
     }
 
@@ -4680,7 +4732,12 @@ function seedFilledRegistry(reg) {
     try {
       for (var i = 0; i < localStorage.length; i++) {
         var k = localStorage.key(i);
-        if (k !== null) storage[k] = localStorage.getItem(k);
+        /* Large records live in the store cache / IndexedDB;
+           snapshotting them through localStorage and writing
+           them back is exactly what quota-fails on a full
+           profile (live golden 121/122, Dec 20). */
+        if (k !== null && !(typeof TLRMStore !== "undefined" && TLRMStore.BIG_KEYS.indexOf(k) >= 0))
+          storage[k] = localStorage.getItem(k);
       }
     } catch (e) { /* storage unavailable: nothing to snapshot */ }
     /* Header / Run-target DOM: restore used to set currentId,
@@ -4764,7 +4821,10 @@ function seedFilledRegistry(reg) {
       domEditorError: detach("editorError"),
       domInputForm: detach("inputForm"),
       panels: panels,
-      storage: storage
+      storage: storage,
+      storeCache: (typeof TLRMStore !== "undefined") ? TLRMStore.snapshotCache() : null,
+      historyRetention: (typeof historyRetention !== "undefined") ? historyRetention : null,
+      storageNotice: (typeof storageNoticeMsg !== "undefined") ? storageNoticeMsg : ""
     };
   }
   function restoreUserState(snap) {
@@ -4826,12 +4886,20 @@ function seedFilledRegistry(reg) {
         var nowKeys = [];
         for (var i = 0; i < localStorage.length; i++) nowKeys.push(localStorage.key(i));
         nowKeys.forEach(function (k) {
-          if (k !== null && !(k in snap.storage)) localStorage.removeItem(k);
+          if (k !== null && !(k in snap.storage) &&
+              !(typeof TLRMStore !== "undefined" && TLRMStore.BIG_KEYS.indexOf(k) >= 0)) {
+            try { localStorage.removeItem(k); } catch (e) { /* per-key: quota must not abort restore */ }
+          }
         });
         Object.keys(snap.storage).forEach(function (k) {
-          if (localStorage.getItem(k) !== snap.storage[k]) localStorage.setItem(k, snap.storage[k]);
+          try {
+            if (localStorage.getItem(k) !== snap.storage[k]) localStorage.setItem(k, snap.storage[k]);
+          } catch (e) { /* one full key must not abort the rest of restore */ }
         });
       } catch (e) { /* storage unavailable */ }
+      if (snap.storeCache && typeof TLRMStore !== "undefined") TLRMStore.restoreCache(snap.storeCache);
+      if (snap.historyRetention !== null && typeof historyRetention !== "undefined") historyRetention = snap.historyRetention;
+      if (typeof storageNoticeMsg !== "undefined") storageNoticeMsg = snap.storageNotice || "";
       if (typeof lastEditorError !== "undefined") lastEditorError = snap.lastEditorError;
       if (typeof librarySubtab !== "undefined" && snap.librarySubtab !== null) librarySubtab = snap.librarySubtab;
       var ed = document.getElementById("editor");
@@ -4950,5 +5018,12 @@ function seedFilledRegistry(reg) {
   }
 
   runBtn.addEventListener("click", runGoldenTests);
-  runGoldenTests();
+  /* Suite snapshots user state: it must run after storage init
+     has loaded that state, not on starter defaults while
+     IndexedDB is still loading (Dec 20). */
+  if (typeof storageInitDone !== "undefined" && !storageInitDone) {
+    document.addEventListener("tlrm-init-done", function () { runGoldenTests(); });
+  } else {
+    runGoldenTests();
+  }
 })();

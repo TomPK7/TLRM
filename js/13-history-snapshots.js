@@ -232,7 +232,7 @@ function restoreSnapshot(id) {
   restoredManifest.snapshots = newList;
   restoredManifest.storage = { layer: "local", sizeBytes: 0 };
   preservedManifest = restoredManifest;
-  try { localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(restoredManifest, null, 2)); } catch (err) { /* the in-memory apply below still restores the state */ }
+  storeSet(AUTOSAVE_KEY, JSON.stringify(restoredManifest)); /* the in-memory apply below still restores the state */
   pendingLibraryCommit = false;
   applyAutosaveManifest(JSON.parse(JSON.stringify(restoredManifest)));
   preservedManifest.snapshots = newList;

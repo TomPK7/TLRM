@@ -39,14 +39,14 @@ var pendingSync = null;
 
 function loadSyncState() {
   try {
-    var raw = localStorage.getItem(SYNC_KEY);
+    var raw = (typeof storeGet === "function") ? storeGet(SYNC_KEY) : localStorage.getItem(SYNC_KEY);
     if (!raw) return null;
     var s = JSON.parse(raw);
     return (s && typeof s === "object") ? s : null;
   } catch (err) { return null; }
 }
 function saveSyncState(s) {
-  try { localStorage.setItem(SYNC_KEY, JSON.stringify(s)); } catch (err) { /* sync history is best-effort; the work itself is stored elsewhere */ }
+  if (typeof storeSet === "function") storeSet(SYNC_KEY, JSON.stringify(s)); else try { localStorage.setItem(SYNC_KEY, JSON.stringify(s)); } catch (err) { /* best-effort */ }
 }
 function recordSyncEvent(evt) {
   var st = loadSyncState() || {};

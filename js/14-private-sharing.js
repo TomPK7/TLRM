@@ -142,7 +142,7 @@ function parmLooksSecret(source) {
 /* ---------------- registry store (app.shares.v1) ---------------- */
 function loadShares() {
   var raw = null;
-  try { raw = localStorage.getItem(SHARES_KEY); } catch (err) { raw = null; }
+  raw = (typeof storeGet === "function") ? storeGet(SHARES_KEY) : null;
   SHARES = [];
   sharesStoreError = "";
   if (!raw) return;
@@ -159,7 +159,7 @@ function loadShares() {
 }
 function persistShares() {
   try {
-    localStorage.setItem(SHARES_KEY, JSON.stringify({ format: "shares", formatVersion: 1, savedAt: new Date().toISOString(), shares: SHARES }, null, 2));
+    storeSet(SHARES_KEY, JSON.stringify({ format: "shares", formatVersion: 1, savedAt: new Date().toISOString(), shares: SHARES }));
     sharesStoreError = "";
     return true;
   } catch (err) {
@@ -799,6 +799,7 @@ if (shareImportFileBtn) shareImportFileBtn.addEventListener("click", function ()
   reader.readAsArrayBuffer(file);
 });
 loadShares();
+document.addEventListener("tlrm-init-done", function () { loadShares(); if (typeof renderShares === "function") renderShares(); });
 renderShareCard();
 /* The library list and workspace list were first rendered before
    this script loaded, so their Share buttons (guarded by typeof
